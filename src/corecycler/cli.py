@@ -47,7 +47,15 @@ corecycler headless commands:
                                   allow (or stop allowing) only the panic command to run
                                   through sudo without a password, for a keyboard shortcut
   corecycler restore-good [--yes] apply only proven values from the last panic record or
-                                  the newest session/tested setup (asks first without --yes)
+                                  the newest session/tested setup, and the proven iGPU value
+                                  (asks first without --yes)
+  corecycler igpu-tune [--start N] [--step N] [--floor N] [--soak-min N] [--confirm-min N]
+                       [--temp-limit C] [--load auto|vkmark|glmark2|llama-bench]
+                                  search the iGPU Curve Optimizer under GPU load (the value is
+                                  applied only while a test runs; floor -15 at most)
+  corecycler igpu-tune --resume [--resume-from N]
+                                  continue the unfinished iGPU session (a failed value counts
+                                  as failed and the search backs off from it)
 
 tune/resume/retest/service options:
   --trust-co-writes               trust SMU-accepted CO writes on CPUs whose CO
@@ -76,6 +84,8 @@ def cli_main(argv: list[str]) -> int:
         return cmd_panic(argv[1:])
     if command == "restore-good":
         return cmd_restore_good(argv[1:])
+    if command == "igpu-tune":
+        return cmd_igpu_tune(argv[1:])
     if command in ("tune", "resume", "retest", "service"):
         parsed = _trust_options(argv[1:])
         if parsed is _INVALID:
@@ -157,7 +167,19 @@ def cmd_doctor() -> int:
     unmet = tools.unmet_requirements(resolutions)
     for line in doctor_lines(resolutions, unmet):
         print(line)
+    for line in igpu_doctor_lines():
+        print(line)
     return EXIT_REFUSED if unmet else EXIT_COMPLETED
+
+
+def igpu_doctor_lines(which=None, source=None) -> list[str]:
+    """Optional: GPU load tools and the kernel-log source iGPU tuning needs."""
+    import shutil
+
+    from corecycler.engine import gpu_monitor
+    from corecycler.engine.backends import gpu_load
+
+    return ["", *gpu_load.doctor_lines(which or shutil.which), *gpu_monitor.doctor_lines(source)]
 
 
 def _panic_hardware():
@@ -231,7 +253,7 @@ def cmd_restore_good(args: list[str], *, hardware=None, ask=input) -> int:
         plan = panic.plan_restore(db)
         for line in plan.lines():
             print(line)
-        if not plan.offsets and plan.igpu_clock_mhz is None and not plan.limits:
+        if not plan.offsets and plan.igpu_clock_mhz is None and not plan.limits and plan.igpu_co is None:
             print("Nothing to restore.")
             return EXIT_COMPLETED
         if "--yes" not in args:
@@ -631,6 +653,190 @@ def cmd_run(
     return code
 
 
+# --- iGPU tuning --------------------------------------------------------------------
+
+_IGPU_INT_FLAGS = {"--start": "start", "--step": "step", "--floor": "floor"}
+_IGPU_NUM_FLAGS = {"--soak-min": "soak_min", "--confirm-min": "confirm_min", "--temp-limit": "temp_limit_c"}
+IGPU_USAGE = (
+    "usage: corecycler igpu-tune [--start N] [--step N] [--floor N] [--soak-min N] [--confirm-min N] "
+    "[--temp-limit C] [--load NAME] | igpu-tune --resume [--resume-from N]"
+)
+
+
+def parse_igpu_args(args: list[str]) -> dict | str:
+    """{"config": {...}, "resume": bool, "resume_from": int | None}, or an error."""
+    out: dict = {"config": {}, "resume": False, "resume_from": None}
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag == "--resume":
+            out["resume"] = True
+            i += 1
+            continue
+        if flag not in (*_IGPU_INT_FLAGS, *_IGPU_NUM_FLAGS, "--load", "--resume-from"):
+            return f"unknown option {flag!r}"
+        if i + 1 >= len(args):
+            return f"{flag} needs a value"
+        raw = args[i + 1]
+        i += 2
+        if flag == "--load":
+            out["config"]["load"] = raw
+            continue
+        try:
+            value = int(raw) if flag in _IGPU_INT_FLAGS or flag == "--resume-from" else float(raw)
+        except ValueError:
+            return f"{flag} needs a number, not {raw!r}"
+        if flag == "--resume-from":
+            out["resume_from"] = value
+        else:
+            out["config"][(_IGPU_INT_FLAGS | _IGPU_NUM_FLAGS)[flag]] = value
+    if out["resume"] and out["config"]:
+        return "--resume continues the session with its own settings; give no other settings"
+    if out["resume_from"] is not None and not out["resume"]:
+        return "--resume-from needs --resume"
+    return out
+
+
+def cmd_igpu_tune(args: list[str], *, runner=None) -> int:
+    from corecycler import service as svc
+    from corecycler.tuner.igpu_tuner import IgpuTuneConfig
+
+    parsed = parse_igpu_args(args)
+    if isinstance(parsed, str):
+        print(f"corecycler igpu-tune: {parsed}\n{IGPU_USAGE}", file=sys.stderr)
+        return EXIT_REFUSED
+    config = IgpuTuneConfig(**parsed["config"])
+    errors = [] if parsed["resume"] else config.validate()
+    if errors:
+        print("corecycler igpu-tune: " + "; ".join(errors), file=sys.stderr)
+        return EXIT_REFUSED
+    lock = svc.acquire_tuner_lock()
+    if lock is None:
+        print("corecycler: a tuner is already running (CPU or iGPU) -- not starting another", file=sys.stderr)
+        return EXIT_LOCKED
+    try:
+        return (runner or run_igpu)(config=config, resume=parsed["resume"], resume_from=parsed["resume_from"])
+    finally:
+        lock.unlock()
+
+
+_IGPU_EXIT = {"completed": EXIT_COMPLETED, "paused": EXIT_PAUSED, "stopped": EXIT_PAUSED, "failed": EXIT_ENGINE_ABORTED}
+
+
+def run_igpu(
+    *,
+    config=None,
+    resume: bool = False,
+    resume_from: int | None = None,
+    pause_requested: Callable[[], bool] | None = None,
+    zen=None,
+    factories=None,
+    preflight=None,
+    tuner_kw: dict | None = None,
+) -> int:
+    """Run (or resume) the iGPU session in this process. The caller holds the tuner lock."""
+    from corecycler.power import zensmu as zs
+    from corecycler.tuner import igpu_tuner as igt
+
+    zen = zen or zs.ZenSmu()
+    state = None
+    if resume:
+        state = igt.load_state()
+        if state is None:
+            print("corecycler igpu-tune: no iGPU session to resume", file=sys.stderr)
+            return EXIT_REFUSED
+        if resume_from is not None:
+            try:
+                line = igt.edit_resume(state, resume_from)
+            except ValueError as e:
+                print(f"corecycler igpu-tune: {e}", file=sys.stderr)
+                return EXIT_REFUSED
+            if line:
+                print(line, flush=True)
+                igt.save_state(state)
+        if state.status not in igt.RESUMABLE:
+            print(f"corecycler igpu-tune: the iGPU session is {state.status}; nothing to resume", file=sys.stderr)
+            return EXIT_REFUSED
+        config = state.config
+    problems = (preflight or igt.preflight)(config, zen=zen)
+    if problems:
+        for p in problems:
+            print(f"corecycler igpu-tune: {p}", file=sys.stderr)
+        return EXIT_REFUSED
+    if state is None:
+        state = igt.new_session(config)
+    for line in igt.describe(state):
+        print(line, flush=True)
+    load_factory, monitor_factory = factories or igt.default_factories(config)
+    tuner = igt.IgpuTuner(
+        state,
+        zen=zen,
+        load_factory=load_factory,
+        monitor_factory=monitor_factory,
+        on_log=lambda m: print(m, flush=True),
+        pause_requested=pause_requested,
+        **(tuner_kw or {}),
+    )
+    stopped: dict[str, int] = {}
+
+    def on_signal(signum, _frame) -> None:
+        print(f"corecycler: signal {signum} -- stopping; the iGPU goes back to 0", flush=True)
+        stopped["signal"] = signum
+        tuner.request_stop()
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        status = tuner.run()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    code = EXIT_SIGNAL if stopped else _IGPU_EXIT.get(status, EXIT_ENGINE_ABORTED)
+    _notify_outcome(code)
+    return code
+
+
+def _service_igpu(request: dict | None, settings, sleep, uptime, runner) -> int:
+    """The background service's iGPU branch: start, or resume (automatically
+    after a crash, counted against the per-session limit, after the settle wait)."""
+    from corecycler import service as svc
+    from corecycler.tuner import igpu_tuner as igt
+
+    runner = runner or run_igpu
+    svc.take_pause_request()  # a pause aimed at an earlier run
+    if request is not None and request["action"] == svc.IGPU_START:
+        print("corecycler service: starting an iGPU tuning session for the app", flush=True)
+        return runner(config=igt.IgpuTuneConfig.from_json(request["config"]), pause_requested=svc.take_pause_request)
+    state = igt.load_state()
+    if state is None or state.status not in igt.RESUMABLE:
+        print("corecycler service: no unfinished iGPU session", flush=True)
+        return EXIT_COMPLETED
+    if request is None:
+        limit = max(1, settings.service_max_auto_resumes)
+        if state.resumes >= limit:
+            state.status = igt.PAUSED
+            state.note = (
+                f"Stopped continuing automatically after {state.resumes} automatic resumes. Check, then Resume."
+            )
+            igt.save_state(state)
+            print(f"corecycler service: iGPU session not resumed -- {state.note}", flush=True)
+            return EXIT_PAUSED
+        state.resumes += 1
+        igt.save_state(state)
+        print(f"corecycler service: automatic iGPU resume {state.resumes} of {limit}", flush=True)
+        wait = max(0.0, settings.service_settle_seconds - uptime())
+        if wait > 0:
+            print(f"corecycler service: waiting {wait:.0f} s for the desktop to settle", flush=True)
+            if not _settle(wait, sleep, svc.take_pause_request):
+                state.status, state.note = igt.PAUSED, "Paused from the app before the automatic resume started."
+                igt.save_state(state)
+                return EXIT_PAUSED
+    else:
+        state.resumes = 0
+        igt.save_state(state)
+    print("corecycler service: resuming the iGPU session", flush=True)
+    return runner(resume=True, pause_requested=svc.take_pause_request)
+
+
 def _service_hold(db, session_id: int, reason: str, *, pause: bool = False) -> None:
     """Stop continuing a session automatically, with a reason the app shows.
 
@@ -670,6 +876,7 @@ def cmd_service(
     sleep: Callable[[float], None] | None = None,
     uptime: Callable[[], float] | None = None,
     run=None,
+    igpu_run=None,
     lock_wait_ms: int = 10_000,
     trust_co_writes: bool | None = None,
     co_reapply_minutes: int | None = None,
@@ -712,8 +919,18 @@ def cmd_service(
         stale_cap = freq_cap.restore_stale()
         if stale_cap:
             print(f"corecycler service: {stale_cap}", flush=True)
+        if request is not None and request["action"] in (svc.IGPU_START, svc.IGPU_RESUME):
+            return _service_igpu(request, settings, sleep, uptime, igpu_run)
         if db is None:
             db = HistoryDB()
+        if request is None:
+            from corecycler.tuner import igpu_tuner as igt
+
+            igpu_state = igt.load_state()
+            if igpu_state is not None and igpu_state.status == igt.RUNNING:
+                cpu = tp.pick_auto_resume_session(db)
+                if cpu is None or igt.newer_than(igpu_state, db.latest_session_activity(cpu.id)):
+                    return _service_igpu(None, settings, sleep, uptime, igpu_run)
         common = {
             "engine_factory": engine_factory,
             "db": db,

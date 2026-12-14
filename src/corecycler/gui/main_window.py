@@ -352,7 +352,7 @@ class MainWindow(QMainWindow):
 
         plan = panic.plan_restore(self._history_db)
         text = "\n".join(plan.lines())
-        if not plan.offsets and plan.igpu_clock_mhz is None and not plan.limits:
+        if not plan.offsets and plan.igpu_clock_mhz is None and not plan.limits and plan.igpu_co is None:
             QMessageBox.information(self, "Restore good", text + "\n\nNothing to restore.")
             return
         if QMessageBox.question(self, "Restore good", text + "\n\nApply these values?") != (

@@ -797,4 +797,7 @@ def isolated_service_state(tmp_path, monkeypatch):
     monkeypatch.delenv("CORECYCLER_USER", raising=False)
     monkeypatch.setattr(service, "state_dir", lambda: tmp_path / "service-state")
     monkeypatch.setattr(settings, "CONFIG_DIR", tmp_path / "config")
+    from corecycler.profiles import results
+
+    monkeypatch.setattr(results, "profiles_dir", lambda: tmp_path / "profiles")
     yield tmp_path / "service-state"

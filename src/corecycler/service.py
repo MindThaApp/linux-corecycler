@@ -36,7 +36,8 @@ PAUSE_NAME = "service-pause"
 REQUEST_MAX_AGE_S = 600
 DEFAULT_SETTLE_SECONDS = 120
 DEFAULT_MAX_AUTO_RESUMES = 6
-_ACTIONS = ("start", "resume")
+IGPU_START, IGPU_RESUME = "igpu_start", "igpu_resume"
+_ACTIONS = ("start", "resume", IGPU_START, IGPU_RESUME)
 
 
 def state_dir() -> Path:
@@ -135,6 +136,8 @@ def take_request(now: float | None = None, boot_id: str | None = None) -> dict |
     if data.get("boot_id", "") != current_boot:
         log.warning("service request is from an earlier boot -- ignored")
         return None
+    if data["action"] == IGPU_RESUME:
+        return data
     if data["action"] == "resume":
         sid = data.get("session_id")
         if isinstance(sid, bool) or not isinstance(sid, int):

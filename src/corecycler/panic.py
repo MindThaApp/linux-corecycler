@@ -333,6 +333,16 @@ def panic(
     except Exception as e:
         report.add("Stop tuning", False, str(e))
 
+    # 2b. an iGPU test a panic cut short counts as failed (Resume backs off from it)
+    try:
+        from corecycler.tuner import igpu_tuner as igt
+
+        line = igt.note_panic()
+        if line:
+            report.add("iGPU tuning", True, line)
+    except Exception as e:
+        report.add("iGPU tuning", False, str(e))
+
     # 3. Curve Optimizer to 0 (cores and iGPU)
     try:
         report.add("Curve Optimizer", *_reset_co(zen, smu))
@@ -454,6 +464,8 @@ class RestorePlan:
     limits: dict = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     record_path: Path | None = None
+    igpu_co: int | None = None  # proven iGPU Curve Optimizer value; None leaves the iGPU alone
+    igpu_source: str = ""
 
     def lines(self) -> list[str]:
         out = []
@@ -464,6 +476,8 @@ class RestorePlan:
             out += [f"  core {c}: {v} ({self.sources[c]})" for c, v in sorted(self.offsets.items())]
         else:
             out.append("No proven Curve Optimizer values: every core stays at stock.")
+        if self.igpu_co is not None:
+            out.append(f"iGPU Curve Optimizer: {self.igpu_co} ({self.igpu_source})")
         if self.igpu_clock_mhz is not None:
             out.append(f"iGPU max clock: {self.igpu_clock_mhz} MHz")
         lim = {k: v for k, v in self.limits.items() if v is not None}
@@ -476,11 +490,23 @@ class RestorePlan:
         return out
 
 
-def plan_restore(db=None, state: Path | None = None) -> RestorePlan:
+def plan_restore(
+    db=None, state: Path | None = None, igpu_state: Path | None = None, results_base: Path | None = None
+) -> RestorePlan:
     """Proven values only: confirmed values from the newest pre-panic record
     (else from the newest session), then the tested-setup snapshot for cores
-    that have none. Never an in-test or untested value."""
+    that have none; the iGPU's proven value from its tuning session or the
+    newest stored GPU result. Never an in-test or untested value."""
     plan = RestorePlan()
+    try:
+        from corecycler.tuner import igpu_tuner as igt
+
+        found_igpu = igt.restore_value(igpu_state, results_base)
+    except Exception as e:
+        found_igpu = None
+        plan.notes.append(f"the proven iGPU value could not be read: {e}")
+    if found_igpu is not None:
+        plan.igpu_co, plan.igpu_source = found_igpu
     snap_offsets, snap, row = _snapshot_offsets(db) if db is not None else ({}, None, None)
     found = latest_record(state)
     cores: dict[int, dict] = {}
@@ -574,6 +600,14 @@ def restore_good(
             report.add("iGPU clock", *igpu.set_max(plan.igpu_clock_mhz))
         except Exception as e:
             report.add("iGPU clock", False, str(e))
+
+    if plan.igpu_co is not None:
+        try:
+            ok, msg = zen.run_write(zs.co_set_args(igpu=plan.igpu_co))
+            report.add("iGPU Curve Optimizer", ok, f"set to {plan.igpu_co} ({plan.igpu_source})" if ok else msg)
+            log.warning("restore good: iGPU CO %s (%s): %s", plan.igpu_co, plan.igpu_source, "ok" if ok else msg)
+        except Exception as e:
+            report.add("iGPU Curve Optimizer", False, str(e))
     return report
 
 
