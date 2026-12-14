@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass, field
 from datetime import UTC
 from typing import TYPE_CHECKING
@@ -20,6 +21,7 @@ log = logging.getLogger(__name__)
 
 CONFIG_DIR = user_home() / ".config" / "corecycler"
 DEFAULT_PROFILE = CONFIG_DIR / "default.json"
+TRUST_CO_WRITES_ENV = "CORECYCLER_TRUST_CO_WRITES"
 
 
 @dataclass(slots=True)
@@ -70,12 +72,26 @@ class AppSettings:
     history_retention_days: int = 90
     # Notifications
     notify_on_completion: bool = True
+    # Curve Optimizer: trust SMU-accepted writes on CPUs whose CO read-back is
+    # unsupported, and optionally re-apply them every N minutes (0 = off).
+    trust_co_writes: bool = False
+    co_reapply_minutes: int = 0
 
     @property
     def active_profile(self) -> TestProfile:
         if 0 <= self.active_profile_idx < len(self.profiles):
             return self.profiles[self.active_profile_idx]
         return self.profiles[0] if self.profiles else TestProfile()
+
+
+def trust_co_writes_enabled(settings: AppSettings, flag: bool | None = None) -> bool:
+    """Trust-writes mode: an explicit flag wins, else the setting, else the
+    CORECYCLER_TRUST_CO_WRITES=1 environment fallback."""
+    if flag is not None:
+        return flag
+    if settings.trust_co_writes:
+        return True
+    return os.environ.get(TRUST_CO_WRITES_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def load_settings() -> AppSettings:

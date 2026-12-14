@@ -183,3 +183,42 @@ class TestTrustOffKeepsVerification:
     def test_set_all_readback_mismatch_fails(self, boot_id, shadow_path):
         smu, _ = _smu(STRIX_HALO, shadow_path, trust=False)
         assert smu.set_all_co(-15) is False
+
+
+class TestReapplier:
+    def test_run_once_reports_rejection(self, boot_id, shadow_path):
+        from corecycler.smu.reapply import CoReapplier
+
+        smu, box = _smu(STRIX_HALO, shadow_path)
+        smu.set_co_offset(1, -10)
+        reapplier = CoReapplier(smu, 1)
+        assert reapplier.run_once() is True
+        box.set_ok = False
+        assert reapplier.run_once() is False
+
+    def test_start_only_when_enabled_with_interval(self, boot_id, shadow_path):
+        from corecycler.smu.reapply import start_reapplier
+
+        smu, _ = _smu(STRIX_HALO, shadow_path)
+        assert start_reapplier(smu, False, 5) is None
+        assert start_reapplier(smu, True, 0) is None
+        assert start_reapplier(None, True, 5) is None
+        reapplier = start_reapplier(smu, True, 5)
+        try:
+            assert reapplier is not None and reapplier.running
+        finally:
+            reapplier.stop()
+        assert not reapplier.running
+
+
+class TestTrustSetting:
+    def test_flag_then_setting_then_env(self, monkeypatch):
+        from corecycler.config.settings import TRUST_CO_WRITES_ENV, AppSettings, trust_co_writes_enabled
+
+        monkeypatch.delenv(TRUST_CO_WRITES_ENV, raising=False)
+        assert trust_co_writes_enabled(AppSettings()) is False
+        assert trust_co_writes_enabled(AppSettings(trust_co_writes=True)) is True
+        assert trust_co_writes_enabled(AppSettings(trust_co_writes=True), flag=False) is False
+        monkeypatch.setenv(TRUST_CO_WRITES_ENV, "1")
+        assert trust_co_writes_enabled(AppSettings()) is True
+        assert trust_co_writes_enabled(AppSettings(), flag=False) is False

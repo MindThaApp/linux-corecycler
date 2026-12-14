@@ -34,9 +34,6 @@ SYSFS_BASE = Path("/sys/kernel/ryzen_smu_drv")
 
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
-# Env var that turns on trust-writes mode when no setting or flag does.
-TRUST_WRITES_ENV = "CORECYCLER_TRUST_CO_WRITES"
-
 
 def default_shadow_path() -> Path:
     """Where the trust-mode CO shadow lives: beside the other per-user state."""
