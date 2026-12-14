@@ -349,6 +349,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("CoreCycler")
     app.setOrganizationName("corecycler")
+    # Wayland matches the window to corecycler.desktop by this id (dock icon).
+    app.setDesktopFileName("corecycler")
 
     # One instance only — two engines would fight over the SMU.
     from PySide6.QtCore import QLockFile
