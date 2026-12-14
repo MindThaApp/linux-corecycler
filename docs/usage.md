@@ -106,6 +106,9 @@ unsupported ones stay greyed out with a note.
 - **Curve Optimizer**: all-core, per-core and iGPU offsets, and reset. Where zensmu cannot
   read the offsets back, the tab says so instead of showing values. The iGPU control carries a
   warning: an iGPU undervolt can freeze the GPU and end the desktop session.
+- **iGPU clock**: shows and sets the iGPU maximum clock through the amdgpu overdrive files
+  (needs root; resets on reboot; idle down-clocking still works). "Reset to automatic" restores
+  the default. Disabled when no supported iGPU is found.
 - **Curve Shaper**: Zen 5 only, per tier and temperature band, plus reset.
 - **Profiles**: list, validate, diff and apply profiles in
   `~/.config/corecycler/zensmu-profiles`; "Save current" captures live state, and "Save

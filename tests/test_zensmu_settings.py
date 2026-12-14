@@ -259,7 +259,7 @@ def app():
     return qt.QApplication.instance() or qt.QApplication([])
 
 
-def _tab(app, caps, zen=None, shadow=None):
+def _tab(app, caps, zen=None, shadow=None, igpu_clock=None):
     from corecycler.gui.zensmu_tab import ZenSmuTab
     from corecycler.power.zensmu import ZenInfo
 
@@ -270,7 +270,7 @@ def _tab(app, caps, zen=None, shadow=None):
     zen.persist_status.return_value = None
     zen.profile_list.return_value = []
     with patch("corecycler.gui.zensmu_tab.threading.Thread"):
-        tab = ZenSmuTab(zen, capabilities=caps, shadow_provider=shadow)
+        tab = ZenSmuTab(zen, capabilities=caps, shadow_provider=shadow, igpu_clock=igpu_clock)
     tab._set_co_bounds(ZenInfo(caps=caps, physical_cores=4, co_soft_min=-35))
     return tab, zen
 
@@ -450,3 +450,15 @@ def test_tab_profiles_section_explains_where_tuned_values_go(app):
     tab, _zen = _tab(app, frozenset({"curve_optimizer_write"}))
     assert "Fmax" in tab._profiles_note.text()
     assert "Fmax" in tab._prof_tuned_btn.toolTip()
+
+
+def test_igpu_clock_controls_follow_card(app, tmp_path):
+    from corecycler.power.igpu_clock import IgpuClock
+    from tests.test_igpu_clock import make
+
+    tab, _ = _tab(app, frozenset(), igpu_clock=IgpuClock(tmp_path))
+    assert not tab._igpu_clk_btn.isEnabled() and not tab._igpu_clk_reset.isEnabled()
+    make(tmp_path)
+    tab._show_igpu_clock(tab._igpu_clock.read())
+    assert tab._igpu_clk_btn.isEnabled() and tab._igpu_clk.maximum() == 2900
+    assert "now 1200 MHz" in tab._igpu_clk_lbl.text()

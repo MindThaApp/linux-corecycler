@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 from corecycler.config.paths import user_home
 from corecycler.config.settings import load_settings
 from corecycler.gui.style import theme
+from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.zensmu import (
     APU_MODES,
     CO_RESET,
@@ -156,8 +158,10 @@ class ZenSmuTab(QWidget):
         zen: ZenSmu | None = None,
         capabilities: frozenset[str] | None = None,
         shadow_provider: Callable[[], dict[int, int]] | None = None,
+        igpu_clock: IgpuClock | None = None,
     ) -> None:
         super().__init__()
+        self._igpu_clock = igpu_clock or IgpuClock()
         self._zen = zen or ZenSmu()
         self._shadow = shadow_provider
         self._polling = False
@@ -320,6 +324,63 @@ class ZenSmuTab(QWidget):
         self._igpu_btn = self._button("Apply iGPU CO", _IGPU_WARNING, self._apply_igpu, igrow)
         igrow.addStretch()
         v.addLayout(igrow)
+        self._build_igpu_clock()
+
+    def _build_igpu_clock(self) -> None:
+        box, v = self._group("iGPU clock")
+        self._groups["igpu_clock"] = box
+        self._igpu_clk_lbl = QLabel("iGPU max clock: not available")
+        v.addWidget(self._igpu_clk_lbl)
+        row = QHBoxLayout()
+        self._igpu_clk = QSpinBox()
+        self._igpu_clk.setSuffix(" MHz")
+        self._igpu_clk.setRange(0, 10000)
+        self._igpu_clk.setToolTip("Maximum iGPU clock. Idle down-clocking still works.")
+        row.addWidget(self._igpu_clk)
+        self._igpu_clk_btn = self._button(
+            "Apply", "Set the iGPU maximum clock (resets on reboot).", self._apply_igpu_clock, row
+        )
+        self._igpu_clk_reset = self._button(
+            "Reset to automatic", "Return the iGPU clock to automatic.", self._reset_igpu_clock, row
+        )
+        row.addStretch()
+        v.addLayout(row)
+        self._igpu_clk_ready = False
+        self._show_igpu_clock(self._igpu_clock.read())
+
+    def _show_igpu_clock(self, st: IgpuClockState | None) -> None:
+        ok = st is not None
+        self._groups["igpu_clock"].setToolTip("" if ok else "No amdgpu iGPU with overdrive support found.")
+        for w in (self._igpu_clk, self._igpu_clk_btn, self._igpu_clk_reset):
+            w.setEnabled(ok)
+        if st is None:
+            self._igpu_clk_lbl.setText("iGPU max clock: not available (no supported iGPU)")
+            return
+        self._igpu_clk.setRange(max(st.range_min, st.od_min), st.range_max)
+        if not self._igpu_clk_ready:
+            self._igpu_clk_ready = True
+            self._igpu_clk.setValue(st.od_max)
+        now = f"{st.current_mhz} MHz" if st.current_mhz is not None else "unknown"
+        mode = "auto" if st.level == "auto" else st.level
+        self._igpu_clk_lbl.setText(
+            f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode})"
+        )
+
+    def _apply_igpu_clock(self) -> None:
+        mhz = self._igpu_clk.value()
+        text = f"Set the iGPU maximum clock to {mhz} MHz?\n\nThis resets on reboot. Idle down-clocking still works."
+        if QMessageBox.question(self, "Apply iGPU clock", text) != QMessageBox.StandardButton.Yes:
+            return
+        self._say(self._igpu_clock.set_max(mhz)[1])
+        self._show_igpu_clock(self._igpu_clock.read())
+
+    def _reset_igpu_clock(self) -> None:
+        text = "Return the iGPU clock to automatic?"
+        if QMessageBox.question(self, "Reset iGPU clock", text) != QMessageBox.StandardButton.Yes:
+            return
+        self._say(self._igpu_clock.reset()[1])
+        self._igpu_clk_ready = False
+        self._show_igpu_clock(self._igpu_clock.read())
 
     def _build_shaper(self) -> None:
         box, v = self._group("Curve Shaper")
@@ -538,6 +599,7 @@ class ZenSmuTab(QWidget):
                 "pbo": self._zen.pbo_get() if pbo_caps else None,
                 "persist": self._zen.persist_status(),
                 "profiles": self._zen.profile_list(self._profile_dir),
+                "igpu_clock": self._igpu_clock.read(),
             }
             with contextlib.suppress(RuntimeError):
                 self._slow.emit(data)
@@ -567,6 +629,7 @@ class ZenSmuTab(QWidget):
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
+        self._show_igpu_clock(data.get("igpu_clock"))
         pbo: PboInfo | None = data.get("pbo")
         self._pbo_view.setText(_describe_pbo(pbo))
         if pbo is not None and not self._pbo_prefilled:
