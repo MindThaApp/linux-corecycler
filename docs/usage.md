@@ -569,3 +569,14 @@ than 25 MHz) opens a warning:
 - **Apply anyway**: applies the higher clock and marks the tuned result *(unproven)* in
   the Tuning results list until it is re-tested.
 - **Cancel**: changes nothing.
+
+## Checking that an undervolt is applied
+
+Curve Optimizer values can be written but not read back on this CPU, so the only proof that a write works is a change in behaviour. The check loads one core and alternates Curve Optimizer 0 and a test value (default -30, never deeper than the core's proven value). It compares package power and the core's effective clock. A working undervolt draws less power at the same clock, or clocks higher at the same power.
+
+- In the app: ZenSMU tab, Curve Optimizer section, "Check undervolt is applied". It takes about a minute and asks before it writes anything.
+- Command line: `corecycler co-check [--core N] [--offset -N] [--seconds N] [--rounds N] [--all-core]`. Exit code 0 means applied, 2 not applied, 3 unclear, 1 error.
+- It refuses while tuning runs, parks other cores with stored values at 0 during the test, and always restores the earlier values and stops the load.
+- Verdict: applied when power is at least 3% lower at an unchanged clock, or the clock is at least 1.5% higher, and the change is more than twice the round-to-round noise. Not applied when neither moves beyond noise. Otherwise unclear (for example a noisy machine or missing sensors).
+- Sensors: the package energy counter (needs root) or ZenSMU telemetry for power; APERF through the msr module (or cpufreq) for the clock; the k10temp sensor for temperature.
+- `--all-core` loads every core and writes the same offset to all of them (capped at -20); the expected signal is a higher all-core clock at the power limit.

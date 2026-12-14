@@ -395,6 +395,13 @@ class ZenSmuTab(QWidget):
         self._co_reset_btn = self._button(
             "Reset CO", "Set every Curve Optimizer margin to 0 (co reset).", self._reset_co, row
         )
+        self._co_check_btn = self._button(
+            "Check undervolt is applied",
+            "Briefly loads one core and compares power and clock at 0 and at the test value. "
+            "Takes about a minute; refuses while tuning runs.",
+            self._open_co_check,
+            row,
+        )
         row.addStretch()
         v.addLayout(row)
         self._igpu = _Spin(-50, 50, unset=False)
@@ -407,6 +414,11 @@ class ZenSmuTab(QWidget):
         igrow.addStretch()
         v.addLayout(igrow)
         self._build_igpu_clock()
+
+    def _open_co_check(self) -> None:
+        from corecycler.gui.co_effect_dialog import CoEffectDialog
+
+        CoEffectDialog(self).exec()
 
     def _build_igpu_clock(self) -> None:
         box, v = self._group("iGPU clock")
