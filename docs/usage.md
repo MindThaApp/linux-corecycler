@@ -61,6 +61,35 @@ All values written here are **volatile** and reset on reboot; set them in BIOS t
 them permanent. For Zen 2 (no Curve Optimizer) the tab shows "Connected (no CO support)"
 -- PBO limits and scalar are still accessible.
 
+### Trust CO writes (CPUs without CO read-back)
+
+On some CPUs the SMU accepts Curve Optimizer writes, and they take effect, but the CO
+*read* command returns garbage (seen on Strix Halo, which always reads
+back 525). Every write then fails read-back verification and the Auto-Tuner pauses with
+"Baselines could not be restored". Trust mode works around this:
+
+- An SMU-accepted write is **assumed applied**. Read-back is skipped and the value is
+  recorded in a shadow store (`~/.local/share/corecycler/co_shadow.json`, tagged with
+  the kernel boot id and discarded after a reboot, when CO resets to 0).
+- Reads (the Current CO column, the tuner's inherit and drift checks) return the values
+  this app last wrote this boot, or 0 when nothing was written. BIOS CO values are not
+  visible.
+- A write the SMU rejects still fails as before.
+
+Turn it on with the **Trust CO writes** checkbox on this tab, `--trust-co-writes` on
+`corecycler tune` / `corecycler resume`, or `CORECYCLER_TRUST_CO_WRITES=1`. While it is on,
+the status bar shows a warning.
+
+**Risk:** values are not verified. If the firmware silently ignores or changes a value,
+nothing notices, and a tuner verdict may refer to an offset that was never resident. Use
+it only on CPUs whose read-back is known to be broken, never as a way around a real
+write failure.
+
+**Re-apply:** *Re-apply every N min* (`--co-reapply-minutes N`, default Off) re-sends the
+non-zero shadow values every N minutes, for example to restore them after S3 sleep, which
+resets CO without a reboot. A re-apply never runs across a reboot, and a rejected re-apply
+is logged as a warning.
+
 ## Auto-Tuner
 
 The Auto-Tuner automates the entire PBO Curve Optimizer search via runtime SMU writes
