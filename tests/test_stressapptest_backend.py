@@ -27,7 +27,48 @@ class TestStressapptestBackend:
         assert "-s" in cmd
         assert "86400" in cmd
 
-    def test_no_budget_means_no_size_flag(self, tmp_path, on_path):
+    def test_no_budget_is_sized_from_free_memory_not_total(self, tmp_path, on_path, monkeypatch):
+        """With no budget (stressapptest picked as the main backend), the size
+        comes from the live memory budget split across every possible lane --
+        never stressapptest's own default, which sizes from TOTAL RAM and
+        gets OOM-killed when another app holds most of it."""
+        import corecycler.engine.backends.stressapptest as sat
+
+        seen = {}
+
+        def fake_budget(instances, launch_minimum_mb, **kw):
+            seen["instances"] = instances
+
+            class B:
+                per_instance_mb = 3000
+
+            return B()
+
+        monkeypatch.setattr(sat, "memory_budget", fake_budget)
+        monkeypatch.setattr(sat.os, "cpu_count", lambda: 32)
+        on_path({"stressapptest": "/usr/bin/stressapptest"})
+        cmd = StressapptestBackend().get_command(StressConfig(memory_mb=None, threads=2), tmp_path)
+        assert cmd[cmd.index("-M") + 1] == "3000"
+        assert seen["instances"] == 32
+
+    def test_no_budget_never_goes_below_the_launch_minimum(self, tmp_path, on_path, monkeypatch):
+        import corecycler.engine.backends.stressapptest as sat
+
+        class B:
+            per_instance_mb = 1
+
+        monkeypatch.setattr(sat, "memory_budget", lambda *a, **k: B())
+        on_path({"stressapptest": "/usr/bin/stressapptest"})
+        cmd = StressapptestBackend().get_command(StressConfig(memory_mb=None, threads=2), tmp_path)
+        assert int(cmd[cmd.index("-M") + 1]) == StressapptestBackend.minimum_memory_mb(2)
+
+    def test_unreadable_memory_numbers_fall_back_to_no_size_flag(self, tmp_path, on_path, monkeypatch):
+        import corecycler.engine.backends.stressapptest as sat
+
+        def boom(*a, **k):
+            raise sat.MemoryBudgetUnavailable("no meminfo")
+
+        monkeypatch.setattr(sat, "memory_budget", boom)
         on_path({"stressapptest": "/usr/bin/stressapptest"})
         cmd = StressapptestBackend().get_command(StressConfig(memory_mb=None), tmp_path)
         assert "-M" not in cmd
