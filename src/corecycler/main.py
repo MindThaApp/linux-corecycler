@@ -320,6 +320,7 @@ def main() -> int:
         "panic",
         "restore-good",
         "igpu-tune",
+        "co-check",
     ):
         from corecycler.cli import cli_main
 

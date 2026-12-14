@@ -56,6 +56,8 @@ corecycler headless commands:
   corecycler igpu-tune --resume [--resume-from N]
                                   continue the unfinished iGPU session (a failed value counts
                                   as failed and the search backs off from it)
+  corecycler co-check [--core N] [--offset -N] [--seconds N] [--rounds N] [--all-core]
+                                  check that a Curve Optimizer write changes power or clock
 
 tune/resume/retest/service options:
   --trust-co-writes               trust SMU-accepted CO writes on CPUs whose CO
@@ -86,6 +88,10 @@ def cli_main(argv: list[str]) -> int:
         return cmd_restore_good(argv[1:])
     if command == "igpu-tune":
         return cmd_igpu_tune(argv[1:])
+    if command == "co-check":
+        from corecycler.power.co_effect import cli_main as co_check_main
+
+        return co_check_main(argv[1:])
     if command in ("tune", "resume", "retest", "service"):
         parsed = _trust_options(argv[1:])
         if parsed is _INVALID:

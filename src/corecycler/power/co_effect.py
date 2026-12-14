@@ -100,8 +100,8 @@ def _k10temp_path() -> Path | None:
         for h in sorted(HWMON.glob("hwmon*")):
             if (h / "name").read_text().strip() == "k10temp":
                 return h / "temp1_input"
-    except OSError:
-        pass
+    except OSError as e:
+        log.debug("k10temp lookup failed: %s", e)
     return None
 
 
