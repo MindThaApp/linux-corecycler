@@ -218,7 +218,13 @@ class TestCliMainDispatch:
         seen = {}
         monkeypatch.setattr(cli, "cmd_run", lambda **k: seen.update(k) or 0)
         assert cli.cli_main(["tune"]) == 0
-        assert seen == {"config_path": None, "resume_id": None, "auto_resume": False}
+        assert seen == {
+            "config_path": None,
+            "resume_id": None,
+            "auto_resume": False,
+            "trust_co_writes": None,
+            "co_reapply_minutes": None,
+        }
 
     def test_tune_forwards_config_path(self, monkeypatch):
         seen = {}
@@ -237,6 +243,25 @@ class TestCliMainDispatch:
         monkeypatch.setattr(cli, "cmd_run", lambda **k: seen.update(k) or 0)
         cli.cli_main(["resume"])
         assert seen["resume_id"] is None and seen["auto_resume"] is True
+
+    def test_trust_flags_forwarded_on_tune(self, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(cli, "cmd_run", lambda **k: seen.update(k) or 0)
+        cli.cli_main(["tune", "--trust-co-writes", "--co-reapply-minutes", "3", "--config", "/tmp/x.json"])
+        assert seen["trust_co_writes"] is True
+        assert seen["co_reapply_minutes"] == 3
+        assert seen["config_path"] == "/tmp/x.json"
+
+    def test_trust_flags_do_not_count_as_session_id(self, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(cli, "cmd_run", lambda **k: seen.update(k) or 0)
+        assert cli.cli_main(["resume", "--co-reapply-minutes", "5", "7", "--trust-co-writes"]) == 0
+        assert seen["resume_id"] == 7
+        assert seen["trust_co_writes"] is True and seen["co_reapply_minutes"] == 5
+
+    def test_bad_reapply_minutes_refused(self):
+        assert cli.cli_main(["tune", "--co-reapply-minutes"]) == cli.EXIT_REFUSED
+        assert cli.cli_main(["resume", "--co-reapply-minutes", "-1"]) == cli.EXIT_REFUSED
 
 
 class TestBuildSmu:
@@ -274,13 +299,13 @@ class TestRunPreflightRefusals:
 
     def test_smu_unavailable_refused(self, db, monkeypatch, capsys):
         monkeypatch.setattr("corecycler.engine.topology.detect_topology", _fake_topology)
-        monkeypatch.setattr(cli, "_build_smu", lambda _t: None)
+        monkeypatch.setattr(cli, "_build_smu", lambda _t, **_k: None)
         assert self._run(db) == cli.EXIT_REFUSED
         assert "per-core SMU access is unavailable" in capsys.readouterr().err
 
     def test_unknown_backend_refused(self, db, monkeypatch, capsys):
         monkeypatch.setattr("corecycler.engine.topology.detect_topology", _fake_topology)
-        monkeypatch.setattr(cli, "_build_smu", lambda _t: object())
+        monkeypatch.setattr(cli, "_build_smu", lambda _t, **_k: object())
 
         def boom(name):
             raise KeyError(name)
@@ -293,7 +318,7 @@ class TestRunPreflightRefusals:
         from unittest.mock import MagicMock
 
         monkeypatch.setattr("corecycler.engine.topology.detect_topology", _fake_topology)
-        monkeypatch.setattr(cli, "_build_smu", lambda _t: object())
+        monkeypatch.setattr(cli, "_build_smu", lambda _t, **_k: object())
         from corecycler.config.tools import Resolution
 
         backend = MagicMock()
@@ -371,7 +396,7 @@ class TestRunEngineConstruction:
         from unittest.mock import MagicMock
 
         monkeypatch.setattr("corecycler.engine.topology.detect_topology", _fake_topology)
-        monkeypatch.setattr(cli, "_build_smu", lambda _t: object())
+        monkeypatch.setattr(cli, "_build_smu", lambda _t, **_k: object())
         backend = MagicMock()
         backend.is_available.return_value = True
         monkeypatch.setattr("corecycler.engine.backends.get_backend", lambda _n: backend)

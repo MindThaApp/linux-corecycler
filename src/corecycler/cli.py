@@ -30,6 +30,13 @@ corecycler headless commands:
   corecycler tune [--config F]    start a NEW tuning session and run to the end
   corecycler resume [SESSION_ID]  resume a mid-run/paused session (newest if omitted)
 
+tune/resume options:
+  --trust-co-writes               trust SMU-accepted CO writes on CPUs whose CO
+                                  read-back is unsupported (values are assumed,
+                                  not verified); env CORECYCLER_TRUST_CO_WRITES=1
+  --co-reapply-minutes N          in trust mode, re-send the written CO values
+                                  every N minutes (0 = off)
+
 Exit codes: 0 completed, 3 paused (needs attention), 4 quarantined,
 5 refused (bad config/environment), 6 engine aborted, 7 already running,
 130 stopped by signal (offsets reverted to baseline).
@@ -44,14 +51,21 @@ def cli_main(argv: list[str]) -> int:
         return cmd_doctor()
     if command == "status":
         return cmd_status()
+    if command in ("tune", "resume"):
+        parsed = _trust_options(argv[1:])
+        if parsed is _INVALID:
+            print(f"corecycler {command}: --co-reapply-minutes requires a whole number >= 0", file=sys.stderr)
+            return EXIT_REFUSED
+        trust, minutes, args = parsed
+        trust_kw = {"trust_co_writes": trust, "co_reapply_minutes": minutes}
     if command == "tune":
-        config_path = _flag_value(argv[1:], "--config")
+        config_path = _flag_value(args, "--config")
         if config_path is _INVALID:
             print("corecycler tune: --config requires a file path", file=sys.stderr)
             return EXIT_REFUSED
-        return cmd_run(config_path=config_path, resume_id=None, auto_resume=False)
+        return cmd_run(config_path=config_path, resume_id=None, auto_resume=False, **trust_kw)
     if command == "resume":
-        rest = [a for a in argv[1:] if not a.startswith("-")]
+        rest = [a for a in args if not a.startswith("-")]
         if len(rest) > 1:
             print("corecycler resume: at most one SESSION_ID", file=sys.stderr)
             return EXIT_REFUSED
@@ -61,8 +75,8 @@ def cli_main(argv: list[str]) -> int:
             except ValueError:
                 print(f"corecycler resume: invalid session id {rest[0]!r}", file=sys.stderr)
                 return EXIT_REFUSED
-            return cmd_run(config_path=None, resume_id=session_id, auto_resume=False)
-        return cmd_run(config_path=None, resume_id=None, auto_resume=True)
+            return cmd_run(config_path=None, resume_id=session_id, auto_resume=False, **trust_kw)
+        return cmd_run(config_path=None, resume_id=None, auto_resume=True, **trust_kw)
     print(USAGE, file=sys.stderr)
     return EXIT_REFUSED
 
@@ -99,6 +113,19 @@ def cmd_doctor() -> int:
     return EXIT_REFUSED if unmet else EXIT_COMPLETED
 
 
+def _trust_options(args: list[str]):
+    """Strip the trust-mode flags: (trust or None, minutes or None, other args)."""
+    trust = True if "--trust-co-writes" in args else None
+    rest = [a for a in args if a != "--trust-co-writes"]
+    raw = _flag_value(rest, "--co-reapply-minutes")
+    if raw is None:
+        return trust, None, rest
+    if raw is _INVALID or not raw.isdigit():
+        return _INVALID
+    i = rest.index("--co-reapply-minutes")
+    return trust, int(raw), rest[:i] + rest[i + 2 :]
+
+
 def _flag_value(args: list[str], flag: str):
     if flag not in args:
         return None
@@ -133,14 +160,14 @@ def cmd_status(db=None) -> int:
             db.close()
 
 
-def _build_smu(topology):
+def _build_smu(topology, trust_writes: bool = False):
     from corecycler.smu.commands import detect_generation, get_commands
     from corecycler.smu.driver import RyzenSMU, core_map_blocked
 
     commands = get_commands(detect_generation(topology.family, topology.model, topology.model_name))
     if commands is None or not commands.has_co or not RyzenSMU.is_available():
         return None
-    smu = RyzenSMU(commands)
+    smu = RyzenSMU(commands, trust_writes=trust_writes)
     smu.set_topology(topology)
     map_err = core_map_blocked(smu)
     if map_err is not None:
@@ -156,6 +183,8 @@ def cmd_run(
     *,
     engine_factory=None,
     db=None,
+    trust_co_writes: bool | None = None,
+    co_reapply_minutes: int | None = None,
 ) -> int:
     from PySide6.QtCore import QCoreApplication, QLockFile
 
@@ -193,14 +222,22 @@ def cmd_run(
     tools.load_configured_paths()
     if db is None:
         db = HistoryDB()
+    smu = None
+    reapply_minutes = 0
+    trust = False
     if engine_factory is not None:
         engine = engine_factory(db, config)
     else:
+        from corecycler.config.settings import trust_co_writes_enabled
+
+        settings = load_settings()
+        trust = trust_co_writes_enabled(settings, trust_co_writes)
+        reapply_minutes = settings.co_reapply_minutes if co_reapply_minutes is None else co_reapply_minutes
         topology = detect_topology()
         if topology is None or not topology.cores:
             print("corecycler: CPU topology detection failed", file=sys.stderr)
             return EXIT_REFUSED
-        smu = _build_smu(topology)
+        smu = _build_smu(topology, trust_writes=trust)
         if smu is None:
             print(
                 "corecycler: per-core SMU access is unavailable — the tuner "
@@ -224,6 +261,12 @@ def cmd_run(
             )
             return EXIT_REFUSED
         engine = TunerEngine(db=db, topology=topology, smu=smu, backend=backend, config=config)
+        if trust:
+            print(
+                "corecycler: trust-CO-writes mode ON — CO values are assumed applied, "
+                "NOT verified (read-back unsupported on this CPU)",
+                flush=True,
+            )
 
     outcome: dict[str, int] = {}
 
@@ -279,7 +322,14 @@ def cmd_run(
         )
         return EXIT_REFUSED
 
-    app.exec()
+    from corecycler.smu.reapply import start_reapplier
+
+    reapplier = start_reapplier(smu, trust, reapply_minutes)
+    try:
+        app.exec()
+    finally:
+        if reapplier is not None:
+            reapplier.stop()
     code = outcome.get("exit", EXIT_ENGINE_ABORTED)
     _notify_outcome(code)
     return code
