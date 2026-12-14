@@ -41,7 +41,10 @@ def estimate_seconds(cfg: TunerConfig, n_cores: int) -> tuple[int, int]:
     return per_core, total
 
 
+def format_duration(seconds: int) -> str:
+    h, m = divmod(round(seconds / 60), 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
 def format_estimate(per_core: int, total: int) -> str:
-    h, m = divmod(round(total / 60), 60)
-    t = f"{h} h {m} min" if h else f"{m} min"
-    return f"Estimated: ~{t} (about {round(per_core / 60)} min per core)"
+    return f"Estimated: ~{format_duration(total)} (about {round(per_core / 60)} min per core)"

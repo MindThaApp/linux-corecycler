@@ -309,7 +309,7 @@ def main() -> int:
 
         print(USAGE)
         return 0
-    if argv and argv[0] in ("doctor", "status", "tune", "resume"):
+    if argv and argv[0] in ("doctor", "status", "tune", "resume", "retest"):
         from corecycler.cli import cli_main
 
         return cli_main(argv)

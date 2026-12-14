@@ -29,8 +29,12 @@ corecycler headless commands:
   corecycler status               list tuner sessions and their state
   corecycler tune [--config F]    start a NEW tuning session and run to the end
   corecycler resume [SESSION_ID]  resume a mid-run/paused session (newest if omitted)
+  corecycler retest [--config F] [--dry-run-plan]
+                                  compare the last tested setup with now and re-test
+                                  only what changed (--dry-run-plan: print the plan only;
+                                  without --config the tested setup's settings are used)
 
-tune/resume options:
+tune/resume/retest options:
   --trust-co-writes               trust SMU-accepted CO writes on CPUs whose CO
                                   read-back is unsupported (values are assumed,
                                   not verified); env CORECYCLER_TRUST_CO_WRITES=1
@@ -51,7 +55,7 @@ def cli_main(argv: list[str]) -> int:
         return cmd_doctor()
     if command == "status":
         return cmd_status()
-    if command in ("tune", "resume"):
+    if command in ("tune", "resume", "retest"):
         parsed = _trust_options(argv[1:])
         if parsed is _INVALID:
             print(f"corecycler {command}: --co-reapply-minutes requires a whole number >= 0", file=sys.stderr)
@@ -64,6 +68,12 @@ def cli_main(argv: list[str]) -> int:
             print("corecycler tune: --config requires a file path", file=sys.stderr)
             return EXIT_REFUSED
         return cmd_run(config_path=config_path, resume_id=None, auto_resume=False, **trust_kw)
+    if command == "retest":
+        config_path = _flag_value(args, "--config")
+        if config_path is _INVALID:
+            print("corecycler retest: --config requires a file path", file=sys.stderr)
+            return EXIT_REFUSED
+        return cmd_retest(config_path=config_path, dry_run="--dry-run-plan" in args, **trust_kw)
     if command == "resume":
         rest = [a for a in args if not a.startswith("-")]
         if len(rest) > 1:
@@ -160,6 +170,113 @@ def cmd_status(db=None) -> int:
             db.close()
 
 
+def format_plan(plan, snapshot_row: dict | None = None) -> list[str]:
+    """Human-readable re-test plan."""
+    from corecycler.tuner.estimate import format_duration
+
+    lines = []
+    if snapshot_row is not None:
+        lines.append(f"Tested setup: session #{snapshot_row['session_id']}, saved {snapshot_row['created_at'][:19]}")
+    if plan.changes:
+        lines.append("Changes since the tested setup:")
+        lines += [f"  - {c}" for c in plan.changes]
+    for w in plan.warnings:
+        lines.append(f"WARNING: {w}")
+    if plan.nothing_to_test:
+        lines.append("Everything already tested: nothing to re-test.")
+        return lines
+    lines.append(f"Planned tests (about {format_duration(plan.seconds())} in total):")
+    lines += [f"  [{i.key}] {i.label} (~{format_duration(i.seconds)})" for i in plan.items]
+    return lines
+
+
+def cmd_retest(
+    config_path: str | None,
+    dry_run: bool,
+    *,
+    db=None,
+    current_factory=None,
+    engine_factory=None,
+    trust_co_writes: bool | None = None,
+    co_reapply_minutes: int | None = None,
+) -> int:
+    """Plan a re-test from the newest tested-setup snapshot and run it."""
+    from corecycler.history.db import HistoryDB
+    from corecycler.tuner import persistence as tp
+    from corecycler.tuner import retest as rt
+    from corecycler.tuner.config import TunerConfig
+
+    own_db = db is None
+    if db is None:
+        db = HistoryDB()
+    try:
+        row = tp.get_latest_snapshot(db)
+        snapshot = rt.load_snapshot(row["snapshot_json"]) if row else None
+        if snapshot is None:
+            print("corecycler retest: no tested setup yet -- finish a full tune first", file=sys.stderr)
+            return EXIT_REFUSED
+        if config_path is not None:
+            try:
+                config = TunerConfig.from_json(Path(config_path).read_text())
+            except OSError as e:
+                print(f"corecycler: cannot read config: {e}", file=sys.stderr)
+                return EXIT_REFUSED
+        else:
+            session = tp.get_session(db, row["session_id"])
+            config = TunerConfig.from_json(session.config_json if session else "{}")
+        errors = config.validate()
+        if errors:
+            print("corecycler: invalid config: " + "; ".join(errors), file=sys.stderr)
+            return EXIT_REFUSED
+        current = (current_factory or _current_setup)(config, rt.proven_offsets(snapshot), trust_co_writes)
+        if current is None:
+            return EXIT_REFUSED
+        plan = rt.plan_retest(snapshot, current)
+        for line in format_plan(plan, row):
+            print(line, flush=True)
+        if dry_run or plan.nothing_to_test:
+            return EXIT_COMPLETED
+        spec = rt.build_spec(plan, snapshot, [i.key for i in plan.items])
+        return cmd_run(
+            config_path=None,
+            resume_id=None,
+            auto_resume=False,
+            engine_factory=engine_factory,
+            db=db,
+            trust_co_writes=trust_co_writes,
+            co_reapply_minutes=co_reapply_minutes,
+            config=config,
+            retest_spec=spec,
+        )
+    finally:
+        if own_db:
+            db.close()
+
+
+def _current_setup(config, cores, trust_co_writes: bool | None):
+    """The current setup (read-only): CO values applied now, limits, versions, recipe."""
+    from corecycler.config.settings import trust_co_writes_enabled
+    from corecycler.engine.backends import get_backend, load_all
+    from corecycler.engine.topology import detect_topology
+    from corecycler.tuner import retest as rt
+
+    load_all()
+    tools.load_configured_paths()
+    topology = detect_topology()
+    if topology is None or not topology.cores:
+        print("corecycler: CPU topology detection failed", file=sys.stderr)
+        return None
+    smu = _build_smu(topology, trust_writes=trust_co_writes_enabled(load_settings(), trust_co_writes))
+
+    def available(tool: str) -> bool:
+        try:
+            return get_backend(tool).is_available()
+        except KeyError:
+            return False
+
+    return rt.current_state(config, smu, sorted(cores), topology.model_name, available=available)
+
+
 def _build_smu(topology, trust_writes: bool = False):
     from corecycler.smu.commands import detect_generation, get_commands
     from corecycler.smu.driver import RyzenSMU, core_map_blocked
@@ -185,6 +302,8 @@ def cmd_run(
     db=None,
     trust_co_writes: bool | None = None,
     co_reapply_minutes: int | None = None,
+    config=None,
+    retest_spec: dict | None = None,
 ) -> int:
     from PySide6.QtCore import QCoreApplication, QLockFile
 
@@ -212,7 +331,8 @@ def cmd_run(
     from corecycler.tuner.config import TunerConfig
     from corecycler.tuner.engine import TunerEngine
 
-    config = TunerConfig()
+    if config is None:
+        config = TunerConfig()
     if config_path is not None:
         try:
             config = TunerConfig.from_json(Path(config_path).read_text())
@@ -316,6 +436,8 @@ def cmd_run(
                 return EXIT_REFUSED
             session = sessions[0]
         engine.resume(session.id)
+    elif retest_spec is not None:
+        engine.start_retest(retest_spec)
     else:
         engine.start()
 
