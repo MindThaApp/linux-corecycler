@@ -257,6 +257,33 @@ To stop it, untick the option (while no session runs in the service), or run
 aborted, and its cores revert to their baselines). The headless equivalent of the
 service is `corecycler service`.
 
+### Per-core start values and session limits
+
+**Per-core start values** gives each core its own start value instead of one for all
+(`"start_offsets": {"0": -15, "1": -10}`; cores left out use the single start value).
+Typed values are untested: each core searches from its value, a failure there counts as
+a failed start, and only stock (0) is treated as proven until the core confirms.
+
+**Session clocks and limits** sets Fmax, the STAPM/slow/fast power limits (all three or
+none) and the iGPU clock cap before the session starts (`"session_fmax_mhz"`,
+`"session_power_w"`, `"session_igpu_mhz"`; 0 or empty = leave as is). If one cannot be
+applied, the session does not start. The values are recorded with the session and its
+tested setup, so the results are known to be proven at those clocks.
+
+### Editing resume values
+
+The unfinished-session panel lists each core's phase, its proven value and a
+**Resume from** value. Change a value and press **Apply resume values** (not while a
+session runs):
+
+- Closer to 0 than proven: taken as known good; the core searches further from there.
+- More negative than proven: untested; the core confirms it first and backs off if it
+  fails. A confirmed core keeps its proven value as the back-off bound.
+
+Values outside the CPU's range (-50..0 by default, or the driver's limits) are refused
+and nothing is stored. Every edit is logged in the session events and the log, and the
+table marks edited cores (untested ones as such).
+
 ### State machine
 
 ```text
@@ -345,6 +372,22 @@ any cap, and put back after each step, on stop, pause, abort and exit. If the ap
 while a cap is live, the next start restores it. When the limit cannot be written
 (no root, no cpufreq) or the driver ignores it, the confirm runs at full clock and the
 log says why; the verdict is not affected.
+
+### Clock wobble and sweep
+
+Two options next to the clock steps add clock movement to the confirm slots of the
+core under test (only that core; the others keep their clocks):
+
+- **Clock wobble** (`"clock_wobble_pct"`, 0 = off): every 2-6 s the cap moves to a
+  random value within that many percent of the current step's target (for example
+  80 % +/- 5 %), clamped to 10-100 %.
+- **Clock sweep** (`"clock_sweep": true`, `"clock_sweep_min_pct"`, default 40): the
+  fixed steps are replaced by a random walk across `[min, 100] %` for the whole
+  confirm, re-targeted every 2-6 s.
+
+Both use the same `scaling_max_freq` cap and record as the clock steps, so the original
+limits are always restored (also after a crash). A failure names the cap it happened
+at, e.g. `... (clock cap at 63% when it failed)`. The run-time estimate does not change.
 
 ### Re-test only what changed
 
@@ -467,3 +510,62 @@ The top of the ZenSMU tab holds workload profiles: a named bundle of a tuned CPU
 - A profile is **Proven** when its Fmax and iGPU cap stay within the clocks its chosen results were proven at (Stock is always fine; an automatic iGPU clock counts as the card maximum). Otherwise it is **Unproven**; hover the badge for the reasons.
 - **Apply** shows the planned steps and asks first. Lowering clocks applies power limits and clocks first and the core offsets last. Raising clocks applies the offsets first, then the clocks and limits, so deep offsets never meet a higher clock. If any step fails, the app rolls back. Unproven profiles need an extra "Apply anyway" confirmation, and nothing can be applied while a tuning session is running.
 - **Auto-switch** (off by default) applies a profile when a listed program starts or stops. Rules match a process name or command line (case-insensitive substring or `*` glob; separate alternatives with `|`). A change must hold for two checks (about 6 seconds) before it is applied. It never switches while tuning and never applies an Unproven profile.
+
+## Emergency: Panic and Restore good
+
+### Panic
+
+The red **Panic** button in the toolbar (always visible, no confirmation) and
+`corecycler panic` put everything back to stock:
+
+1. A record of what was live is saved first, in
+   `~/.local/share/corecycler/panic/panic-<date>-<time>.json` (never overwritten): the
+   Curve Optimizer values, iGPU CO, Fmax, power limits, iGPU clock cap, CPU clock caps
+   and the session's proven values.
+2. Tuning stops: the session in this window is aborted; a background service session is
+   stopped with `systemctl stop corecycler-tuner.service`.
+3. Every Curve Optimizer value and the iGPU CO go to 0.
+4. CPU clock caps and the iGPU clock cap are restored.
+5. The stored values that trust mode re-applies after sleep are cleared.
+
+Fmax and power limits are only recorded, not changed. Each step runs even when another
+fails, and the result dialog (or output) lists every step.
+
+### Panic shortcut
+
+`sudo corecycler panic --install-sudoers` (or the **Panic shortcut** checkbox in the
+ZenSMU tab, which explains the rule and asks first) adds
+`/etc/sudoers.d/corecycler-panic`. It lets only your user run exactly the panic command
+as root without a password; the file is checked with `visudo -c` before it is put in
+place, and an existing file the app did not write is never replaced or removed. The
+command then prints how to bind `sudo -n <command>` to a key in GNOME (Settings >
+Keyboard > Custom Shortcuts). `--remove-sudoers` (or unticking) removes it.
+
+If the Python or the app's files can be changed by your user (a virtualenv or source
+checkout in your home), the rule in effect lets your user run code as root; the
+installer warns when that is the case.
+
+### Restore last known good
+
+**Restore good** in the toolbar and `corecycler restore-good` apply only proven values:
+from the newest panic record, else the newest session's confirmed values and its tested
+setup, never a value that was still under test. The recorded iGPU clock cap is applied
+too, and Fmax and power limits only when they differ from the recorded ones. A preview
+is shown first and nothing changes until you confirm (`--yes` skips the question in the
+CLI). It is refused while a tuning session runs.
+
+## Raising a clock above the proven one
+
+Tuned values are proven at the Fmax and iGPU clock they were tested at. Raising Fmax
+(ZenSMU PBO apply, applying a zensmu profile or saving it for boot, applying a workload
+profile that uses the active tuned result) or the iGPU clock cap above that clock (more
+than 25 MHz) opens a warning:
+
+- **Back off and re-test (recommended)**: moves the chosen cores (all by default) the
+  chosen number of steps (default 5) toward 0, never past it, writes those values
+  before the clock goes up, applies the higher clock, then starts a re-test of the
+  backed-off values at the new clock. With **Search deeper again from there** it starts
+  a normal tune from the backed-off values instead.
+- **Apply anyway**: applies the higher clock and marks the tuned result *(unproven)* in
+  the Tuning results list until it is re-tested.
+- **Cancel**: changes nothing.
