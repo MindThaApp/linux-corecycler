@@ -1021,6 +1021,19 @@ class TunerEngine(QObject):
             load_all()
             return get_backend(name)
 
+    def _retreat_offset(self, cs: CoreState) -> int | None:
+        """Next value to test when a core has failed and never passed: the
+        start offset itself first, then one coarse step at a time toward stock
+        (0), never past it. None when there is nothing safer left to try."""
+        start = self._config.start_offset
+        cur = cs.current_offset
+        if start == 0 or cur == 0:
+            return None
+        if self._is_more_aggressive(cur, start):
+            return start
+        step = self._config.coarse_step
+        return min(cur + step, 0) if cur < 0 else max(cur - step, 0)
+
     def _advance_core(self, core_id: int, passed: bool) -> None:
         """State machine transitions for a single core."""
         cs = self._core_states[core_id]
@@ -1089,7 +1102,19 @@ class TunerEngine(QObject):
                     cs.current_offset = cfg.max_offset
 
             case TunerPhase.COARSE_SEARCH:
-                if passed:
+                if passed and cs.coarse_fail_offset is not None:
+                    # A pass while retreating below the start offset: the
+                    # first passing value is the floor; fine-search toward the
+                    # failure above it, never re-testing the failed value.
+                    cs.best_offset = cs.current_offset
+                    cs.phase = TunerPhase.FINE_SEARCH
+                    cs.current_offset = cs.best_offset + direction * cfg.fine_step
+                    if (direction < 0 and cs.current_offset <= cs.coarse_fail_offset) or (
+                        direction > 0 and cs.current_offset >= cs.coarse_fail_offset
+                    ):
+                        cs.phase = TunerPhase.SETTLED
+                        cs.current_offset = cs.best_offset
+                elif passed:
                     cs.best_offset = cs.current_offset
                     next_offset = cs.current_offset + direction * self._get_coarse_step(cs)
                     if self._exceeds_max(next_offset):
@@ -1104,7 +1129,20 @@ class TunerEngine(QObject):
                         # Never passed — check abort threshold
                         if cs.current_offset == cfg.start_offset + direction * cfg.coarse_step:
                             self._consecutive_start_failures += 1
-                        cs.phase = TunerPhase.SETTLED  # nothing we can do
+                        retreat = self._retreat_offset(cs)
+                        if retreat is None:
+                            cs.phase = TunerPhase.SETTLED  # failed at stock: nothing left to try
+                            cs.current_offset = cs.baseline_offset
+                        else:
+                            # The untested start offset is not trusted: walk
+                            # back toward stock until a value passes. Stock is
+                            # now the only proven-safe floor for this core.
+                            cs.baseline_offset = 0
+                            cs.current_offset = retreat
+                            self.log_message.emit(
+                                f"Core {core_id}: failed with no passing value; retreating toward stock, "
+                                f"testing {retreat}"
+                            )
                     else:
                         # Fine search between best_offset and coarse_fail
                         cs.phase = TunerPhase.FINE_SEARCH

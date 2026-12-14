@@ -1520,3 +1520,66 @@ class TestMemoryStageAcrossMachines:
         share = launched[0][1]["memory_mb"]
         assert share * 8 <= 4 * 1024
         assert "cgroup limit 4096 MB" in next(m for m in messages if "memory budget" in m)
+
+
+def _retreat_engine(db, tmp_path, monkeypatch, start):
+    instance = TunerEngine(
+        db=db,
+        topology=_topo(),
+        smu=_smu(),
+        backend=_backend(),
+        config=_config(start_offset=start),
+        work_dir=tmp_path,
+    )
+    monkeypatch.setattr(instance, "_start_worker", MagicMock())
+    monkeypatch.setattr(eng.QTimer, "singleShot", lambda _ms, fn: None)
+    instance.start()
+    cs = instance._core_states[0]
+    cs.phase = TunerPhase.COARSE_SEARCH
+    cs.current_offset = start - 5  # the first coarse step past the start
+    return instance, cs
+
+
+class TestRetreatBelowStart:
+    """A start offset that is itself unstable is not trusted: the tuner walks
+    back toward stock (0) until a value passes, then fine-searches above it."""
+
+    def test_a_first_step_failure_tests_the_start_itself(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, -10)
+        engine._advance_core(0, False)
+        assert cs.phase == TunerPhase.COARSE_SEARCH
+        assert cs.current_offset == -10
+        assert cs.baseline_offset == 0  # stock is the only proven-safe floor now
+
+    def test_the_retreat_steps_toward_stock(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, -10)
+        engine._advance_core(0, False)  # -15 fails -> -10
+        engine._advance_core(0, False)  # -10 fails -> -5
+        assert cs.current_offset == -5
+        assert cs.phase == TunerPhase.COARSE_SEARCH
+
+    def test_a_pass_during_the_retreat_fine_searches_above_it(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, -10)
+        engine._advance_core(0, False)  # -15 fails -> -10
+        engine._advance_core(0, False)  # -10 fails -> -5
+        engine._advance_core(0, True)  # -5 passes
+        assert cs.best_offset == -5
+        assert cs.phase == TunerPhase.FINE_SEARCH
+        assert cs.current_offset == -6
+
+    def test_the_retreat_never_goes_past_stock(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, -7)
+        engine._advance_core(0, False)  # -12 fails -> -7
+        engine._advance_core(0, False)  # -7 fails -> -2
+        engine._advance_core(0, False)  # -2 fails -> 0
+        assert cs.current_offset == 0
+        engine._advance_core(0, False)  # stock fails: nothing left to try
+        assert cs.phase == TunerPhase.SETTLED
+        assert cs.current_offset == 0
+        assert cs.best_offset is None
+
+    def test_a_stock_start_still_settles_at_stock(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
+        engine._advance_core(0, False)
+        assert cs.phase == TunerPhase.SETTLED
+        assert cs.baseline_offset == 0
