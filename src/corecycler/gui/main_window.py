@@ -873,6 +873,11 @@ class MainWindow(QMainWindow):
         if self._history_db is None:
             log.info("auto-resume: no database available")
             return
+        from corecycler.config.settings import load_settings
+
+        if load_settings().auto_resume_service:
+            log.info("auto-resume: left to the background service")
+            return
         session = tp.pick_auto_resume_session(self._history_db)
         if session is None:
             log.info("auto-resume: no mid-run session to resume")

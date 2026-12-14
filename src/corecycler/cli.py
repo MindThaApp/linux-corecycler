@@ -12,6 +12,8 @@ from corecycler.config import tools
 from corecycler.config.settings import load_settings
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from corecycler.config.tools import Resolution
 
 EXIT_COMPLETED = 0
@@ -29,12 +31,15 @@ corecycler headless commands:
   corecycler status               list tuner sessions and their state
   corecycler tune [--config F]    start a NEW tuning session and run to the end
   corecycler resume [SESSION_ID]  resume a mid-run/paused session (newest if omitted)
+  corecycler service               background service: continue the newest unfinished
+                                  session after a crash or reboot (or the session the
+                                  app asked for); used by corecycler-tuner.service
   corecycler retest [--config F] [--dry-run-plan]
                                   compare the last tested setup with now and re-test
                                   only what changed (--dry-run-plan: print the plan only;
                                   without --config the tested setup's settings are used)
 
-tune/resume/retest options:
+tune/resume/retest/service options:
   --trust-co-writes               trust SMU-accepted CO writes on CPUs whose CO
                                   read-back is unsupported (values are assumed,
                                   not verified); env CORECYCLER_TRUST_CO_WRITES=1
@@ -55,13 +60,15 @@ def cli_main(argv: list[str]) -> int:
         return cmd_doctor()
     if command == "status":
         return cmd_status()
-    if command in ("tune", "resume", "retest"):
+    if command in ("tune", "resume", "retest", "service"):
         parsed = _trust_options(argv[1:])
         if parsed is _INVALID:
             print(f"corecycler {command}: --co-reapply-minutes requires a whole number >= 0", file=sys.stderr)
             return EXIT_REFUSED
         trust, minutes, args = parsed
         trust_kw = {"trust_co_writes": trust, "co_reapply_minutes": minutes}
+    if command == "service":
+        return cmd_service(**trust_kw)
     if command == "tune":
         config_path = _flag_value(args, "--config")
         if config_path is _INVALID:
@@ -304,19 +311,36 @@ def cmd_run(
     co_reapply_minutes: int | None = None,
     config=None,
     retest_spec: dict | None = None,
+    app_lock: bool = True,
+    tuner_lock=None,
+    pause_requested: Callable[[], bool] | None = None,
 ) -> int:
-    from PySide6.QtCore import QCoreApplication, QLockFile
+    """Run one session to its end. The background service passes its already
+    held ``tuner_lock``, skips the app lock (the window may stay open as a
+    viewer) and polls ``pause_requested`` once a second."""
+    from PySide6.QtCore import QCoreApplication, QLockFile, QTimer
 
+    from corecycler import service as svc
     from corecycler.config.paths import user_home
 
     app = QCoreApplication.instance() or QCoreApplication(sys.argv[:1])
 
-    lock_dir = user_home() / ".local" / "share" / "corecycler"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    instance_lock = QLockFile(str(lock_dir / "corecycler.lock"))
-    if not instance_lock.tryLock(0):
-        print("corecycler: another instance is already running.", file=sys.stderr)
-        return EXIT_LOCKED
+    instance_lock = None
+    if app_lock:
+        lock_dir = user_home() / ".local" / "share" / "corecycler"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        instance_lock = QLockFile(str(lock_dir / "corecycler.lock"))
+        if not instance_lock.tryLock(0):
+            print("corecycler: another instance is already running.", file=sys.stderr)
+            return EXIT_LOCKED
+    if tuner_lock is None:
+        tuner_lock = svc.acquire_tuner_lock()
+        if tuner_lock is None:
+            print(
+                "corecycler: a tuner is already running (the background service or another instance).",
+                file=sys.stderr,
+            )
+            return EXIT_LOCKED
 
     from corecycler.engine import freq_cap
 
@@ -406,9 +430,17 @@ def cmd_run(
     engine.log_message.connect(lambda m: print(m, flush=True))
     engine.session_completed.connect(lambda _p: finish(EXIT_COMPLETED, force=True))
 
+    def finish_after_test(code: int) -> None:
+        # A pause takes effect after the test in flight: exiting under a live
+        # worker would kill the stress run mid-verdict.
+        if getattr(engine, "test_in_flight", False):
+            QTimer.singleShot(500, lambda: finish_after_test(code))
+            return
+        finish(code)
+
     def on_status(status: str) -> None:
         if status == "paused":
-            finish(EXIT_PAUSED)
+            finish_after_test(EXIT_PAUSED)
         elif status == "quarantined":
             finish(EXIT_QUARANTINED)
         elif status == "idle":
@@ -452,15 +484,195 @@ def cmd_run(
 
     from corecycler.smu.reapply import start_reapplier
 
+    poller = None
+    if pause_requested is not None:
+
+        def poll_pause() -> None:
+            if pause_requested() and engine.status in ("running", "validating", "hunting"):
+                print("corecycler: pause requested -- pausing after the current test", flush=True)
+                engine.pause()
+
+        poller = QTimer()
+        poller.setInterval(1000)
+        poller.timeout.connect(poll_pause)
+        poller.start()
+
     reapplier = start_reapplier(smu, trust, reapply_minutes)
     try:
         app.exec()
     finally:
+        if poller is not None:
+            poller.stop()
         if reapplier is not None:
             reapplier.stop()
     code = outcome.get("exit", EXIT_ENGINE_ABORTED)
     _notify_outcome(code)
     return code
+
+
+def _service_hold(db, session_id: int, reason: str, *, pause: bool = False) -> None:
+    """Stop continuing a session automatically, with a reason the app shows.
+
+    Quiet on purpose (see HistoryDB.set_service_state): the next resume must
+    still see the reboot. The status stays as the crash left it, so a later
+    Resume attributes the crash exactly as it would have; only a pause the
+    user asked for marks it paused.
+    """
+    from corecycler.tuner import persistence as tp
+    from corecycler.tuner.engine import _read_boot_id
+
+    session = tp.get_session(db, session_id)
+    if session is not None and session.service_note != reason:
+        tp.log_event(db, session_id, f"Background service: {reason}", _read_boot_id(), severity="warning")
+    tp.set_service_state(db, session_id, note=reason, status="paused" if pause else None)
+    print(f"corecycler service: session #{session_id} not resumed -- {reason}", flush=True)
+
+
+def _settle(seconds: float, sleep: Callable[[float], None], pause_requested: Callable[[], bool]) -> bool:
+    """Wait for the desktop to settle; False when a pause was asked for meanwhile."""
+    left = seconds
+    while left > 0:
+        if pause_requested():
+            return False
+        step = min(1.0, left)
+        sleep(step)
+        left -= step
+    return not pause_requested()
+
+
+def cmd_service(
+    *,
+    db=None,
+    engine_factory=None,
+    zen=None,
+    read_limits=None,
+    sleep: Callable[[float], None] | None = None,
+    uptime: Callable[[], float] | None = None,
+    run=None,
+    trust_co_writes: bool | None = None,
+    co_reapply_minutes: int | None = None,
+) -> int:
+    """The background service: continue tuning after a crash or reboot.
+
+    Runs the session the app asked for (start/resume request), else the newest
+    mid-run session, headless until it finishes, pauses or quarantines. Before
+    an automatic resume it counts against the per-session limit and waits for
+    the desktop to settle; after a reboot it puts the session's Fmax and power
+    limits back first, and pauses instead of tuning under different ones.
+    """
+    import time
+
+    from PySide6.QtCore import QCoreApplication
+
+    from corecycler import service as svc
+    from corecycler.engine import freq_cap
+    from corecycler.history.db import HistoryDB
+    from corecycler.tuner import persistence as tp
+    from corecycler.tuner.config import TunerConfig
+    from corecycler.tuner.engine import _read_boot_id, _rebooted_since
+
+    sleep = sleep or time.sleep
+    uptime = uptime or svc.uptime_seconds
+    run = run or cmd_run
+    QCoreApplication.instance() or QCoreApplication(sys.argv[:1])
+
+    lock = svc.acquire_tuner_lock(wait_ms=10_000)
+    if lock is None:
+        print("corecycler service: a tuner is already running -- not starting a second one", file=sys.stderr)
+        return EXIT_LOCKED
+    own_db = db is None
+    try:
+        settings = load_settings()
+        request = svc.take_request()
+        if not settings.auto_resume_service:
+            print("corecycler service: continuing after a crash is turned off -- nothing to do", flush=True)
+            return EXIT_COMPLETED
+        stale_cap = freq_cap.restore_stale()
+        if stale_cap:
+            print(f"corecycler service: {stale_cap}", flush=True)
+        if db is None:
+            db = HistoryDB()
+        common = {
+            "engine_factory": engine_factory,
+            "db": db,
+            "trust_co_writes": trust_co_writes,
+            "co_reapply_minutes": co_reapply_minutes,
+            "app_lock": False,
+            "tuner_lock": lock,
+            "pause_requested": svc.take_pause_request,
+        }
+        if request is not None and request["action"] == "start":
+            svc.take_pause_request()  # a pause aimed at an earlier run
+            print("corecycler service: starting a new session for the app", flush=True)
+            spec = request.get("retest_spec")
+            return run(
+                None,
+                None,
+                False,
+                config=TunerConfig.from_json(request["config"]),
+                retest_spec=spec if isinstance(spec, dict) else None,
+                **common,
+            )
+
+        if request is not None:
+            session = tp.get_session(db, request["session_id"])
+            if session is None:
+                print(f"corecycler service: session #{request['session_id']} not found", file=sys.stderr)
+                return EXIT_REFUSED
+            automatic = False
+        else:
+            session = tp.pick_auto_resume_session(db)
+            if session is None:
+                print("corecycler service: no unfinished session to continue", flush=True)
+                return EXIT_COMPLETED
+            automatic = True
+        sid = session.id
+        svc.take_pause_request()
+        # Decide reboot vs app exit BEFORE anything is written for this session.
+        rebooted = _rebooted_since(db.latest_session_activity(sid))
+
+        if automatic:
+            used, limit = session.service_resumes, max(1, settings.service_max_auto_resumes)
+            if used >= limit:
+                _service_hold(
+                    db,
+                    sid,
+                    f"Stopped continuing automatically after {used} automatic resumes of this session. "
+                    "Check the log, then Resume.",
+                )
+                return EXIT_PAUSED
+            tp.set_service_state(db, sid, resumes=used + 1, note="")
+            tp.log_event(db, sid, f"Background service: automatic resume {used + 1} of {limit}", _read_boot_id())
+            wait = max(0.0, settings.service_settle_seconds - uptime())
+            if wait > 0:
+                print(f"corecycler service: waiting {wait:.0f} s for the desktop to settle", flush=True)
+                if not _settle(wait, sleep, svc.take_pause_request):
+                    _service_hold(db, sid, "Paused from the app before the automatic resume started.", pause=True)
+                    return EXIT_PAUSED
+        else:
+            tp.set_service_state(db, sid, resumes=0, note="")
+
+        limits = svc.parse_limits(session.limits_json)
+        if rebooted and limits:
+            ok, lines = svc.reapply_limits(limits, zen=zen, read=read_limits)
+            for line in lines:
+                print(f"corecycler service: {line}", flush=True)
+                tp.log_event(db, sid, f"Background service: {line}", _read_boot_id())
+            if not ok:
+                _service_hold(
+                    db,
+                    sid,
+                    "The session's Fmax/power limits could not be restored after the reboot, so it was "
+                    f"not resumed under different conditions ({lines[-1]}). Restore them, then Resume.",
+                )
+                return EXIT_PAUSED
+
+        print(f"corecycler service: resuming session #{sid}", flush=True)
+        return run(None, sid, False, **common)
+    finally:
+        if own_db and db is not None:
+            db.close()
+        lock.unlock()
 
 
 _OUTCOME_NOTES = {

@@ -13,6 +13,25 @@ import contextlib
 import os
 from pathlib import Path
 
+# The background service runs as root with no SUDO_USER; it names the user whose
+# data it works on here, so it shares the GUI's database, settings and logs.
+OWNER_ENV = "CORECYCLER_USER"
+
+
+def _service_owner():
+    """passwd entry named by CORECYCLER_USER, only for root without SUDO_USER."""
+    if os.environ.get("SUDO_USER"):
+        return None
+    name = os.environ.get(OWNER_ENV, "").strip()
+    if not name or name == "root":
+        return None
+    import pwd
+
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        return None
+
 
 def user_home() -> Path:
     """Home directory of the invoking user — SUDO_USER-aware under sudo."""
@@ -23,6 +42,9 @@ def user_home() -> Path:
 
             with contextlib.suppress(KeyError):
                 return Path(pwd.getpwnam(sudo_user).pw_dir)
+        owner = _service_owner()
+        if owner is not None:
+            return Path(owner.pw_dir)
     return Path.home()
 
 
@@ -40,6 +62,9 @@ def invoking_uid() -> int:
         sudo_uid = os.environ.get("SUDO_UID", "")
         if sudo_uid.isdigit():
             return int(sudo_uid)
+        owner = _service_owner()
+        if owner is not None:
+            return owner.pw_uid
     return os.geteuid()
 
 
@@ -73,7 +98,8 @@ def ensure_work_dir(configured: str = "") -> Path:
 def fix_sudo_ownership(*paths: Path) -> None:
     """chown root-created state files/dirs back to the invoking user.
 
-    No-op unless running as root under sudo. Never raises: ownership repair
+    No-op unless running as root under sudo (or as the background service,
+    which names its user in CORECYCLER_USER). Never raises: ownership repair
     must not break the write that just succeeded — a root-owned file is
     strictly less bad than losing the data.
     """
@@ -82,7 +108,10 @@ def fix_sudo_ownership(*paths: Path) -> None:
     uid = os.environ.get("SUDO_UID", "")
     gid = os.environ.get("SUDO_GID", "")
     if not (uid.isdigit() and gid.isdigit()):
-        return
+        owner = _service_owner()
+        if owner is None:
+            return
+        uid, gid = str(owner.pw_uid), str(owner.pw_gid)
     for p in paths:
         with contextlib.suppress(OSError):
             if p.exists():

@@ -785,3 +785,16 @@ def assume_clean_shutdown(monkeypatch):
     import corecycler.tuner.engine as engine_mod
 
     monkeypatch.setattr(engine_mod, "last_boot_ended_cleanly", lambda timeout=15.0: True)
+
+
+@pytest.fixture(autouse=True)
+def isolated_service_state(tmp_path, monkeypatch):
+    """The background-service lock, requests and the app settings live in a
+    per-test folder: never the real ones (a real session may be running)."""
+    from corecycler import service
+    from corecycler.config import settings
+
+    monkeypatch.delenv("CORECYCLER_USER", raising=False)
+    monkeypatch.setattr(service, "state_dir", lambda: tmp_path / "service-state")
+    monkeypatch.setattr(settings, "CONFIG_DIR", tmp_path / "config")
+    yield tmp_path / "service-state"

@@ -82,3 +82,8 @@ class TunerSession:
     validation_requeue: str = "[]"  # JSON list of cores owing a solo re-test
     # Re-test session: JSON of the planned tests (see tuner.retest); "" = a normal tune.
     retest_json: str = ""
+    # Fmax/power limits at session start (JSON; "" = not recorded), and the
+    # background service's automatic-resume count and last note.
+    limits_json: str = ""
+    service_resumes: int = 0
+    service_note: str = ""

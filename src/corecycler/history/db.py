@@ -162,7 +162,7 @@ class TelemetrySample:
 class HistoryDB:
     """Crash-safe SQLite database for test run history."""
 
-    SCHEMA_VERSION = 16
+    SCHEMA_VERSION = 17
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self._db_path = Path(db_path)
@@ -337,7 +337,10 @@ CREATE TABLE IF NOT EXISTS tuner_sessions (
     validation_half     INTEGER NOT NULL DEFAULT 0,
     validation_dirty    INTEGER NOT NULL DEFAULT 0,
     validation_requeue  TEXT    NOT NULL DEFAULT '[]',
-    retest_json         TEXT    NOT NULL DEFAULT ''
+    retest_json         TEXT    NOT NULL DEFAULT '',
+    limits_json         TEXT    NOT NULL DEFAULT '',
+    service_resumes     INTEGER NOT NULL DEFAULT 0,
+    service_note        TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS tuner_core_states (
@@ -701,6 +704,21 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
 """
         )
 
+    # v16 -> v17: the session records the Fmax/power limits it started under
+    # (re-applied by the background service after a reboot), and the service's
+    # automatic-resume count and last note. Additive only.
+    @staticmethod
+    def _migrate_v17(conn: sqlite3.Connection) -> None:
+        HistoryDB._add_columns(
+            conn,
+            "tuner_sessions",
+            [
+                ("limits_json", "TEXT NOT NULL DEFAULT ''"),
+                ("service_resumes", "INTEGER NOT NULL DEFAULT 0"),
+                ("service_note", "TEXT NOT NULL DEFAULT ''"),
+            ],
+        )
+
     _MIGRATIONS: dict[int, str | callable] = {
         2: _migrate_v2,
         3: _DDL_MIGRATE_V3,
@@ -717,6 +735,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
         14: _migrate_v14,
         15: _DDL_MIGRATE_V15,
         16: _migrate_v16,
+        17: _migrate_v17,
     }
 
     # ------------------------------------------------------------------
@@ -1210,6 +1229,22 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
             (status, self._now_iso(), session_id),
         )
 
+    def set_session_limits(self, session_id: int, limits_json: str) -> None:
+        self.__conn.execute(
+            "UPDATE tuner_sessions SET limits_json=?, updated_at=? WHERE id=?",
+            (limits_json, self._now_iso(), session_id),
+        )
+
+    def set_service_state(
+        self, session_id: int, *, resumes: int | None = None, note: str | None = None, status: str | None = None
+    ) -> None:
+        """Background-service bookkeeping. Leaves updated_at alone on purpose:
+        resume tells a reboot from an app exit by the session's last write, and
+        the service's own notes must not make a crash look like a clean exit."""
+        for column, value in (("service_resumes", resumes), ("service_note", note), ("status", status)):
+            if value is not None:
+                self.__conn.execute(f"UPDATE tuner_sessions SET {column}=? WHERE id=?", (value, session_id))
+
     def get_tuner_session(self, session_id: int) -> TunerSession | None:
         row = self.__conn.execute("SELECT * FROM tuner_sessions WHERE id=?", (session_id,)).fetchone()
         if row is None:
@@ -1673,6 +1708,9 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
             validation_dirty=bool(row["validation_dirty"]),
             validation_requeue=row["validation_requeue"] or "[]",
             retest_json=row["retest_json"] or "",
+            limits_json=row["limits_json"] or "",
+            service_resumes=row["service_resumes"] or 0,
+            service_note=row["service_note"] or "",
         )
 
     def _execute_raw(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:

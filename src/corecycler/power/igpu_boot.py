@@ -5,16 +5,15 @@ from __future__ import annotations
 import logging
 import os
 import re
-import subprocess
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+from corecycler.systemd_files import MARKER, SystemdManaged
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-MARKER = "# Managed by CoreCycler"
 _LIB = "usr/local/lib/corecycler"
 _SCRIPT = f"{_LIB}/igpu-clock-apply.sh"
 _CONF = "etc/corecycler/igpu-clock.conf"
@@ -24,7 +23,6 @@ _RESUME = "corecycler-igpu-clock-resume.service"
 _CHECK_SVC = "corecycler-igpu-clock-check.service"
 _TIMER = "corecycler-igpu-clock-check.timer"
 _EXEC = "/" + _SCRIPT
-_TIMEOUT = 30
 MIN_MHZ, MAX_MHZ, MAX_CHECK_MIN = 100, 10000, 1440
 
 APPLY_SCRIPT = (
@@ -128,17 +126,7 @@ class BootStatus(NamedTuple):
     check_minutes: int = 5
 
 
-class IgpuBoot:
-    def __init__(
-        self,
-        root: Path = Path("/"),
-        run: Callable[..., Any] = subprocess.run,
-        dry_run: bool = False,
-    ) -> None:
-        self._root = Path(root)
-        self._run = run
-        self._dry = dry_run
-
+class IgpuBoot(SystemdManaged):
     def _p(self, rel: str) -> Path:
         return self._root / rel
 
@@ -151,27 +139,6 @@ class IgpuBoot:
             self._p(_SCRIPT),
             *(self._unit_p(n) for n in (_SVC, _RESUME, _CHECK_SVC, _TIMER)),
         ]
-
-    @staticmethod
-    def _ours(path: Path) -> bool:
-        try:
-            with open(path) as f:
-                return any(line.strip() == MARKER for line in f)
-        except OSError:
-            return False
-
-    def _systemctl(self, *args: str) -> tuple[bool, str]:
-        argv = ["systemctl", *args]
-        if self._dry:
-            log.info("dry-run: %s", " ".join(argv))
-            return True, ""
-        try:
-            r = self._run(argv, capture_output=True, text=True, timeout=_TIMEOUT)
-        except (OSError, subprocess.SubprocessError) as e:
-            return False, str(e)
-        if r.returncode != 0:
-            return False, (getattr(r, "stderr", "") or "").strip() or f"exit {r.returncode}"
-        return True, ""
 
     def _write(self, path: Path, text: str, mode: int) -> None:
         if self._dry:

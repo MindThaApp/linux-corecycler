@@ -476,6 +476,7 @@ class TestEngineInitiatedStops:
         ns._retest_panel = MagicMock()
         ns._retest_btn = MagicMock()
         ns._update_retest_estimate = MagicMock()
+        ns._release_tuner_lock = MagicMock()
         return ns
 
     def test_engine_self_abort_reenables_ui(self):

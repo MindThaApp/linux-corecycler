@@ -39,12 +39,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from corecycler import service as svc
 from corecycler.engine.backends.base import FFTPreset, StressMode
 from corecycler.engine.sequence import MIX_ROTATION, MIX_WORKLOAD_IDS, MIX_WORKLOAD_TOOL
 from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_label, theme
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
+from corecycler.service_install import TunerService, current_spec
 from corecycler.tuner import persistence as tp
 from corecycler.tuner import retest as rt
 from corecycler.tuner.config import DEFAULT_FREQUENCY_STEPS, TunerConfig
@@ -131,9 +133,21 @@ class TunerTab(QWidget):
         self._retest_setup: tuple | None = None
         self._retest_plan: rt.RetestPlan | None = None
         self._retest_checks: dict[str, QCheckBox] = {}
+        # One tuner at a time: held while this window runs a session itself.
+        self._tuner_lock = None
+        # Viewer mode: the background service runs the session; the tables
+        # follow it from the database.
+        self._service_view = False
+        self._service_session_id: int | None = None
+        self._service_log_count = -1
+        self._service_timer = QTimer(self)
+        self._service_timer.setInterval(3000)
+        self._service_timer.timeout.connect(self._poll_service)
 
         self._setup_ui()
         self._check_resume()
+        self._poll_service()
+        self._service_timer.start()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -174,6 +188,9 @@ class TunerTab(QWidget):
         self._summary_stopped = QLabel("")
         self._summary_stopped.setWordWrap(True)
         summary_layout.addWidget(self._summary_stopped)
+        self._summary_service = QLabel("")
+        self._summary_service.setWordWrap(True)
+        summary_layout.addWidget(self._summary_service)
         self._summary_events = QPlainTextEdit()
         self._summary_events.setReadOnly(True)
         self._summary_events.setMaximumHeight(110)
@@ -425,6 +442,19 @@ class TunerTab(QWidget):
             "Failed cores are backed off and retested automatically."
         )
         search_layout.addRow("", self._auto_validate_check)
+
+        from corecycler.config.settings import load_settings
+
+        self._auto_resume_check = QCheckBox("Continue automatically after a crash")
+        self._auto_resume_check.setChecked(load_settings().auto_resume_service)
+        self._auto_resume_check.setToolTip(
+            "Installs a background service (corecycler-tuner.service) that runs the tuning,\n"
+            "so it keeps going when the desktop crashes and resumes after a reboot once the\n"
+            "desktop has settled. After a reboot the core under test is backed off.\n"
+            "It stops resuming after repeated crashes and leaves the session for you."
+        )
+        self._auto_resume_check.toggled.connect(self._on_auto_resume_toggled)
+        search_layout.addRow("", self._auto_resume_check)
 
         self._coarse_step_spin = QSpinBox()
         self._coarse_step_spin.setRange(1, 15)
@@ -774,6 +804,14 @@ class TunerTab(QWidget):
             QMessageBox.warning(self, "Error", "Database or topology not available")
             return False
 
+        if self._service_view or svc.service_running():
+            QMessageBox.warning(
+                self,
+                "Session Active",
+                "Tuning runs in the background service. Pause or abort it before starting a new session.",
+            )
+            return False
+
         if self._engine is not None and (self._engine.status in ACTIVE_STATUSES or self._engine.status == "paused"):
             QMessageBox.warning(
                 self,
@@ -821,6 +859,11 @@ class TunerTab(QWidget):
         errors = config.validate()
         if errors:
             QMessageBox.warning(self, "Invalid Configuration", "\n".join(errors))
+            return
+        if self._auto_resume_check.isChecked():
+            self._start_via_service("start", config=config.to_json())
+            return
+        if not self._take_tuner_lock():
             return
         self._engine = TunerEngine(
             db=self._db,
@@ -872,6 +915,12 @@ class TunerTab(QWidget):
         if errors:
             QMessageBox.warning(self, "Invalid Configuration", "\n".join(errors))
             return
+        spec = rt.build_spec(plan, snapshot, chosen)
+        if self._auto_resume_check.isChecked():
+            self._start_via_service("start", config=config.to_json(), retest_spec=spec)
+            return
+        if not self._take_tuner_lock():
+            return
         self._engine = TunerEngine(
             db=self._db,
             topology=self._topology,
@@ -880,7 +929,7 @@ class TunerTab(QWidget):
             config=config,
         )
         self._wire_engine()
-        self._engine.start_retest(rt.build_spec(plan, snapshot, chosen))
+        self._engine.start_retest(spec)
         if self._engine.status not in ACTIVE_STATUSES:
             QMessageBox.warning(
                 self,
@@ -957,6 +1006,15 @@ class TunerTab(QWidget):
         self._retest_btn.setEnabled(bool(chosen) and not busy)
 
     def _on_pause(self) -> None:
+        if self._service_view:
+            try:
+                svc.request_pause()
+            except OSError as e:
+                QMessageBox.warning(self, "Pause", f"Could not ask the background service to pause: {e}")
+                return
+            self._pause_btn.setEnabled(False)
+            self._status_label.setText("Status: Pause requested \u2014 the service stops after the current test")
+            return
         if self._engine:
             self._engine.pause()
             self._pause_btn.setEnabled(False)
@@ -1043,6 +1101,21 @@ class TunerTab(QWidget):
 
     def _resume_session(self, session_id: int) -> None:
         """Resume a specific tuner session by ID."""
+        if self._service_view or svc.service_running():
+            QMessageBox.warning(self, "Session Active", "Tuning already runs in the background service.")
+            return
+        if self._auto_resume_check.isChecked():
+            if self._engine is not None:
+                if self._engine.test_in_flight or self._engine.status in ACTIVE_STATUSES:
+                    QMessageBox.warning(
+                        self, "Resume", "The current test is still finishing. Try again when it has stopped."
+                    )
+                    return
+                # Hand the paused session over to the service.
+                self._engine = None
+                self._release_tuner_lock()
+            self._start_via_service("resume", session_id=session_id)
+            return
         if not self._smu or not self._smu.is_available():
             QMessageBox.warning(
                 self,
@@ -1081,6 +1154,8 @@ class TunerTab(QWidget):
                 format_local(event.get("timestamp", "")),
                 event.get("message", ""),
             )
+        if not self._take_tuner_lock():
+            return
         self._engine.resume(session_id)
         if self._engine.status not in ACTIVE_STATUSES:
             QMessageBox.warning(
@@ -1096,8 +1171,18 @@ class TunerTab(QWidget):
             self._update_core_row(core_id)
 
     def _on_abort(self) -> None:
+        if self._service_view:
+            ok, msg = TunerService().stop()
+            if not ok:
+                QMessageBox.warning(self, "Abort", msg)
+                return
+            self._abort_btn.setEnabled(False)
+            self._pause_btn.setEnabled(False)
+            self._status_label.setText("Status: Aborting \u2014 the service reverts every core to its baseline")
+            return
         if self._engine:
             self._engine.abort()
+            self._release_tuner_lock()
             self._set_running_state(False)
             # Reset core sidebar states to each core's actual phase — abort
             # doesn't emit core_state_changed, and a blanket "pending" lied
@@ -1284,6 +1369,7 @@ class TunerTab(QWidget):
         elif status in ("idle", "quarantined"):
             self._active_test_core = None
             self._tuner_timer.stop()
+            self._release_tuner_lock()
             self._set_running_state(False)
             if self._engine is not None:
                 for core_id, cs in self._engine.core_states.items():
@@ -1456,12 +1542,13 @@ class TunerTab(QWidget):
     def _refresh_log_table(self) -> None:
         """Rebuild the log table based on the selected core filter."""
         self._log_table.setRowCount(0)
-        if not self._db or not self._engine or not self._engine.session_id:
+        session_id = self._engine.session_id if self._engine else self._service_session_id
+        if not self._db or not session_id:
             return
 
         entries = tp.get_test_log(
             self._db,
-            self._engine.session_id,
+            session_id,
             core_id=self._selected_core,
         )
         for entry in entries:
@@ -1592,7 +1679,9 @@ class TunerTab(QWidget):
             )
         else:
             self._resume_btn.setToolTip("No unfinished session to resume.")
-        busy = self._engine is not None and (self._engine.status in ACTIVE_STATUSES or self._engine.status == "paused")
+        busy = self._service_view or (
+            self._engine is not None and (self._engine.status in ACTIVE_STATUSES or self._engine.status == "paused")
+        )
         latest = tp.get_latest_session(self._db)
         if busy or latest is None or latest.status not in RESUMABLE_STATUSES:
             self._summary_panel.setVisible(False)
@@ -1627,6 +1716,7 @@ class TunerTab(QWidget):
             self._summary_stopped.setText(f"When the app stopped: {what}.")
         else:
             self._summary_stopped.setText("When the app stopped: no core was under test.")
+        self._summary_service.setText(self._service_summary(latest))
         self._summary_events.setPlainText(
             "\n".join(
                 f"{format_local(e.get('timestamp', ''))} {e.get('message', '')}"
@@ -1638,14 +1728,175 @@ class TunerTab(QWidget):
             self._fill_core_row(cs, sid)
         self._summary_panel.setVisible(True)
 
+    def _service_summary(self, session) -> str:
+        from corecycler.config.settings import load_settings
+
+        settings = load_settings()
+        if not settings.auto_resume_service:
+            return "Continue automatically after a crash: off."
+        text = (
+            f"Continue automatically after a crash: on \u2014 automatic resumes used "
+            f"{session.service_resumes} of {settings.service_max_auto_resumes}."
+        )
+        if session.service_note:
+            text += f" {session.service_note}"
+        return text
+
+    # ------------------------------------------------------------------
+    # Background service
+    # ------------------------------------------------------------------
+
+    def _take_tuner_lock(self) -> bool:
+        if self._tuner_lock is not None:
+            return True
+        self._tuner_lock = svc.acquire_tuner_lock()
+        if self._tuner_lock is None:
+            QMessageBox.warning(
+                self,
+                "Session Active",
+                "Another tuner is running (the background service or a headless run). "
+                "Pause or abort it before starting here.",
+            )
+            return False
+        return True
+
+    def _release_tuner_lock(self) -> None:
+        if self._tuner_lock is not None:
+            self._tuner_lock.unlock()
+            self._tuner_lock = None
+
+    def _start_via_service(self, action: str, **fields) -> bool:
+        """Hand the session to the background service, so it survives the desktop."""
+        if svc.service_running():
+            QMessageBox.warning(self, "Session Active", "Tuning already runs in the background service.")
+            return False
+        try:
+            spec = current_spec()
+            svc.write_request(action, **fields)
+        except (OSError, ValueError, KeyError) as e:
+            QMessageBox.warning(self, "Background Service", f"Could not hand the session to the service: {e}")
+            return False
+        ok, msg = TunerService().start(spec)
+        if not ok:
+            svc.clear_request()
+            QMessageBox.warning(
+                self,
+                "Background Service",
+                f"The background service did not start: {msg}\n\n"
+                'Untick "Continue automatically after a crash" to tune in this window instead.',
+            )
+            return False
+        self._enter_service_view()
+        return True
+
+    def _on_auto_resume_toggled(self, checked: bool) -> None:
+        from corecycler.config.settings import load_settings, save_settings
+
+        if checked:
+            question = (
+                "This installs a background service (corecycler-tuner.service) that runs the tuning.\n\n"
+                "It keeps tuning when the desktop crashes, and after a reboot it waits for the desktop "
+                "to settle, puts the session's Fmax and power limits back, backs off the core that was "
+                "under test and continues. It stops after repeated crashes and leaves the session for "
+                "you to check.\n\nTurn it on?"
+            )
+        else:
+            if self._service_view or svc.service_running():
+                QMessageBox.warning(
+                    self,
+                    "Continue automatically after a crash",
+                    "The background service is tuning right now. Pause or abort it first.",
+                )
+                self._set_auto_resume_check(True)
+                return
+            question = (
+                "This removes the background service. Tuning then runs in this window again and "
+                "stops when the window or the desktop does.\n\nTurn it off?"
+            )
+        reply = QMessageBox.question(
+            self,
+            "Continue automatically after a crash",
+            question,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self._set_auto_resume_check(not checked)
+            return
+        service = TunerService()
+        try:
+            ok, msg = service.enable(current_spec()) if checked else service.disable()
+        except (OSError, ValueError, KeyError) as e:
+            ok, msg = False, str(e)
+        if not ok:
+            QMessageBox.warning(self, "Continue automatically after a crash", msg)
+            if checked:
+                self._set_auto_resume_check(False)
+                return
+        settings = load_settings()
+        settings.auto_resume_service = checked
+        save_settings(settings)
+        self._refresh_session_summary()
+
+    def _set_auto_resume_check(self, value: bool) -> None:
+        self._auto_resume_check.blockSignals(True)
+        self._auto_resume_check.setChecked(value)
+        self._auto_resume_check.blockSignals(False)
+
+    def _poll_service(self) -> None:
+        """Follow the background service: enter/leave viewer mode, refresh tables."""
+        if self._engine is not None and self._engine.status in ACTIVE_STATUSES:
+            return
+        running = svc.service_running()
+        if running and not self._service_view:
+            self._enter_service_view()
+        elif not running and self._service_view:
+            self._leave_service_view()
+        elif running:
+            self._refresh_service_view()
+
+    def _enter_service_view(self) -> None:
+        self._service_view = True
+        self._set_running_state(True)
+        self._summary_panel.setVisible(False)
+        self._refresh_service_view()
+
+    def _leave_service_view(self) -> None:
+        self._service_view = False
+        self._service_session_id = None
+        self._service_log_count = -1
+        self._set_running_state(False)
+        self._status_label.setText("Status: Idle")
+        self._check_resume()
+
+    def _refresh_service_view(self) -> None:
+        if not self._db:
+            return
+        session = self._db.get_active_tuner_session() or tp.get_latest_session(self._db)
+        if session is None:
+            self._status_label.setText("Status: Tuning runs in the background service")
+            return
+        self._service_session_id = session.id
+        self._status_label.setText(
+            f"Status: Tuning runs in the background service \u2014 session #{session.id} "
+            f"({status_label(session.status)})"
+        )
+        for cs in tp.load_core_states(self._db, session.id).values():
+            self._fill_core_row(cs, session.id)
+        # Rebuild the log only when it grew, so scrolling and selection survive.
+        count = len(tp.get_test_log(self._db, session.id))
+        if count != self._service_log_count:
+            self._service_log_count = count
+            self._refresh_log_table()
+
     def set_test_running(self, running: bool) -> None:
         """Called by MainWindow to disable tuner Start when manual test is active."""
         if running:
             self._start_btn.setEnabled(False)
             self._start_btn.setToolTip("Manual test is running")
         else:
-            has_active = self._engine is not None and (
-                self._engine.status == "paused" or self._engine.status in ACTIVE_STATUSES
+            has_active = self._service_view or (
+                self._engine is not None and (self._engine.status == "paused" or self._engine.status in ACTIVE_STATUSES)
             )
             self._start_btn.setEnabled(not has_active)
             if has_active:

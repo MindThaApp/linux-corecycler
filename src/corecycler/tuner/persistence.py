@@ -43,6 +43,16 @@ def get_latest_snapshot(db: HistoryDB) -> dict | None:
     return db.get_latest_tuner_snapshot()
 
 
+def set_session_limits(db: HistoryDB, session_id: int, limits_json: str) -> None:
+    db.set_session_limits(session_id, limits_json)
+
+
+def set_service_state(
+    db: HistoryDB, session_id: int, *, resumes: int | None = None, note: str | None = None, status: str | None = None
+) -> None:
+    db.set_service_state(session_id, resumes=resumes, note=note, status=status)
+
+
 def update_session_status(db: HistoryDB, session_id: int, status: str) -> None:
     db.update_tuner_session_status(session_id, status)
 

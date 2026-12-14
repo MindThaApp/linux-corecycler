@@ -515,6 +515,8 @@ class TunerEngine(QObject):
         self._retest: dict | None = None
         # (env, Fmax, power limits) for the tested-setup snapshot; injectable for tests.
         self._capture_setup = rt.capture_setup
+        # (Fmax, power limits) recorded at session start; injectable for tests.
+        self._read_limits = rt.read_limits
 
         # Clamp max_offset to CPU generation range
         if smu is not None:
@@ -531,6 +533,11 @@ class TunerEngine(QObject):
     @property
     def core_states(self) -> dict[int, CoreState]:
         return self._core_states
+
+    @property
+    def test_in_flight(self) -> bool:
+        """A test worker is still running (a pause takes effect after it)."""
+        return self._worker is not None and self._worker.isRunning()
 
     # ------------------------------------------------------------------
     # Public API
@@ -711,18 +718,23 @@ class TunerEngine(QObject):
         self._run_next()
 
     def _log_zensmu_limits(self) -> None:
-        """Log the APU power limits ZenSMU reports (if installed)."""
-        from corecycler.power.zensmu import ZenSmu
-
-        r = ZenSmu().telemetry()
-        if r is None:
+        """Log the Fmax and APU power limits ZenSMU reports (if installed) and
+        record them on the session, so the background service can put them
+        back after a reboot before it resumes."""
+        fmax, power = self._read_limits()
+        limits = {"fmax_mhz": fmax, **power}
+        if self._session_id is not None and any(v is not None for v in limits.values()):
+            tp.set_session_limits(self._db, self._session_id, json.dumps(limits))
+        if all(power.get(k) is None for k in ("stapm_w", "slow_w", "fast_w")):
             return
 
         def _w(v: float | None) -> str:
             return f"{v:.0f} W" if v is not None else "unknown"
 
+        fmax_text = f"; Fmax {fmax:.0f} MHz" if fmax is not None else ""
         self.log_message.emit(
-            f"Power limits: STAPM {_w(r.stapm_limit_w)}, Slow {_w(r.slow_limit_w)}, Fast {_w(r.fast_limit_w)}"
+            f"Power limits: STAPM {_w(power.get('stapm_w'))}, Slow {_w(power.get('slow_w'))}, "
+            f"Fast {_w(power.get('fast_w'))}{fmax_text}"
         )
 
     def resume(self, session_id: int) -> None:
