@@ -38,6 +38,9 @@ corecycler headless commands:
                                   compare the last tested setup with now and re-test
                                   only what changed (--dry-run-plan: print the plan only;
                                   without --config the tested setup's settings are used)
+  corecycler profile list         list workload profiles and whether each is proven
+  corecycler profile apply NAME [--allow-unproven]
+                                  apply a stored workload profile (needs a clean tuner state)
 
 tune/resume/retest/service options:
   --trust-co-writes               trust SMU-accepted CO writes on CPUs whose CO
@@ -60,6 +63,8 @@ def cli_main(argv: list[str]) -> int:
         return cmd_doctor()
     if command == "status":
         return cmd_status()
+    if command == "profile":
+        return _cmd_profile(argv[1:])
     if command in ("tune", "resume", "retest", "service"):
         parsed = _trust_options(argv[1:])
         if parsed is _INVALID:
@@ -99,6 +104,20 @@ def cli_main(argv: list[str]) -> int:
 
 
 _INVALID = object()
+
+
+def _cmd_profile(args: list[str]) -> int:
+    from corecycler.profiles import workload
+
+    if args == ["list"]:
+        return workload.cli_list()
+    if args[:1] == ["apply"]:
+        names = [a for a in args[1:] if not a.startswith("--")]
+        flags = [a for a in args[1:] if a.startswith("--")]
+        if len(names) == 1 and set(flags) <= {"--allow-unproven"}:
+            return workload.cli_apply(names[0], allow_unproven="--allow-unproven" in flags)
+    print("usage: corecycler profile list | profile apply NAME [--allow-unproven]", file=sys.stderr)
+    return EXIT_REFUSED
 
 
 def doctor_lines(resolutions: list[Resolution], unmet: list[str]) -> list[str]:

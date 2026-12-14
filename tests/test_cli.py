@@ -494,3 +494,31 @@ class TestDoctor:
         monkeypatch.setattr(cli.tools, "report", lambda: self._resolutions({"setpriv"}))
         assert cli.cmd_doctor() == cli.EXIT_REFUSED
         assert "doctor: FAILED" in capsys.readouterr().out
+
+
+class TestProfileCommand:
+    def test_list_dispatch(self, monkeypatch):
+        from corecycler.profiles import workload
+
+        monkeypatch.setattr(workload, "cli_list", lambda: 0)
+        assert cli.cli_main(["profile", "list"]) == 0
+
+    def test_apply_dispatch_and_flag(self, monkeypatch):
+        from corecycler.profiles import workload
+
+        calls = []
+        monkeypatch.setattr(
+            workload, "cli_apply", lambda n, allow_unproven=False: calls.append((n, allow_unproven)) or 0
+        )
+        assert cli.cli_main(["profile", "apply", "AI GPU"]) == 0
+        assert cli.cli_main(["profile", "apply", "X", "--allow-unproven"]) == 0
+        assert calls == [("AI GPU", False), ("X", True)]
+
+    def test_bad_arguments_refused(self):
+        for argv in (
+            ["profile"],
+            ["profile", "apply"],
+            ["profile", "apply", "a", "b"],
+            ["profile", "apply", "a", "--x"],
+        ):
+            assert cli.cli_main(argv) == cli.EXIT_REFUSED

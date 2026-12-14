@@ -237,11 +237,17 @@ class MainWindow(QMainWindow):
 
         smu_for_zen = self._smu_tab.smu if hasattr(self._smu_tab, "smu") else None
         shadow = smu_for_zen.shadow_offsets if smu_for_zen is not None else None
-        self._zensmu_tab = ZenSmuTab(shadow_provider=shadow)
+        self._zensmu_tab = ZenSmuTab(shadow_provider=shadow, is_tuning=self._tuning_active)
         self._tabs.addTab(self._zensmu_tab, "ZenSMU")
 
         self._tabs.currentChanged.connect(self._on_tab_changed)
         main_layout.addWidget(self._tabs, stretch=2)
+
+    def _tuning_active(self) -> bool:
+        """True while the Auto-Tuner tab tunes in this window or the background service runs."""
+        from corecycler.service import service_running
+
+        return self._tuner_tab.is_running or service_running()
 
     def _setup_toolbar(self) -> None:
         toolbar = QToolBar("Test Control")

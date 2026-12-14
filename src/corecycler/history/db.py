@@ -1223,6 +1223,13 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
         row = self.__conn.execute("SELECT * FROM tuner_snapshots ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
         return dict(row) if row is not None else None
 
+    def list_tuner_snapshots(self, limit: int = 50) -> list[dict]:
+        """Tested-setup snapshots, newest first (read-only), same row shape as the latest one."""
+        rows = self.__conn.execute(
+            "SELECT * FROM tuner_snapshots ORDER BY created_at DESC, id DESC LIMIT ?", (max(1, int(limit)),)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def update_tuner_session_status(self, session_id: int, status: str) -> None:
         self.__conn.execute(
             "UPDATE tuner_sessions SET status=?, updated_at=? WHERE id=?",

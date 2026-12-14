@@ -166,3 +166,18 @@ def test_autoswitch_enable_confirm_and_save(panel, tmp_path):
     panel._save_rules()
     assert {"pattern": "steam", "profile": "AI GPU"} in wl.load_store(tmp_path)["autoswitch"]["rules"]
     panel._timer.stop()
+
+
+def test_main_window_tuning_state_feeds_panel(monkeypatch):
+    from types import SimpleNamespace
+
+    from corecycler.gui.main_window import MainWindow
+
+    fake = SimpleNamespace(_tuner_tab=SimpleNamespace(is_running=False))
+    monkeypatch.setattr("corecycler.service.service_running", lambda: False)
+    assert MainWindow._tuning_active(fake) is False
+    fake._tuner_tab.is_running = True
+    assert MainWindow._tuning_active(fake) is True
+    fake._tuner_tab.is_running = False
+    monkeypatch.setattr("corecycler.service.service_running", lambda: True)
+    assert MainWindow._tuning_active(fake) is True

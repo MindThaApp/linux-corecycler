@@ -74,3 +74,18 @@ class TestSnapshots:
             assert dst.get_tuner_session(latest["session_id"]).retest_json == '{"items": ["x"]}'
         finally:
             dst.close()
+
+
+class TestListSnapshots:
+    def test_newest_first_with_limit(self, tmp_path):
+        db = HistoryDB(tmp_path / "h.db")
+        try:
+            ids = [db.create_tuner_session("{}", "", "") for _ in range(3)]
+            for n, sid in enumerate(ids):
+                db.save_tuner_snapshot(sid, f'{{"n": {n}}}')
+            rows = db.list_tuner_snapshots()
+            assert [r["session_id"] for r in rows] == ids[::-1]
+            assert rows[0] == db.get_latest_tuner_snapshot()
+            assert len(db.list_tuner_snapshots(limit=2)) == 2
+        finally:
+            db.close()
