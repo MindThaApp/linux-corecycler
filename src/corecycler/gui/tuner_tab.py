@@ -44,9 +44,10 @@ from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
 from corecycler.tuner import persistence as tp
+from corecycler.tuner import retest as rt
 from corecycler.tuner.config import DEFAULT_FREQUENCY_STEPS, TunerConfig
 from corecycler.tuner.engine import TunerEngine, _rebooted_since
-from corecycler.tuner.estimate import confirm_seconds, estimate_seconds, format_estimate
+from corecycler.tuner.estimate import confirm_seconds, estimate_seconds, format_duration, format_estimate
 from corecycler.tuner.state import TunerPhase
 
 if TYPE_CHECKING:
@@ -122,6 +123,12 @@ class TunerTab(QWidget):
         self._tuner_timer.timeout.connect(self._tick_tuner)
         self._active_test_core: int | None = None
         self._test_start_time: float = 0
+        # Re-test: newest tested-setup snapshot, the current setup read once
+        # (CO values, versions, limits) and the plan from both.
+        self._retest_snapshot: dict | None = None
+        self._retest_setup: tuple | None = None
+        self._retest_plan: rt.RetestPlan | None = None
+        self._retest_checks: dict[str, QCheckBox] = {}
 
         self._setup_ui()
         self._check_resume()
@@ -169,6 +176,34 @@ class TunerTab(QWidget):
         summary_layout.addWidget(self._summary_events)
         self._summary_panel.setVisible(False)
         top_layout.addWidget(self._summary_panel)
+
+        # Changes since the last tested setup (hidden unless a snapshot exists)
+        self._retest_panel = QGroupBox("Changes since last tested setup")
+        retest_layout = QVBoxLayout(self._retest_panel)
+        self._retest_changes = QLabel("")
+        self._retest_changes.setWordWrap(True)
+        retest_layout.addWidget(self._retest_changes)
+        self._retest_warning = QLabel("")
+        self._retest_warning.setWordWrap(True)
+        self._retest_warning.setStyleSheet(f"color: {theme.COLOR_WARN}; font-weight: bold;")
+        retest_layout.addWidget(self._retest_warning)
+        self._retest_items = QVBoxLayout()
+        retest_layout.addLayout(self._retest_items)
+        retest_row = QHBoxLayout()
+        self._retest_estimate = QLabel("")
+        self._retest_estimate.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM};")
+        retest_row.addWidget(self._retest_estimate)
+        retest_row.addStretch()
+        self._retest_btn = QPushButton("Re-test changes")
+        self._retest_btn.setToolTip(
+            "Starts a re-test session from the proven values (no search) and runs only the ticked tests. "
+            "A core that fails is backed off toward stock and confirmed again, as in a full tune."
+        )
+        self._retest_btn.clicked.connect(self._on_retest)
+        retest_row.addWidget(self._retest_btn)
+        retest_layout.addLayout(retest_row)
+        self._retest_panel.setVisible(False)
+        top_layout.addWidget(self._retest_panel)
 
         # Config panel — no scroll, just a plain container
         self._config_container = QWidget()
@@ -619,6 +654,7 @@ class TunerTab(QWidget):
         )
         per_core, total = estimate_seconds(cfg, cores or 8)
         self._estimate_label.setText(format_estimate(per_core, total))
+        self._update_retest_plan()
 
     @staticmethod
     def _fmt_secs(sec: int) -> str:
@@ -664,10 +700,11 @@ class TunerTab(QWidget):
     # Actions
     # ------------------------------------------------------------------
 
-    def _on_start(self) -> None:
+    def _can_start_session(self) -> bool:
+        """Refusals shared by Start tuning and Re-test changes."""
         if not self._db or not self._topology:
             QMessageBox.warning(self, "Error", "Database or topology not available")
-            return
+            return False
 
         if self._engine is not None and (self._engine.status in ACTIVE_STATUSES or self._engine.status == "paused"):
             QMessageBox.warning(
@@ -675,7 +712,7 @@ class TunerTab(QWidget):
                 "Session Active",
                 "A tuner session is already active or paused. Resume or abort it before starting a new one.",
             )
-            return
+            return False
 
         if not self._smu or not self._smu.is_available():
             QMessageBox.warning(
@@ -685,6 +722,11 @@ class TunerTab(QWidget):
                 "The auto-tuner requires SMU access to write Curve Optimizer values.\n"
                 "Load the module with: sudo modprobe ryzen_smu",
             )
+            return False
+        return True
+
+    def _on_start(self) -> None:
+        if not self._can_start_session():
             return
 
         reply = QMessageBox.warning(
@@ -734,6 +776,117 @@ class TunerTab(QWidget):
         # Initialize table with all cores
         for core_id in self._engine.core_states:
             self._update_core_row(core_id)
+
+    def _on_retest(self) -> None:
+        plan, snapshot = self._retest_plan, self._retest_snapshot
+        chosen = [key for key, box in self._retest_checks.items() if box.isChecked()]
+        if plan is None or snapshot is None or not chosen:
+            return
+        if not self._can_start_session():
+            return
+        reply = QMessageBox.warning(
+            self,
+            "Re-test changes",
+            "The re-test applies the tested Curve Optimizer values and runs only the ticked tests. "
+            "A core that fails is backed off toward stock and confirmed again.\n\n"
+            "Values are volatile and reset on reboot.\n\n"
+            "Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        backend = self._get_backend()
+        if backend is None:
+            return
+        config = self._get_config()
+        errors = config.validate()
+        if errors:
+            QMessageBox.warning(self, "Invalid Configuration", "\n".join(errors))
+            return
+        self._engine = TunerEngine(
+            db=self._db,
+            topology=self._topology,
+            smu=self._smu,
+            backend=backend,
+            config=config,
+        )
+        self._wire_engine()
+        self._engine.start_retest(rt.build_spec(plan, snapshot, chosen))
+        if self._engine.status not in ACTIVE_STATUSES:
+            QMessageBox.warning(
+                self,
+                "Re-test Did Not Start",
+                "The engine refused to start the re-test — see the log for the reason.",
+            )
+            return
+        self._set_running_state(True)
+        for core_id in self._engine.core_states:
+            self._update_core_row(core_id)
+
+    def _refresh_retest_panel(self) -> None:
+        """Load the newest tested setup and read the current one once (CO values
+        applied now, versions, Fmax and power limits; all read-only)."""
+        self._retest_snapshot = None
+        self._retest_setup = None
+        row = tp.get_latest_snapshot(self._db) if self._db and self._topology else None
+        snapshot = rt.load_snapshot(row["snapshot_json"]) if row else None
+        if snapshot is None:
+            self._retest_plan = None
+            self._retest_panel.setVisible(False)
+            return
+        offsets: dict[int, int | None] = {}
+        if self._smu is not None and self._smu.is_available():
+            for core_id in sorted(rt.proven_offsets(snapshot)):
+                try:
+                    offsets[core_id] = self._smu.get_co_offset(core_id)
+                except Exception as e:
+                    log.warning("Re-test: CO read failed for core %d: %s", core_id, e)
+                    offsets[core_id] = None
+        env, fmax, power = rt.capture_setup(self._topology.model_name)
+        self._retest_snapshot = snapshot
+        self._retest_setup = (offsets, env, fmax, power)
+        self._update_retest_plan()
+
+    def _update_retest_plan(self) -> None:
+        """Re-plan against the settings in the panel (cheap: no hardware reads)."""
+        if self._retest_snapshot is None or self._retest_setup is None:
+            return
+        offsets, env, fmax, power = self._retest_setup
+        current = rt.build_snapshot(
+            self._get_config(), offsets, env=env, fmax_mhz=fmax, power=power, available=_tool_installed
+        )
+        plan = rt.plan_retest(self._retest_snapshot, current)
+        unticked = {key for key, box in self._retest_checks.items() if not box.isChecked()}
+        for box in self._retest_checks.values():
+            self._retest_items.removeWidget(box)
+            box.deleteLater()
+        self._retest_checks = {}
+        for item in plan.items:
+            box = QCheckBox(f"{item.label} (~{format_duration(item.seconds)})")
+            box.setChecked(item.key not in unticked)
+            box.toggled.connect(self._update_retest_estimate)
+            self._retest_items.addWidget(box)
+            self._retest_checks[item.key] = box
+        if plan.changes:
+            self._retest_changes.setText("\n".join(f"\u2022 {c}" for c in plan.changes))
+        else:
+            self._retest_changes.setText("Everything already tested.")
+        self._retest_warning.setText("\n".join(plan.warnings))
+        self._retest_warning.setVisible(bool(plan.warnings))
+        self._retest_plan = plan
+        self._update_retest_estimate()
+        busy = self._engine is not None and (self._engine.status in ACTIVE_STATUSES or self._engine.status == "paused")
+        self._retest_panel.setVisible(not busy)
+
+    def _update_retest_estimate(self, *_args) -> None:
+        chosen = [key for key, box in self._retest_checks.items() if box.isChecked()]
+        if self._retest_plan is None or self._retest_plan.nothing_to_test:
+            self._retest_estimate.setText("")
+        else:
+            self._retest_estimate.setText(f"Estimated: ~{format_duration(self._retest_plan.seconds(chosen))}")
+        busy = self._engine is not None and (self._engine.status in ACTIVE_STATUSES or self._engine.status == "paused")
+        self._retest_btn.setEnabled(bool(chosen) and not busy)
 
     def _on_pause(self) -> None:
         if self._engine:
@@ -1021,6 +1174,7 @@ class TunerTab(QWidget):
         self._set_running_state(False)
         self._validate_btn.setEnabled(bool(profile))
         self._export_btn.setEnabled(bool(profile))
+        self._refresh_retest_panel()
         self._notify(
             "Tuning complete",
             f"{len(profile)} core(s) confirmed. Load the profile from the Curve Optimizer or History tab.",
@@ -1310,6 +1464,11 @@ class TunerTab(QWidget):
         self._abort_btn.setEnabled(running)
         self._config_container.setEnabled(not running)
         if running:
+            self._retest_panel.setVisible(False)
+            self._retest_btn.setEnabled(False)
+        else:
+            self._update_retest_estimate()
+        if running:
             self._validate_btn.setEnabled(False)
             self._export_btn.setEnabled(False)
         self.tuner_running_changed.emit(running)
@@ -1351,6 +1510,7 @@ class TunerTab(QWidget):
             self._status_label.setText(text)
             self._resume_btn.setEnabled(True)
         self._refresh_session_summary()
+        self._refresh_retest_panel()
 
     def _refresh_session_summary(self) -> None:
         """Show what the newest unfinished session looks like, straight from the DB,
