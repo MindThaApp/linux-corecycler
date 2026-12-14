@@ -2487,6 +2487,7 @@ class TunerEngine(QObject):
             idle_stability_test=15.0 if spectrum else 0.0,
         )
 
+        capped = False
         try:
             backend = self._get_backend_for_name(backend_name)
             segments = None
@@ -2512,11 +2513,13 @@ class TunerEngine(QObject):
             return
 
         logical_cpu = core_info.logical_cpus[0] if core_info.logical_cpus else core_id
+        # APERF/MPERF stretch is measured against the nominal clock, so a capped
+        # step would read as stretch: no stretch check on a slot with clock caps.
         self._worker = _TunerWorker(
             core_id,
             logical_cpu,
             scheduler,
-            msr=self._msr if self._config.stretch_threshold_pct > 0 else None,
+            msr=self._msr if self._config.stretch_threshold_pct > 0 and not capped else None,
             parent=self,
         )
         self._worker.finished.connect(self._on_test_finished)
@@ -2548,7 +2551,7 @@ class TunerEngine(QObject):
                     f"Core {core_id}: lower clock steps unavailable ({reason}); confirm runs at full clock."
                 )
                 steps = []
-        if not entries and not steps:
+        if not entries and all(pct >= 100 for pct in steps):
             return None
         plan = build_plan(
             duration,

@@ -291,7 +291,8 @@ across those steps. For a step below 100 % the core's logical CPUs get
 `cpuinfo_min_freq` or the current `scaling_min_freq`). A failure at any step fails the
 confirm (the usual back-off follows) and names the step, e.g.
 `mprime SSE SMALL at 60% clock: ...`. With Mixed workload also on, each step runs the
-rotation.
+rotation. The clock-stretch check is skipped for a capped confirm slot, because
+APERF/MPERF stretch is measured against the uncapped clock.
 
 The original limits are written to `~/.local/share/corecycler/freq_caps.json` before
 any cap, and put back after each step, on stop, pause, abort and exit. If the app dies

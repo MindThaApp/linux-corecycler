@@ -126,6 +126,16 @@ class TestStartWorker:
         assert kw["freq_cap"] is eng._freq_cap
         assert eng._freq_cap_used is True
 
+    def test_capped_slot_skips_the_stretch_check(self, db, topo_single_ccd, mock_backend, tmp_path):
+        eng = make_engine(db, topo_single_ccd, mock_backend, frequency_steps=[100, 60])
+        eng._freq_cap = FreqCapper(fake_sysfs(tmp_path, (0,)), tmp_path / "caps.json")
+        with patch.object(te, "CoreScheduler"), patch.object(te, "_TunerWorker") as worker:
+            eng._core_states = {0: CoreState(core_id=0, phase=TunerPhase.CONFIRMING, current_offset=-5)}
+            eng._start_worker(0, 300, freq_steps=[100, 60])
+            assert worker.call_args.kwargs["msr"] is None
+            eng._start_worker(0, 60)
+            assert worker.call_args.kwargs["msr"] is eng._msr
+
     def test_unavailable_clock_control_runs_uncapped(self, db, topo_single_ccd, mock_backend, tmp_path):
         eng = make_engine(db, topo_single_ccd, mock_backend, frequency_steps=[100, 60])
         eng._freq_cap = FreqCapper(tmp_path / "no-cpufreq", tmp_path / "caps.json")
