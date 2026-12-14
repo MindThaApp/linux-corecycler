@@ -81,6 +81,7 @@ def unit_text(spec: ServiceSpec) -> str:
         "Restart=on-failure\n"
         "RestartSec=30\n"
         f"RestartPreventExitStatus={_NO_RESTART}\n"
+        "SuccessExitStatus=3 4\n"
         "KillMode=mixed\n"
         "TimeoutStopSec=90\n"
         "\n"

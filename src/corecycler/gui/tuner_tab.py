@@ -140,6 +140,8 @@ class TunerTab(QWidget):
         self._service_view = False
         self._service_session_id: int | None = None
         self._service_log_count = -1
+        # Just handed over: the service needs a moment to start and take the lock.
+        self._service_grace_until = 0.0
         self._service_timer = QTimer(self)
         self._service_timer.setInterval(3000)
         self._service_timer.timeout.connect(self._poll_service)
@@ -364,6 +366,7 @@ class TunerTab(QWidget):
             self._reset_splitter(persist=False)
         splitter.splitterMoved.connect(lambda *_: self._save_splitter())
 
+    SERVICE_START_GRACE_S = 20
     SETTINGS_MIN_HEIGHT = 120
     CORE_ROW_HEIGHT = 24
     CORE_MIN_ROWS = 8
@@ -1786,6 +1789,9 @@ class TunerTab(QWidget):
                 'Untick "Continue automatically after a crash" to tune in this window instead.',
             )
             return False
+        import time
+
+        self._service_grace_until = time.monotonic() + self.SERVICE_START_GRACE_S
         self._enter_service_view()
         return True
 
@@ -1851,7 +1857,10 @@ class TunerTab(QWidget):
         if running and not self._service_view:
             self._enter_service_view()
         elif not running and self._service_view:
-            self._leave_service_view()
+            import time
+
+            if time.monotonic() >= self._service_grace_until:
+                self._leave_service_view()
         elif running:
             self._refresh_service_view()
 

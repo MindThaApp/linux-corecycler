@@ -149,6 +149,8 @@ class TestHandOver:
         assert ("start", "SPEC") in _calls()
         assert tab._engine is None
         assert tab._service_view
+        tab._poll_service()  # the service has not taken the lock yet: stay in view
+        assert tab._service_view
 
     def test_failed_service_start_drops_the_request(self, db, monkeypatch):
         save_settings(AppSettings(auto_resume_service=True))

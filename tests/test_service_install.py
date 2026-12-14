@@ -55,6 +55,7 @@ class TestUnitText:
         assert "RestartSec=30" in text
         assert "StartLimitBurst=" in text and "StartLimitIntervalSec=" in text
         assert "RestartPreventExitStatus=3 4 5 6 7 130" in text
+        assert "SuccessExitStatus=3 4" in text
         assert "WantedBy=multi-user.target" in text
         assert 'Environment="CORECYCLER_USER=alice"' in text
         assert 'Environment="PYTHONPATH=/home/alice/code/corecycler/src"' in text
