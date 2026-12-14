@@ -1578,8 +1578,54 @@ class TestRetreatBelowStart:
         assert cs.current_offset == 0
         assert cs.best_offset is None
 
-    def test_a_stock_start_still_settles_at_stock(self, db, tmp_path, monkeypatch):
+    def test_a_stock_start_fine_searches_from_stock(self, db, tmp_path, monkeypatch):
         engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
+        engine._advance_core(0, False)  # -5 fails: stock is the known-good floor
+        assert cs.phase == TunerPhase.FINE_SEARCH
+        assert cs.best_offset == 0
+        assert cs.current_offset == -1
+        assert cs.coarse_fail_offset == -5
+        assert cs.baseline_offset == 0
+
+    def test_a_stock_start_walks_the_fine_steps_and_never_retests_the_failure(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
+        engine._advance_core(0, False)  # -5 fails -> -1
+        engine._advance_core(0, True)  # -1 passes -> -2
+        assert (cs.current_offset, cs.best_offset) == (-2, -1)
+        engine._advance_core(0, True)  # -2 passes -> -3
+        engine._advance_core(0, True)  # -3 passes -> -4
+        assert (cs.current_offset, cs.best_offset) == (-4, -3)
+        engine._advance_core(0, False)  # -4 fails: settle at -3, -5 never re-tested
+        assert cs.phase == TunerPhase.SETTLED
+        assert cs.best_offset == -3
+        engine._advance_core(0, False)  # settled -> confirming at -3
+        assert (cs.phase, cs.current_offset) == (TunerPhase.CONFIRMING, -3)
+
+    def test_a_stock_start_with_the_first_fine_step_failing_confirms_stock(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
+        engine._advance_core(0, False)  # -5 fails -> -1
+        engine._advance_core(0, False)  # -1 fails: settle at stock
+        assert cs.phase == TunerPhase.SETTLED
+        assert cs.best_offset == 0
+        engine._advance_core(0, False)
+        assert (cs.phase, cs.current_offset) == (TunerPhase.CONFIRMING, 0)
+
+    def test_a_stock_start_with_a_one_step_gap_settles_at_stock(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
+        cs.current_offset = -1  # coarse step equal to the fine step
         engine._advance_core(0, False)
         assert cs.phase == TunerPhase.SETTLED
+        assert cs.best_offset == 0
+
+    def test_a_failure_at_stock_itself_still_settles_with_no_value(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
+        cs.current_offset = 0
+        engine._advance_core(0, False)
+        assert cs.phase == TunerPhase.SETTLED
+        assert cs.best_offset is None
         assert cs.baseline_offset == 0
+
+    def test_a_stock_start_failure_still_counts_toward_the_abort_threshold(self, db, tmp_path, monkeypatch):
+        engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
+        engine._advance_core(0, False)
+        assert engine._consecutive_start_failures == 1

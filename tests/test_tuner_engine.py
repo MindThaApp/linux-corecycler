@@ -108,12 +108,21 @@ class TestStateMachineTransitions:
         assert cs.coarse_fail_offset == -10
         assert cs.current_offset == -6  # best(-5) + direction(-1)*fine(1) = -6
 
-    def test_coarse_fail_no_best_settles(self, db, simple_topology, mock_smu, mock_backend):
+    def test_coarse_fail_no_best_fine_searches_from_stock(self, db, simple_topology, mock_smu, mock_backend):
         eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
         cs = CoreState(core_id=0, phase=TunerPhase.COARSE_SEARCH, current_offset=-5, best_offset=None)
         eng._core_states = {0: cs}
         eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.FINE_SEARCH
+        assert (cs.best_offset, cs.current_offset) == (0, -1)
+
+    def test_coarse_fail_at_stock_settles(self, db, simple_topology, mock_smu, mock_backend):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = CoreState(core_id=0, phase=TunerPhase.COARSE_SEARCH, current_offset=0, best_offset=None)
+        eng._core_states = {0: cs}
+        eng._advance_core(0, passed=False)
         assert cs.phase == TunerPhase.SETTLED
+        assert cs.best_offset is None
 
     def test_fine_pass_continues(self, db, simple_topology, mock_smu, mock_backend):
         eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)

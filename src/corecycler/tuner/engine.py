@@ -1138,9 +1138,15 @@ class TunerEngine(QObject):
                         if cs.current_offset == cfg.start_offset + direction * cfg.coarse_step:
                             self._consecutive_start_failures += 1
                         retreat = self._retreat_offset(cs)
-                        if retreat is None:
+                        if retreat is None and cs.current_offset == 0:
                             cs.phase = TunerPhase.SETTLED  # failed at stock: nothing left to try
                             cs.current_offset = cs.baseline_offset
+                        elif retreat is None:
+                            # Stock start: stock itself is the known-good value,
+                            # so fine-search between it and the failed step.
+                            cs.baseline_offset = 0
+                            cs.best_offset = 0
+                            self._enter_fine_search(cs)
                         else:
                             # The untested start offset is not trusted: walk
                             # back toward stock until a value passes. Stock is
@@ -1152,19 +1158,7 @@ class TunerEngine(QObject):
                                 f"testing {retreat}"
                             )
                     else:
-                        # Fine search between best_offset and coarse_fail
-                        cs.phase = TunerPhase.FINE_SEARCH
-                        cs.current_offset = cs.best_offset + direction * cfg.fine_step
-                        # Never start the first fine test past the safety cap.
-                        if self._exceeds_max(cs.current_offset):
-                            cs.current_offset = cfg.max_offset
-                        # Don't re-test the known coarse-fail offset (guaranteed
-                        # fail) — settle at the last good value instead.
-                        if cs.coarse_fail_offset is not None and (
-                            (direction < 0 and cs.current_offset <= cs.coarse_fail_offset)
-                            or (direction > 0 and cs.current_offset >= cs.coarse_fail_offset)
-                        ):
-                            cs.phase = TunerPhase.SETTLED
+                        self._enter_fine_search(cs)
 
             case TunerPhase.FINE_SEARCH:
                 if passed:
@@ -1346,6 +1340,23 @@ class TunerEngine(QObject):
         if self._session_id:
             tp.save_core_state(self._db, self._session_id, cs)
         self.core_state_changed.emit(cs.core_id, cs.phase, cs.current_offset)
+
+    def _enter_fine_search(self, cs: CoreState) -> None:
+        """Fine search between best_offset and coarse_fail_offset."""
+        cfg = self._config
+        direction = cfg.direction
+        cs.phase = TunerPhase.FINE_SEARCH
+        cs.current_offset = cs.best_offset + direction * cfg.fine_step
+        # Never start the first fine test past the safety cap.
+        if self._exceeds_max(cs.current_offset):
+            cs.current_offset = cfg.max_offset
+        # Don't re-test the known coarse-fail offset (guaranteed
+        # fail) — settle at the last good value instead.
+        if cs.coarse_fail_offset is not None and (
+            (direction < 0 and cs.current_offset <= cs.coarse_fail_offset)
+            or (direction > 0 and cs.current_offset >= cs.coarse_fail_offset)
+        ):
+            cs.phase = TunerPhase.SETTLED
 
     def _handle_contradictory_pass(self, cs: CoreState) -> bool:
         """Handle a PASS at an offset at-or-beyond the recorded fail bound.
