@@ -285,7 +285,7 @@ def _set_cap(mhz: int) -> tuple[bool, str]:
     return IgpuClock().set_max(mhz)
 
 
-def _boot_id() -> str:
+def boot_id() -> str:
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     except OSError:
@@ -361,7 +361,7 @@ class IgpuTuner:
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
-        boot_id: Callable[[], str] = _boot_id,
+        boot_id: Callable[[], str] = boot_id,
         scan: Callable[[float], object] = gm.scan_since,
         read_cap: Callable[[], int | None] = _read_cap,
         set_cap: Callable[[int], tuple[bool, str]] = _set_cap,
@@ -514,7 +514,7 @@ class IgpuTuner:
         interrupted = None
         try:
             monitor.start()
-            ok, msg = self._zen.run_write(_co_args(value))
+            ok, msg = self._zen.run_write(co_args(value))
             if not ok:
                 return SlotOutcome(PAUSE, f"iGPU CO {value} could not be written: {msg}")
             if not tripped.is_set():
@@ -655,7 +655,7 @@ class IgpuTuner:
 
     def _write_zero(self, why: str) -> bool:
         try:
-            ok, msg = self._zen.run_write(_co_args(0))
+            ok, msg = self._zen.run_write(co_args(0))
         except Exception as e:
             ok, msg = False, str(e)
         if not ok:
@@ -675,7 +675,7 @@ class IgpuTuner:
         save_state(self.state, self._path)
 
 
-def _co_args(value: int) -> list[str]:
+def co_args(value: int) -> list[str]:
     from corecycler.power.zensmu import co_set_args
 
     return co_set_args(igpu=value)
@@ -685,7 +685,7 @@ def apply_result(state: IgpuState, zen) -> tuple[bool, str]:
     """Write the confirmed value (only on the user's explicit request)."""
     if state.status != COMPLETED or state.result_value is None:
         return False, "No confirmed iGPU value to apply"
-    return zen.run_write(_co_args(state.result_value))
+    return zen.run_write(co_args(state.result_value))
 
 
 # --- proven value, status, resume-from, restore, panic ----------------------------------------
@@ -823,7 +823,7 @@ def restore_value(path: Path | None = None, results_base: Path | None = None) ->
 def restore_session_value(st: IgpuState, zen, path: Path | None = None) -> tuple[bool, str]:
     """Apply the session's last proven value (0 when none) and log it."""
     value, source = proven_value(st)
-    ok, msg = zen.run_write(_co_args(value))
+    ok, msg = zen.run_write(co_args(value))
     text = (
         f"Restore last known good: iGPU CO {value} ({source})"
         if ok

@@ -209,3 +209,20 @@ def test_buttons_explain_themselves_in_tooltips():
     tab, _, _ = _tab()
     for b in tab.findChildren(QPushButton):
         assert b.toolTip(), b.text()
+
+
+def test_a_leftover_value_of_this_boot_is_set_back_to_zero_at_start():
+    st = igt.new_session(igt.IgpuTuneConfig(), read_cap=lambda: None)
+    st.inflight = {"value": -12, "kind": igt.SOAK, "started": 1.0, "boot_id": igt.boot_id()}
+    igt.save_state(st)
+    tab, zen, _ = _tab()
+    assert zen.values == [0] and "set back to 0" in tab.log_view.toPlainText()
+    assert igt.load_state().inflight is not None  # still counted as failed on resume
+
+
+def test_a_leftover_from_an_earlier_boot_needs_nothing():
+    st = igt.new_session(igt.IgpuTuneConfig(), read_cap=lambda: None)
+    st.inflight = {"value": -12, "kind": igt.SOAK, "started": 1.0, "boot_id": "an-earlier-boot"}
+    igt.save_state(st)
+    _, zen, _ = _tab()
+    assert zen.values == []

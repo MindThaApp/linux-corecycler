@@ -2157,6 +2157,12 @@ class TunerTab(QWidget):
     def _refresh_service_view(self) -> None:
         if not self._db:
             return
+        from corecycler.tuner import igpu_tuner as igt
+
+        igpu = igt.load_state()
+        if igpu is not None and igpu.status == igt.RUNNING:
+            self._status_label.setText("Status: iGPU tuning runs in the background service (see the iGPU Tuning tab)")
+            return
         session = self._db.get_active_tuner_session() or tp.get_latest_session(self._db)
         if session is None:
             self._status_label.setText("Status: Tuning runs in the background service")

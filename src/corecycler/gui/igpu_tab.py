@@ -119,6 +119,7 @@ class IgpuTab(QWidget):
         self._worker: IgpuWorker | None = None
         self._lock = None
         self._build()
+        self._clear_leftover()
         st = igt.load_state()
         for line in st.log[-50:] if st is not None else []:
             self._append(line)
@@ -415,6 +416,25 @@ class IgpuTab(QWidget):
             QMessageBox.warning(self, "Apply result", msg)
 
     # --- helpers ---
+
+    def _clear_leftover(self) -> None:
+        """A test of this boot ended without cleaning up (the app or the desktop
+        crashed, nothing rebooted): its value may still be applied. Set 0 now;
+        Resume testing counts the value as failed later."""
+        st = igt.load_state()
+        if st is None or not st.inflight or st.inflight.get("boot_id") != igt.boot_id():
+            return
+        lock = svc.acquire_tuner_lock()
+        if lock is None:  # someone is tuning right now: theirs to handle
+            return
+        try:
+            ok, msg = self._zen_obj().run_write(igt.co_args(0))
+        finally:
+            lock.unlock()
+        self._append(
+            f"An iGPU test at {st.inflight.get('value')} ended without cleaning up: "
+            + ("the iGPU is set back to 0" if ok else f"setting it to 0 failed ({msg}); use Panic")
+        )
 
     def _problems(self, cfg: igt.IgpuTuneConfig, service: bool) -> list[str]:
         problems = self._preflight(cfg, zen=self._zen_obj())
