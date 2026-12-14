@@ -41,6 +41,7 @@ from corecycler.smu.driver import core_map_blocked
 
 from . import persistence as tp
 from . import retest as rt
+from . import session_limits
 from .config import TunerConfig
 from .state import CoreState, TunerPhase
 
@@ -517,6 +518,10 @@ class TunerEngine(QObject):
         self._capture_setup = rt.capture_setup
         # (Fmax, power limits) recorded at session start; injectable for tests.
         self._read_limits = rt.read_limits
+        # Per-session limits applied before start, and the iGPU clock cap read
+        # for the session record; injectable for tests.
+        self._apply_session_limits = session_limits.apply_session_limits
+        self._read_igpu_cap = session_limits.read_igpu_cap
 
         # Clamp max_offset to CPU generation range
         if smu is not None:
@@ -571,6 +576,8 @@ class TunerEngine(QObject):
         if map_err is not None:
             self.log_message.emit(f"Cannot start: per-core CO is unavailable — {map_err}")
             return
+        if not self._session_limits_applied():
+            return
 
         # Capture system context
         num_cores = len(self._topology.cores)
@@ -606,9 +613,15 @@ class TunerEngine(QObject):
                     "wrote this boot (0 if none) — BIOS Curve Optimizer values are not visible."
                 )
 
+        manual: dict[int, int] = {}
         for core_id in cores:
-            start = current_offsets.get(core_id, self._config.start_offset)
-            cs = CoreState(core_id=core_id, current_offset=start, baseline_offset=start)
+            start = current_offsets.get(core_id, self._config.start_for(core_id))
+            # A per-core start is untested: stock stays its only proven floor
+            # (back-offs and isolation use 0, never the typed value).
+            own = core_id not in current_offsets and str(core_id) in self._config.start_offsets
+            if own:
+                manual[core_id] = start
+            cs = CoreState(core_id=core_id, current_offset=start, baseline_offset=0 if own else start)
             self._core_states[core_id] = cs
             tp.save_core_state(self._db, self._session_id, cs)
             self._co_applied[core_id] = None  # unknown — SMU state not yet managed
@@ -619,6 +632,11 @@ class TunerEngine(QObject):
             f"{len(cores)} cores, coarse step {self._config.coarse_step}, "
             f"fine step {self._config.fine_step}"
         )
+        if manual:
+            self.log_message.emit(
+                "Per-core start values (untested; stock is the fallback): "
+                + ", ".join(f"core {c}: {v}" for c, v in sorted(manual.items()))
+            )
         if any(v is not None for v in (ctx.ppt_limit_w, ctx.tdc_limit_a, ctx.edc_limit_a)):
 
             def _fmt(v: float | None, unit: str) -> str:
@@ -676,6 +694,8 @@ class TunerEngine(QObject):
         if not spec.get("items"):
             self.log_message.emit("Nothing to re-test: no test was chosen.")
             return
+        if not self._session_limits_applied():
+            return
 
         ctx = capture_system_context(self._smu, len(self._topology.cores))
         context_id = find_or_create_context(self._db, ctx)
@@ -717,12 +737,33 @@ class TunerEngine(QObject):
         self._log_zensmu_limits()
         self._run_next()
 
+    def _session_limits_applied(self) -> bool:
+        """Apply the configured per-session limits; False refuses the start."""
+        if not session_limits.wanted(self._config):
+            return True
+        try:
+            ok, lines = self._apply_session_limits(self._config)
+        except Exception as e:
+            ok, lines = False, [f"Session limits could not be applied: {e}"]
+        for line in lines:
+            self.log_message.emit(line)
+        if not ok:
+            self.log_message.emit("Cannot start: the session's Fmax, power or iGPU clock settings were not applied.")
+        return ok
+
     def _log_zensmu_limits(self) -> None:
         """Log the Fmax and APU power limits ZenSMU reports (if installed) and
         record them on the session, so the background service can put them
-        back after a reboot before it resumes."""
+        back after a reboot before it resumes. The iGPU clock cap (when one is
+        set) is recorded too: the values are proven at these clocks."""
         fmax, power = self._read_limits()
         limits = {"fmax_mhz": fmax, **power}
+        try:
+            igpu = self._read_igpu_cap()
+        except Exception:
+            igpu = None
+        if igpu is not None:
+            limits["igpu_clock_mhz"] = igpu
         if self._session_id is not None and any(v is not None for v in limits.values()):
             tp.set_session_limits(self._db, self._session_id, json.dumps(limits))
         if all(power.get(k) is None for k in ("stapm_w", "slow_w", "fast_w")):
@@ -1136,7 +1177,7 @@ class TunerEngine(QObject):
         """Next value to test when a core has failed and never passed: the
         start offset itself first, then one coarse step at a time toward stock
         (0), never past it. None when there is nothing safer left to try."""
-        start = self._config.start_offset
+        start = self._config.start_for(cs.core_id)
         cur = cs.current_offset
         if start == 0 or cur == 0:
             return None
@@ -1207,7 +1248,7 @@ class TunerEngine(QObject):
                 # First step: enter coarse search
                 cs.phase = TunerPhase.COARSE_SEARCH
                 # Use inherited offset as base when inherit_current is active
-                base = cs.current_offset if (cfg.inherit_current and cs.current_offset != 0) else cfg.start_offset
+                base = cs.current_offset if (cfg.inherit_current and cs.current_offset != 0) else cfg.start_for(core_id)
                 cs.current_offset = base + direction * cfg.coarse_step
                 if self._exceeds_max(cs.current_offset):
                     cs.current_offset = cfg.max_offset
@@ -1238,7 +1279,7 @@ class TunerEngine(QObject):
                     cs.coarse_fail_offset = cs.current_offset
                     if cs.best_offset is None:
                         # Never passed — check abort threshold
-                        if cs.current_offset == cfg.start_offset + direction * cfg.coarse_step:
+                        if cs.current_offset == cfg.start_for(core_id) + direction * cfg.coarse_step:
                             self._consecutive_start_failures += 1
                         retreat = self._retreat_offset(cs)
                         if retreat is None and cs.current_offset == 0:
@@ -1289,10 +1330,11 @@ class TunerEngine(QObject):
                     cs.phase = TunerPhase.CONFIRMING
                     cs.current_offset = cs.best_offset
                 else:
-                    # No passing value found at all — mark confirmed at start
+                    # No passing value found at all — settle at the proven
+                    # floor (stock after a retreat), never at a failed start.
                     cs.phase = TunerPhase.CONFIRMED
-                    cs.best_offset = cfg.start_offset
-                    cs.current_offset = cfg.start_offset
+                    cs.best_offset = cs.baseline_offset
+                    cs.current_offset = cs.baseline_offset
 
             case TunerPhase.CONFIRMING:
                 if passed:
@@ -3395,6 +3437,14 @@ class TunerEngine(QObject):
         )
         if self._retest is not None:
             snap = rt.carry_forward(snap, self._retest)
+        # The iGPU clock cap the session ran under (recorded at its start).
+        session = tp.get_session(self._db, self._session_id)
+        try:
+            igpu = json.loads(session.limits_json).get("igpu_clock_mhz") if session and session.limits_json else None
+        except (ValueError, AttributeError):
+            igpu = None
+        if isinstance(igpu, int) and not isinstance(igpu, bool):
+            snap["igpu_clock_mhz"] = igpu
         tp.save_snapshot(self._db, self._session_id, json.dumps(snap))
         self.log_message.emit("Saved the tested setup: a later re-test runs only what changed.")
 

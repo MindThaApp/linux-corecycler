@@ -51,6 +51,8 @@ class CoreState:
     thermal_aborts: int = 0
     cumulative_test_time: float = 0.0
     hardening_tier_index: int = 0
+    # The value the user typed as this core's resume point (None = no edit).
+    user_offset: int | None = None
 
 
 @dataclass(slots=True)

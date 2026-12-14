@@ -24,6 +24,8 @@ def _json_value_ok(default: object, value: object) -> bool:
         return isinstance(value, str)
     if isinstance(default, list):
         return isinstance(value, list)
+    if isinstance(default, dict):
+        return isinstance(value, dict)
     if default is None:  # the optional list field (cores_to_test)
         return value is None or isinstance(value, list)
     return True
@@ -44,6 +46,10 @@ class TunerConfig:
 
     # Search parameters
     start_offset: int = 0
+    # Per-core start values {"core_id": offset}; cores not listed use
+    # start_offset. Untested: a core starting here takes the normal search,
+    # confirm and back-off path, with stock as its only proven floor.
+    start_offsets: dict[str, int] = dataclasses.field(default_factory=dict)
     coarse_step: int = 5
     fine_step: int = 1
     direction: int = -1  # -1 = negative (undervolting), +1 = positive
@@ -78,6 +84,20 @@ class TunerConfig:
     frequency_steps: list[int] = dataclasses.field(default_factory=list)
     # Seconds each clock step runs; 0 = split confirm_duration_seconds across the steps.
     frequency_step_seconds: int = 0
+    # Clock wobble: re-target the cap every 2-6 s to a random value within
+    # +/- this many percent of each step's target (0 = off).
+    clock_wobble_pct: int = 0
+    # Clock sweep: instead of fixed steps, random-walk the cap across
+    # [clock_sweep_min_pct, 100] % of the maximum clock for the whole confirm slot.
+    clock_sweep: bool = False
+    clock_sweep_min_pct: int = 40
+
+    # Per-session limits applied before the session starts and recorded with
+    # it (0 / empty = leave as they are): Fmax in MHz, [STAPM, Slow, Fast] in W,
+    # and the iGPU maximum clock in MHz.
+    session_fmax_mhz: int = 0
+    session_power_w: list[int] = dataclasses.field(default_factory=list)
+    session_igpu_mhz: int = 0
 
     # Clock stretch detection
     stretch_threshold_pct: float = 3.0  # treat as failure if stretch > this % during test
@@ -171,6 +191,11 @@ class TunerConfig:
     validate_soak: bool = True
     soak_duration_seconds: int = 1800
 
+    def start_for(self, core_id: int) -> int:
+        """The start value of one core: its own entry, else start_offset."""
+        v = self.start_offsets.get(str(core_id))
+        return v if isinstance(v, int) and not isinstance(v, bool) else self.start_offset
+
     def to_json(self) -> str:
         return json.dumps(asdict(self), separators=(",", ":"))
 
@@ -255,6 +280,24 @@ class TunerConfig:
             errors.append("frequency_steps allows at most 8 steps")
         elif steps and not self.frequency_step_seconds and self.confirm_duration_seconds / len(steps) < 10:
             errors.append("confirm_duration_seconds is too short for frequency_steps (needs >= 10 s per step)")
+        if not 0 <= self.clock_wobble_pct <= 50:
+            errors.append("clock_wobble_pct must be 0-50 (0 = off)")
+        if not 10 <= self.clock_sweep_min_pct <= 100:
+            errors.append("clock_sweep_min_pct must be 10-100")
+        for key, value in self.start_offsets.items():
+            if not str(key).isdigit():
+                errors.append(f"start_offsets: {key!r} is not a core number")
+            elif isinstance(value, bool) or not isinstance(value, int) or not -60 <= value <= 30:
+                errors.append(f"start_offsets: core {key} needs a whole number -60..30, got {value!r}")
+        if self.session_fmax_mhz and not 1000 <= self.session_fmax_mhz <= 7000:
+            errors.append("session_fmax_mhz must be 0 or 1000-7000")
+        if self.session_power_w and (
+            len(self.session_power_w) != 3
+            or not all(isinstance(w, int) and not isinstance(w, bool) and 15 <= w <= 200 for w in self.session_power_w)
+        ):
+            errors.append("session_power_w must be empty or three whole watts 15-200 (STAPM, Slow, Fast)")
+        if self.session_igpu_mhz and not 100 <= self.session_igpu_mhz <= 5000:
+            errors.append("session_igpu_mhz must be 0 or 100-5000")
         if not 60 <= self.max_temperature_c <= 110:
             errors.append(f"max_temperature_c must be 60-110, got {self.max_temperature_c}")
         if self.over_temp_grace_seconds < 0:

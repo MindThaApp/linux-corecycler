@@ -342,6 +342,7 @@ class TestSessionRecordsLimits:
     def _engine(self, db, topo, backend, limits):
         eng = TunerEngine(db, topo, FakeSMU(), backend, TunerConfig(cores_to_test=sorted(topo.cores)))
         eng._read_limits = lambda: limits
+        eng._read_igpu_cap = lambda: None
         eng._start_worker = lambda *a, **k: None
         return eng
 

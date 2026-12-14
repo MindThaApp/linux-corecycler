@@ -162,7 +162,7 @@ class TelemetrySample:
 class HistoryDB:
     """Crash-safe SQLite database for test run history."""
 
-    SCHEMA_VERSION = 17
+    SCHEMA_VERSION = 18
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self._db_path = Path(db_path)
@@ -363,6 +363,7 @@ CREATE TABLE IF NOT EXISTS tuner_core_states (
     thermal_aborts      INTEGER NOT NULL DEFAULT 0,
     cumulative_test_time REAL   NOT NULL DEFAULT 0.0,
     hardening_tier_index INTEGER NOT NULL DEFAULT 0,
+    user_offset         INTEGER,
     updated_at          TEXT    NOT NULL,
     UNIQUE(session_id, core_id)
 );
@@ -719,6 +720,12 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
             ],
         )
 
+    # v17 -> v18: the value a user typed as a core's resume point (NULL = no
+    # edit), so the tables can mark user-edited cores. Additive only.
+    @staticmethod
+    def _migrate_v18(conn: sqlite3.Connection) -> None:
+        HistoryDB._add_columns(conn, "tuner_core_states", [("user_offset", "INTEGER")])
+
     _MIGRATIONS: dict[int, str | callable] = {
         2: _migrate_v2,
         3: _DDL_MIGRATE_V3,
@@ -736,6 +743,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
         15: _DDL_MIGRATE_V15,
         16: _migrate_v16,
         17: _migrate_v17,
+        18: _migrate_v18,
     }
 
     # ------------------------------------------------------------------
@@ -1496,6 +1504,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
             "baseline_offset",
             "backoff_fail_bound",
             "backoff_pass_bound",
+            "user_offset",
         ):
             v = getattr(cs, name)
             if v is not None and not lo <= v <= hi:
@@ -1532,8 +1541,8 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                  backoff_fail_bound, backoff_pass_bound, in_test,
                  crash_count, crash_cooldown, thermal_aborts,
                  cumulative_test_time,
-                 hardening_tier_index, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 hardening_tier_index, user_offset, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(session_id, core_id) DO UPDATE SET
                 phase=excluded.phase,
                 current_offset=excluded.current_offset,
@@ -1551,6 +1560,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                 thermal_aborts=excluded.thermal_aborts,
                 cumulative_test_time=excluded.cumulative_test_time,
                 hardening_tier_index=excluded.hardening_tier_index,
+                user_offset=excluded.user_offset,
                 updated_at=excluded.updated_at
             """,
             (
@@ -1572,6 +1582,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                 cs.thermal_aborts,
                 cs.cumulative_test_time,
                 cs.hardening_tier_index,
+                cs.user_offset,
                 now,
             ),
         )
@@ -1604,6 +1615,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                 thermal_aborts=r["thermal_aborts"],
                 cumulative_test_time=r["cumulative_test_time"] or 0.0,
                 hardening_tier_index=r["hardening_tier_index"] or 0,
+                user_offset=r["user_offset"],
             )
             self._check_core_state_sane(loaded)  # fail closed on a corrupted row
             result[loaded.core_id] = loaded
