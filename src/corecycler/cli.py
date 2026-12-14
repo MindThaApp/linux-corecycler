@@ -199,6 +199,12 @@ def cmd_run(
         print("corecycler: another instance is already running.", file=sys.stderr)
         return EXIT_LOCKED
 
+    from corecycler.engine import freq_cap
+
+    stale_cap = freq_cap.restore_stale()
+    if stale_cap:
+        print(f"corecycler: {stale_cap}", file=sys.stderr)
+
     from corecycler.engine.backends import get_backend, load_all
     from corecycler.engine.topology import detect_topology
     from corecycler.history.db import HistoryDB

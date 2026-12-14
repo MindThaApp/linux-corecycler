@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from corecycler.engine.backends.base import StressBackend
 
+    from .freq_cap import FreqCapper
+    from .sequence import Segment
     from .topology import CPUTopology
 
 log = logging.getLogger(__name__)
@@ -75,6 +77,9 @@ class CoreScheduler:
         stress_config: StressConfig,
         scheduler_config: SchedulerConfig,
         work_dir: Path | None = None,
+        *,
+        segments: list[Segment] | None = None,
+        freq_cap: FreqCapper | None = None,
     ) -> None:
         self.topology = topology
         self.backend = backend
@@ -83,6 +88,10 @@ class CoreScheduler:
         self.config = scheduler_config
         self.work_dir = work_dir or resolve_work_dir()
         self.detector = ErrorDetector()
+        # A slot plan replaces the single sustained run: ordered segments on
+        # the same lane, each with its own workload and optional clock cap.
+        self.segments = list(segments or [])
+        self.freq_cap = freq_cap
 
         self.state = TestState.IDLE
         self.results: dict[int, list[StressResult]] = {}
@@ -165,9 +174,11 @@ class CoreScheduler:
     def _stop_requested(self) -> bool:
         return self._stop_event.is_set()
 
-    def _supervisor(self, phase: str, *, stall_timeout: float | None = None) -> Supervisor:
+    def _supervisor(
+        self, phase: str, *, stall_timeout: float | None = None, backend: StressBackend | None = None
+    ) -> Supervisor:
         return Supervisor(
-            backend=self.backend,
+            backend=backend or self.backend,
             detector=self.detector,
             thermal=self._thermal or self._new_thermal(),
             stop_event=self._stop_event,
@@ -236,9 +247,17 @@ class CoreScheduler:
 
         self.stress_config.threads = len(lane.cpus)
         start_time = time.monotonic()
-        self._set_phase(core_id, "stress")
-        supervisor = self._supervisor(f"stress (CPU {lane.cpu_list})")
-        verdict = supervisor.run([lane], lambda _lane: self.stress_config, float(self.config.seconds_per_core))[core_id]
+        error_type = None
+        if self.segments:
+            verdict = self._run_segments(lane)
+            if verdict is not None:
+                error_type = verdict.error_type
+        else:
+            self._set_phase(core_id, "stress")
+            supervisor = self._supervisor(f"stress (CPU {lane.cpu_list})")
+            verdict = supervisor.run([lane], lambda _lane: self.stress_config, float(self.config.seconds_per_core))[
+                core_id
+            ]
 
         passed = True
         error_msg = None
@@ -280,13 +299,68 @@ class CoreScheduler:
             passed=passed,
             duration_seconds=elapsed,
             error_message=error_msg,
-            error_type=self._classify_error(error_msg) if error_msg else None,
+            error_type=error_type or (self._classify_error(error_msg) if error_msg else None),
             iterations_completed=status.iterations,
         )
         self.results[core_id].append(result)
         for cb in self.on_core_finish:
             cb(core_id, result)
         self.backend.cleanup(lane.work_dir, preserve_on_error=not passed)
+
+    def _run_segments(self, lane: Lane) -> StressResult | None:
+        """Run the slot plan on ``lane``; the first failing segment fails the slot.
+
+        The failure message names the segment (workload and clock step); the
+        error type is the segment's own, so an apparatus or start-up fault
+        stays a non-verdict. None when the slot was stopped before a verdict.
+        """
+        start = time.monotonic()
+        for seg in self.segments:
+            if self._stop_event.is_set():
+                return None
+            cfg = copy.copy(seg.workload.config)
+            cfg.threads = len(lane.cpus)
+            capped = False
+            verdict = None
+            try:
+                if seg.freq_pct < 100:
+                    capped = self._cap_clock(lane, seg.freq_pct)
+                self._set_phase(lane.core_id, seg.label)
+                supervisor = self._supervisor(f"{seg.label} (CPU {lane.cpu_list})", backend=seg.workload.backend)
+                verdict = supervisor.run([lane], lambda _lane, cfg=cfg: cfg, seg.seconds)[lane.core_id]
+            finally:
+                if capped and self.freq_cap is not None and not self.freq_cap.restore():
+                    log.error("core %d: clock cap restore failed after %s", lane.core_id, seg.label)
+                failed = verdict is not None and not verdict.passed
+                seg.workload.backend.cleanup(lane.work_dir, preserve_on_error=failed)
+            if verdict is None:
+                return None
+            if not verdict.passed:
+                msg = verdict.error_message or "failed"
+                return StressResult(
+                    core_id=lane.core_id,
+                    passed=False,
+                    duration_seconds=time.monotonic() - start,
+                    error_message=f"{seg.label}: {msg}",
+                    error_type=verdict.error_type or self._classify_error(msg),
+                )
+        return StressResult(core_id=lane.core_id, passed=True, duration_seconds=time.monotonic() - start)
+
+    def _cap_clock(self, lane: Lane, pct: int) -> bool:
+        """Cap the lane's CPUs for one segment. A refusal runs the segment
+        uncapped: it is logged and never changes the verdict."""
+        if self.freq_cap is None:
+            log.warning("core %d: no clock capper, %d%% step runs uncapped", lane.core_id, pct)
+            return False
+        try:
+            reason = self.freq_cap.apply(lane.cpus, pct)
+        except Exception as e:  # any fault here must leave the clock alone, not end the slot
+            reason = f"unexpected error ({e})"
+            self.freq_cap.restore()
+        if reason:
+            log.warning("core %d: %d%% clock cap refused, running uncapped: %s", lane.core_id, pct, reason)
+            return False
+        return True
 
     def _run_variable_load(self, lane: Lane, total_duration: float) -> tuple[bool, str | None]:
         self._set_phase(lane.core_id, "variable load")

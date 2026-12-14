@@ -363,6 +363,12 @@ def main() -> int:
         return 1
     app._corecycler_instance_lock = instance_lock
 
+    from corecycler.engine import freq_cap
+
+    stale_cap = freq_cap.restore_stale()
+    if stale_cap:
+        print(f"corecycler: {stale_cap}", file=sys.stderr)
+
     # Locate assets — dev mode (src/../assets) or installed ($out/share/...)
     assets_dir = _find_assets_dir()
 
@@ -414,6 +420,12 @@ def main() -> int:
             window._memory_tab.force_stop()
         except Exception as e:
             print(f"exit cleanup: memory stop failed: {e}", file=sys.stderr)
+
+        try:
+            if not freq_cap.FreqCapper().restore():
+                print("exit cleanup: CPU clock cap restore failed (retried at next start)", file=sys.stderr)
+        except Exception as e:
+            print(f"exit cleanup: CPU clock cap restore failed: {e}", file=sys.stderr)
 
     atexit.register(_cleanup_on_exit)
 

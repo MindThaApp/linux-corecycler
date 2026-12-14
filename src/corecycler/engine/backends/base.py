@@ -56,6 +56,7 @@ class StressConfig:
     fft_max: int | None = None
     threads: int = 1
     memory_mb: int | None = None  # for linpack-style tests
+    method: str | None = None  # backend-specific workload (stress-ng method or stressor)
 
 
 @dataclass(slots=True)

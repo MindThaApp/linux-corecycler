@@ -27,6 +27,10 @@ def _json_value_ok(default: object, value: object) -> bool:
     return True
 
 
+# The clock steps the GUI's "Test at lower clock speeds" option turns on.
+DEFAULT_FREQUENCY_STEPS: tuple[int, ...] = (100, 80, 60, 40)
+
+
 @dataclass(slots=True)
 class TunerConfig:
     """Configuration for the automated PBO Curve Optimizer tuner.
@@ -57,6 +61,17 @@ class TunerConfig:
     backend: str = "mprime"
     stress_mode: str = "SSE"
     fft_preset: str = "SMALL"
+
+    # Mixed workload: each search/confirm slot rotates through short segments
+    # of different workloads on the same core (mprime SSE/AVX2 small FFT,
+    # stress-ng methods, y-cruncher; tools that are not installed are skipped).
+    workload_mix: bool = False
+    mix_segment_seconds: int = 20
+
+    # Clock-speed steps: the confirm slot is split across these percentages of
+    # the core's maximum clock (scaling_max_freq cap, restored after each step).
+    # Empty = off. Typical: [100, 80, 60, 40].
+    frequency_steps: list[int] = dataclasses.field(default_factory=list)
 
     # Clock stretch detection
     stretch_threshold_pct: float = 3.0  # treat as failure if stretch > this % during test
@@ -221,6 +236,15 @@ class TunerConfig:
                 errors.append(f"hardening_tiers[{i}] missing required keys: backend, stress_mode, fft_preset")
             elif tier.get("profile") not in (None, "sustained", "spectrum"):
                 errors.append(f"hardening_tiers[{i}] profile must be sustained or spectrum")
+        if not 10 <= self.mix_segment_seconds <= 300:
+            errors.append("mix_segment_seconds must be 10-300")
+        steps = self.frequency_steps
+        if not all(isinstance(p, int) and not isinstance(p, bool) and 10 <= p <= 100 for p in steps):
+            errors.append("frequency_steps must be whole percentages 10-100")
+        elif len(steps) > 8:
+            errors.append("frequency_steps allows at most 8 steps")
+        elif steps and self.confirm_duration_seconds / len(steps) < 10:
+            errors.append("confirm_duration_seconds is too short for frequency_steps (needs >= 10 s per step)")
         if not 60 <= self.max_temperature_c <= 110:
             errors.append(f"max_temperature_c must be 60-110, got {self.max_temperature_c}")
         if self.over_temp_grace_seconds < 0:

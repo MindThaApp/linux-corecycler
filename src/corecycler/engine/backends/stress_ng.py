@@ -13,6 +13,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+# Methods that are whole stressors of their own rather than --cpu-method values.
+_STANDALONE_STRESSORS = frozenset({"hash", "l1cache"})
+
+
 @register_backend("stress-ng")
 class StressNgBackend(StressBackend):
     name = "stress-ng"
@@ -20,8 +24,19 @@ class StressNgBackend(StressBackend):
     def get_command(self, config: StressConfig, work_dir: Path) -> list[str]:
         binary = self.require_binary()
 
-        # select stressor method based on mode
-        method = _mode_to_method(config.mode)
+        # select stressor method based on mode, unless a method is named
+        method = config.method or _mode_to_method(config.mode)
+
+        if method in _STANDALONE_STRESSORS:
+            return [
+                binary,
+                f"--{method}",
+                str(config.threads),
+                "--verify",
+                "--metrics-brief",
+                "--temp-path",
+                str(work_dir),
+            ]
 
         cmd = [
             binary,

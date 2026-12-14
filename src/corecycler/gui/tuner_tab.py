@@ -35,12 +35,13 @@ from PySide6.QtWidgets import (
 )
 
 from corecycler.engine.backends.base import FFTPreset, StressMode
+from corecycler.engine.sequence import MIX_ROTATION
 from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_label, theme
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
 from corecycler.tuner import persistence as tp
-from corecycler.tuner.config import TunerConfig
+from corecycler.tuner.config import DEFAULT_FREQUENCY_STEPS, TunerConfig
 from corecycler.tuner.engine import TunerEngine
 from corecycler.tuner.state import TunerPhase
 
@@ -373,6 +374,25 @@ class TunerTab(QWidget):
         )
         stress_layout.addRow("FFT preset:", self._fft_combo)
 
+        self._workload_mix_check = QCheckBox("Mixed workload")
+        self._workload_mix_check.setToolTip(
+            "Each search and confirm test rotates through short segments of\n"
+            "different workloads on the same core instead of one backend:\n"
+            + "".join(f"  {i}. {name}\n" for i, name in enumerate(MIX_ROTATION, 1))
+            + "Tools that are not installed are skipped. A failure in any\n"
+            "segment fails the test and names the workload."
+        )
+        stress_layout.addRow("", self._workload_mix_check)
+
+        steps = "/".join(str(p) for p in DEFAULT_FREQUENCY_STEPS)
+        self._freq_steps_check = QCheckBox("Test at lower clock speeds")
+        self._freq_steps_check.setToolTip(
+            f"Split each confirm test across {steps} % of the core's maximum clock\n"
+            "(scaling_max_freq cap, always restored afterwards). Some instability\n"
+            "only shows at lower clocks. Runs uncapped if the clock limit cannot be set."
+        )
+        stress_layout.addRow("", self._freq_steps_check)
+
         right_col.addWidget(stress_group)
 
         timing_group = QGroupBox("Timing")
@@ -432,6 +452,8 @@ class TunerTab(QWidget):
             backend=self._backend_combo.currentText(),
             stress_mode=self._mode_combo.currentText(),
             fft_preset=self._fft_combo.currentText(),
+            workload_mix=self._workload_mix_check.isChecked(),
+            frequency_steps=list(DEFAULT_FREQUENCY_STEPS) if self._freq_steps_check.isChecked() else [],
         )
 
     def _load_defaults(self) -> None:
@@ -459,6 +481,8 @@ class TunerTab(QWidget):
         self._backend_combo.setCurrentText(cfg.backend)
         self._mode_combo.setCurrentText(cfg.stress_mode)
         self._fft_combo.setCurrentText(cfg.fft_preset)
+        self._workload_mix_check.setChecked(cfg.workload_mix)
+        self._freq_steps_check.setChecked(bool(cfg.frequency_steps))
 
     # ------------------------------------------------------------------
     # Actions

@@ -31,9 +31,11 @@ from corecycler.engine.detector import (
 )
 from corecycler.engine.execution import busy_fraction as _busy_fraction
 from corecycler.engine.execution import cpu_times as _read_cpu_times
+from corecycler.engine.freq_cap import FreqCapper
 from corecycler.engine.memory_budget import MemoryBudgetUnavailable, memory_budget
 from corecycler.engine.parallel import ParallelStress
 from corecycler.engine.scheduler import CoreScheduler, SchedulerConfig
+from corecycler.engine.sequence import Workload, build_plan, mix_entries
 from corecycler.monitor.msr import MSRReader
 from corecycler.smu.driver import core_map_blocked
 
@@ -504,6 +506,10 @@ class TunerEngine(QObject):
         self._soaking = False
         # Post-reboot kernel-journal harvest, injectable for tests.
         self._forensics = harvest_kernel_mce
+        # Clock caps for the confirm clock steps; injectable for tests. Set
+        # once a capped slot has been planned, so stop paths know to restore.
+        self._freq_cap = FreqCapper()
+        self._freq_cap_used = False
 
         # Clamp max_offset to CPU generation range
         if smu is not None:
@@ -921,6 +927,8 @@ class TunerEngine(QObject):
                     self._worker.wait(3000)
             self._worker.deleteLater()
             self._worker = None
+        # A terminated worker never reached its own restore.
+        self._restore_clock_caps()
         # Clear the in-flight flag and revert EVERY core to baseline so no
         # aggressive offset lingers in the SMU after abort. Reverting only the
         # tested core is wrong during validation, where all confirmed cores are
@@ -2397,10 +2405,21 @@ class TunerEngine(QObject):
         # Run single-core test on a worker thread; a spectrum hardening tier
         # runs the light-load profile instead of sustained stress.
         spectrum = False
-        if cs.phase in (TunerPhase.HARDENING_T1, TunerPhase.HARDENING_T2):
+        hardening = cs.phase in (TunerPhase.HARDENING_T1, TunerPhase.HARDENING_T2)
+        if hardening:
             tier = self._config.hardening_tiers[cs.hardening_tier_index]
             spectrum = tier.get("profile") == "spectrum"
-        self._start_worker(core_id, duration, spectrum=spectrum)
+        # Mixed workload covers search and confirm slots; clock steps cover
+        # confirm only. Hardening tiers and validation keep their own load.
+        searching = self._status != "validating" and not hardening
+        confirming = searching and cs.phase in (TunerPhase.CONFIRMING, TunerPhase.BACKOFF_CONFIRMING)
+        self._start_worker(
+            core_id,
+            duration,
+            spectrum=spectrum,
+            mixed=searching and self._config.workload_mix,
+            freq_steps=self._config.frequency_steps if confirming else None,
+        )
 
     def _fail_test_async(self, core_id: int, message: str) -> None:
         """Deliver a start-time failure on a fresh event-loop stack, like the
@@ -2410,12 +2429,22 @@ class TunerEngine(QObject):
         """
         QTimer.singleShot(0, lambda: self._on_test_finished(core_id, False, message, "startup", 0.0, 0.0, "", ""))
 
-    def _start_worker(self, core_id: int, duration: int, *, spectrum: bool = False) -> None:
+    def _start_worker(
+        self,
+        core_id: int,
+        duration: int,
+        *,
+        spectrum: bool = False,
+        mixed: bool = False,
+        freq_steps: list[int] | None = None,
+    ) -> None:
         """Launch a _TunerWorker thread for the given core.
 
         ``spectrum`` adds the light-load spectrum to the slot (load transitions +
         idle watch) — the load class that exposes max-boost marginality, which
-        sustained stress alone cannot reach.
+        sustained stress alone cannot reach. ``mixed`` and ``freq_steps`` split
+        the slot into segments (see _slot_plan); the core under test is the
+        same throughout.
         """
         core_info = self._topology.cores.get(core_id)
         if not core_info:
@@ -2460,12 +2489,23 @@ class TunerEngine(QObject):
 
         try:
             backend = self._get_backend_for_name(backend_name)
+            segments = None
+            if mixed or freq_steps:
+                label = f"{backend_name} {stress_mode_str} {fft_preset_str}"
+                segments = self._slot_plan(
+                    core_id, duration, Workload(label, backend, stress_config), mixed=mixed, freq_steps=freq_steps or []
+                )
+            plan_kwargs = {}
+            if segments:
+                capped = any(seg.freq_pct < 100 for seg in segments)
+                plan_kwargs = {"segments": segments, "freq_cap": self._freq_cap if capped else None}
             scheduler = CoreScheduler(
                 topology=self._topology,
                 backend=backend,
                 stress_config=stress_config,
                 scheduler_config=scheduler_config,
                 work_dir=self._work_dir,
+                **plan_kwargs,
             )
         except Exception as e:
             self._fail_test_async(core_id, str(e))
@@ -2482,6 +2522,61 @@ class TunerEngine(QObject):
         self._worker.finished.connect(self._on_test_finished)
         self._worker.start()
         self.worker_started.emit(core_id)
+
+    def _mix_backend(self, name: str) -> StressBackend | None:
+        """An installed backend for the mixed-workload rotation, or None."""
+        try:
+            backend = self._get_backend_for_name(name)
+        except Exception as e:
+            log.warning("mixed workload: %s unavailable (%s)", name, e)
+            return None
+        return backend if backend.is_available() else None
+
+    def _slot_plan(
+        self, core_id: int, duration: int, primary: Workload, *, mixed: bool, freq_steps: list[int]
+    ) -> list | None:
+        """Segments for one slot, or None when the slot is a plain sustained run."""
+        entries = mix_entries(self._mix_backend) if mixed else []
+        if mixed and not entries:
+            self.log_message.emit("Mixed workload: no rotation tool is installed, running the configured workload.")
+        steps = list(freq_steps)
+        if any(pct < 100 for pct in steps):
+            cpus = self._topology.cores[core_id].logical_cpus
+            reason = self._freq_cap.refusal(cpus)
+            if reason:
+                self.log_message.emit(
+                    f"Core {core_id}: lower clock steps unavailable ({reason}); confirm runs at full clock."
+                )
+                steps = []
+        if not entries and not steps:
+            return None
+        plan = build_plan(
+            duration,
+            entries or [(primary,)],
+            segment_seconds=self._config.mix_segment_seconds,
+            freq_steps=steps or (100,),
+        )
+        if any(seg.freq_pct < 100 for seg in plan):
+            self._freq_cap_used = True
+        parts = []
+        if entries:
+            parts.append(f"mixed workload, {len(plan)} segments of {plan[0].seconds:.0f}s")
+        if steps:
+            parts.append("clock steps " + "/".join(str(p) for p in steps) + " %")
+        self.log_message.emit(f"Core {core_id}: slot split: {'; '.join(parts)}.")
+        return plan
+
+    def _restore_clock_caps(self) -> bool:
+        """Undo any live clock cap. True when nothing stays capped."""
+        if not self._freq_cap_used:
+            return True
+        if self._freq_cap.restore():
+            return True
+        self.log_message.emit(
+            f"CPU clock cap could not be restored (scaling_max_freq); the originals stay recorded in "
+            f"{self._freq_cap.state_file} and are retried at the next start."
+        )
+        return False
 
     @Slot(int, bool, str, str, float, float, str, str)
     def _on_test_finished(
@@ -2511,6 +2606,11 @@ class TunerEngine(QObject):
             self._worker.wait(1000)
             self._worker.deleteLater()
             self._worker = None
+
+        # The scheduler restores each clock cap as its segment ends; a cap
+        # still recorded here is a system-state fault, not a verdict.
+        if not self._restore_clock_caps():
+            self.pause()
 
         cs = self._core_states.get(core_id)
         if cs is None:
