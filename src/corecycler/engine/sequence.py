@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 MIN_SEGMENT_SECONDS = 10.0
 
 # stress-ng variants, used in turn each time stress-ng comes up in the
-# rotation: CPU methods plus the hash and L1-cache stressors.
-STRESS_NG_METHODS: tuple[str, ...] = ("matrixprod", "fft", "int64", "hash", "l1cache")
+# rotation: three CPU methods plus the cache-heavy L1-cache stressor.
+STRESS_NG_METHODS: tuple[str, ...] = ("matrixprod", "fft", "int64", "l1cache")
 
 # The rotation, in order, for display.
 MIX_ROTATION: tuple[str, ...] = (

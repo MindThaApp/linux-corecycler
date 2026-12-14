@@ -116,6 +116,17 @@ class TestTunerConfigPanel:
         assert out.inherit_current is True
         assert out.auto_validate is False
 
+    def test_slot_options_round_trip(self):
+        tab = _tuner_tab()
+        assert tab._get_config().workload_mix is False
+        assert tab._get_config().frequency_steps == []
+        tab._apply_config_to_ui(TunerConfig(workload_mix=True, frequency_steps=[100, 80, 60, 40]))
+        out = tab._get_config()
+        assert out.workload_mix is True
+        assert out.frequency_steps == [100, 80, 60, 40]
+        assert "y-cruncher" in tab._workload_mix_check.toolTip()
+        assert "100/80/60/40" in tab._freq_steps_check.toolTip()
+
     @settings(deadline=None)
     @given(
         start=st.integers(-200, 200),

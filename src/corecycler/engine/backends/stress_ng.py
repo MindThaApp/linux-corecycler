@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 # Methods that are whole stressors of their own rather than --cpu-method values.
-_STANDALONE_STRESSORS = frozenset({"hash", "l1cache"})
+_STANDALONE_STRESSORS = frozenset({"l1cache"})
 
 
 @register_backend("stress-ng")

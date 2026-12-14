@@ -252,11 +252,52 @@ NOT_STARTED -> COARSE_SEARCH -> FINE_SEARCH -> SETTLED -> CONFIRMING -> CONFIRME
 | Resume Crash Quarantine Threshold | 3 | 1-20 | Crash-resumes (no surviving test between) before forcing CO=0 and quarantining |
 | Allow Missing Thermal Sensor | false | true/false | Permit running with no readable temperature sensor (false = fail closed) |
 | Inherit Current CO | false | true/false | Read current SMU offsets as starting points |
+| Mixed Workload | false | true/false | Rotate search and confirm slots through several workloads (see below) |
+| Mix Segment Seconds | 20 | 10-300 | Longest segment of a mixed slot (`mix_segment_seconds`) |
+| Test at Lower Clock Speeds | off | 10-100 % steps | Split confirm across clock caps, e.g. `[100, 80, 60, 40]` (`frequency_steps`) |
 
 Abort on Consecutive Failures, Resume Crash Quarantine Threshold and Allow Missing
 Thermal Sensor are not in the panel: set them in the JSON that `corecycler tune
 --config` loads. The Backoff Pre-Confirm Multiplier (2.0) and Midpoint Jump
 Threshold (3) use sensible defaults and are not exposed at all.
+
+### Mixed workload
+
+With **Mixed workload** on (`"workload_mix": true`), every search and confirm slot
+is split into short segments that run different workloads on the same pinned core,
+in this order:
+
+1. mprime SSE, small FFT
+2. mprime AVX2, small FFT
+3. stress-ng, one method per turn: `matrixprod`, `fft`, `int64`, then the cache-heavy
+   `l1cache` stressor (all with `--verify`)
+4. y-cruncher (`BKT`), only when it is installed
+
+The rotation repeats until the slot's time is used up; the total slot time stays the
+configured search or confirm duration. Segments are at most `mix_segment_seconds`
+long, shorter when that lets every tool run once in a short slot, but never under
+10 s. Tools that are not installed are skipped; if none is, the configured backend
+runs as before. A failure in any segment fails the slot, and the message starts with
+the segment's workload (for example `stress-ng fft: stress-ng error: ...`). Start-up
+and apparatus faults stay non-verdicts, as for a single backend. Hardening tiers and
+multi-core validation keep their own workloads.
+
+### Test at lower clock speeds
+
+Some marginal offsets only fail at lower clocks. With **Test at lower clock speeds**
+on (`"frequency_steps": [100, 80, 60, 40]`), each confirm slot is split equally
+across those steps. For a step below 100 % the core's logical CPUs get
+`scaling_max_freq` capped to that share of `cpuinfo_max_freq` (never below
+`cpuinfo_min_freq` or the current `scaling_min_freq`). A failure at any step fails the
+confirm (the usual back-off follows) and names the step, e.g.
+`mprime SSE SMALL at 60% clock: ...`. With Mixed workload also on, each step runs the
+rotation.
+
+The original limits are written to `~/.local/share/corecycler/freq_caps.json` before
+any cap, and put back after each step, on stop, pause, abort and exit. If the app dies
+while a cap is live, the next start restores it. When the limit cannot be written
+(no root, no cpufreq) or the driver ignores it, the confirm runs at full clock and the
+log says why; the verdict is not affected.
 
 ### How each backend uses Mode and FFT Preset
 
