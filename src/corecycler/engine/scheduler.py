@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from corecycler.config.paths import resolve_work_dir
 from corecycler.engine import execution
 from corecycler.engine.backends.base import StressConfig, StressResult
+from corecycler.engine.clock_motion import ClockMotion, ClockMover
 from corecycler.engine.detector import ErrorDetector, MCEEvent
 from corecycler.engine.execution import Lane, SuperviseHooks, Supervisor, ThermalWatch
 
@@ -80,6 +81,7 @@ class CoreScheduler:
         *,
         segments: list[Segment] | None = None,
         freq_cap: FreqCapper | None = None,
+        clock_motion: ClockMotion | None = None,
     ) -> None:
         self.topology = topology
         self.backend = backend
@@ -92,6 +94,8 @@ class CoreScheduler:
         # the same lane, each with its own workload and optional clock cap.
         self.segments = list(segments or [])
         self.freq_cap = freq_cap
+        # Wobble/sweep: the cap moves while each segment runs (needs freq_cap).
+        self.clock_motion = clock_motion if clock_motion is not None and clock_motion.active else None
 
         self.state = TestState.IDLE
         self.results: dict[int, list[StressResult]] = {}
@@ -315,6 +319,9 @@ class CoreScheduler:
         stays a non-verdict. None when the slot was stopped before a verdict.
         """
         start = time.monotonic()
+        mover = None
+        if self.clock_motion is not None and self.freq_cap is not None:
+            mover = ClockMover(self.freq_cap, lane.cpus, self.clock_motion)
         for seg in self.segments:
             if self._stop_event.is_set():
                 return None
@@ -322,13 +329,20 @@ class CoreScheduler:
             cfg.threads = len(lane.cpus)
             capped = False
             verdict = None
+            cap_at_fail: int | None = None
             try:
-                if seg.freq_pct < 100:
+                if mover is not None:
+                    capped = self._start_motion(mover, lane, seg.freq_pct)
+                elif seg.freq_pct < 100:
                     capped = self._cap_clock(lane, seg.freq_pct)
                 self._set_phase(lane.core_id, seg.label)
                 supervisor = self._supervisor(f"{seg.label} (CPU {lane.cpu_list})", backend=seg.workload.backend)
                 verdict = supervisor.run([lane], lambda _lane, cfg=cfg: cfg, seg.seconds)[lane.core_id]
             finally:
+                if mover is not None:
+                    cap_at_fail = mover.current_pct
+                    mover.stop()
+                    mover.current_pct = None
                 if capped and self.freq_cap is not None and not self.freq_cap.restore():
                     log.error("core %d: clock cap restore failed after %s", lane.core_id, seg.label)
                 failed = verdict is not None and not verdict.passed
@@ -337,14 +351,30 @@ class CoreScheduler:
                 return None
             if not verdict.passed:
                 msg = verdict.error_message or "failed"
+                where = f" (clock cap at {cap_at_fail}% when it failed)" if capped and cap_at_fail is not None else ""
                 return StressResult(
                     core_id=lane.core_id,
                     passed=False,
                     duration_seconds=time.monotonic() - start,
-                    error_message=f"{seg.label}: {msg}",
+                    error_message=f"{seg.label}: {msg}{where}",
                     error_type=verdict.error_type or self._classify_error(msg),
                 )
         return StressResult(core_id=lane.core_id, passed=True, duration_seconds=time.monotonic() - start)
+
+    def _start_motion(self, mover: ClockMover, lane: Lane, base_pct: int) -> bool:
+        """Start moving the cap for one segment. True once a cap is live (the
+        caller then restores it); a refusal runs the segment uncapped."""
+        try:
+            reason = mover.start(base_pct)
+        except Exception as e:  # any fault here must leave the clock alone, not end the slot
+            reason = f"unexpected error ({e})"
+        if reason:
+            mover.stop()
+            if self.freq_cap is not None:
+                self.freq_cap.restore()
+            log.warning("core %d: moving clock cap refused, running uncapped: %s", lane.core_id, reason)
+            return False
+        return True
 
     def _cap_clock(self, lane: Lane, pct: int) -> bool:
         """Cap the lane's CPUs for one segment. A refusal runs the segment

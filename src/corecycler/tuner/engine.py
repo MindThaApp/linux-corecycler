@@ -22,6 +22,7 @@ from corecycler.config.paths import resolve_work_dir
 from corecycler.engine.backends import get_backend, load_all
 from corecycler.engine.backends.base import StressConfig
 from corecycler.engine.backends.stressapptest import StressapptestBackend
+from corecycler.engine.clock_motion import ClockMotion
 from corecycler.engine.containment import lane_cgroup_parent
 from corecycler.engine.detector import (
     ErrorDetector,
@@ -512,6 +513,8 @@ class TunerEngine(QObject):
         # once a capped slot has been planned, so stop paths know to restore.
         self._freq_cap = FreqCapper()
         self._freq_cap_used = False
+        # Seed for the wobble/sweep random choices (None = random); for tests.
+        self._clock_seed: int | None = None
         # Re-test session spec (tuner.retest.build_spec); None = a normal tune.
         self._retest: dict | None = None
         # (env, Fmax, power limits) for the tested-setup snapshot; injectable for tests.
@@ -2636,6 +2639,7 @@ class TunerEngine(QObject):
                 mixed, mix_ids = True, only_workloads
             if only_steps is not None:
                 freq_steps = only_steps
+        motion = self._clock_motion() if confirming else None
         self._start_worker(
             core_id,
             duration,
@@ -2643,7 +2647,19 @@ class TunerEngine(QObject):
             mixed=mixed,
             freq_steps=freq_steps,
             mix_ids=mix_ids,
+            **({"motion": motion} if motion is not None else {}),
         )
+
+    def _clock_motion(self) -> ClockMotion | None:
+        """Wobble/sweep settings for a confirm slot, or None when off."""
+        cfg = self._config
+        motion = ClockMotion(
+            wobble_pct=cfg.clock_wobble_pct,
+            sweep=cfg.clock_sweep,
+            sweep_min_pct=cfg.clock_sweep_min_pct,
+            seed=self._clock_seed,
+        )
+        return motion if motion.active else None
 
     def _fail_test_async(self, core_id: int, message: str) -> None:
         """Deliver a start-time failure on a fresh event-loop stack, like the
@@ -2662,6 +2678,7 @@ class TunerEngine(QObject):
         mixed: bool = False,
         freq_steps: list[int] | None = None,
         mix_ids: list[str] | None = None,
+        motion: ClockMotion | None = None,
     ) -> None:
         """Launch a _TunerWorker thread for the given core.
 
@@ -2716,20 +2733,28 @@ class TunerEngine(QObject):
         try:
             backend = self._get_backend_for_name(backend_name)
             segments = None
-            if mixed or freq_steps:
+            refused = motion is not None and self._freq_cap.refusal(core_info.logical_cpus)
+            if refused:
+                self.log_message.emit(f"Core {core_id}: {motion.describe()} unavailable ({refused}); not used.")
+                motion = None
+            if mixed or freq_steps or motion is not None:
                 label = f"{backend_name} {stress_mode_str} {fft_preset_str}"
                 segments = self._slot_plan(
                     core_id,
                     duration,
                     Workload(label, backend, stress_config),
                     mixed=mixed,
-                    freq_steps=freq_steps or [],
+                    # A sweep replaces the fixed clock steps for the whole slot.
+                    freq_steps=[] if motion is not None and motion.sweep else (freq_steps or []),
                     mix_ids=mix_ids,
+                    motion=motion,
                 )
             plan_kwargs = {}
             if segments:
-                capped = any(seg.freq_pct < 100 for seg in segments)
+                capped = motion is not None or any(seg.freq_pct < 100 for seg in segments)
                 plan_kwargs = {"segments": segments, "freq_cap": self._freq_cap if capped else None}
+                if motion is not None:
+                    plan_kwargs["clock_motion"] = motion
             scheduler = CoreScheduler(
                 topology=self._topology,
                 backend=backend,
@@ -2774,9 +2799,11 @@ class TunerEngine(QObject):
         mixed: bool,
         freq_steps: list[int],
         mix_ids: list[str] | None = None,
+        motion: ClockMotion | None = None,
     ) -> list | None:
         """Segments for one slot, or None when the slot is a plain sustained run.
-        ``mix_ids`` narrows the rotation (a re-test of added workloads)."""
+        ``mix_ids`` narrows the rotation (a re-test of added workloads);
+        ``motion`` (wobble/sweep) always needs a planned slot."""
         selected = mix_ids if mix_ids is not None else self._config.mix_workloads
         entries = mix_entries(self._mix_backend, selected) if mixed else []
         if mixed and not entries:
@@ -2790,7 +2817,7 @@ class TunerEngine(QObject):
                     f"Core {core_id}: lower clock steps unavailable ({reason}); confirm runs at full clock."
                 )
                 steps = []
-        if not entries and all(pct >= 100 for pct in steps):
+        if not entries and all(pct >= 100 for pct in steps) and motion is None:
             return None
         if steps and self._config.frequency_step_seconds:
             duration = len(steps) * self._config.frequency_step_seconds
@@ -2800,13 +2827,15 @@ class TunerEngine(QObject):
             segment_seconds=self._config.mix_segment_seconds,
             freq_steps=steps or (100,),
         )
-        if any(seg.freq_pct < 100 for seg in plan):
+        if motion is not None or any(seg.freq_pct < 100 for seg in plan):
             self._freq_cap_used = True
         parts = []
         if entries:
             parts.append(f"mixed workload, {len(plan)} segments of {plan[0].seconds:.0f}s")
         if steps:
             parts.append("clock steps " + "/".join(str(p) for p in steps) + " %")
+        if motion is not None:
+            parts.append(motion.describe())
         self.log_message.emit(f"Core {core_id}: slot split: {'; '.join(parts)}.")
         return plan
 

@@ -148,6 +148,36 @@ class FreqCapper:
             return reason
         return None
 
+    def retarget(self, cpus: tuple[int, ...] | list[int], pct: int) -> str | None:
+        """Move the cap of ``cpus`` to ``pct`` % of their maximum, up or down,
+        never above the recorded original. Records originals first like
+        :meth:`apply`. None when the cap is live, else the reason it failed
+        (the caller restores)."""
+        reason = self.refusal(cpus)
+        if reason:
+            return reason
+        with _LOCK:
+            caps = self._load()
+            for cpu in cpus:
+                caps.setdefault(cpu, self._read(cpu, "scaling_max_freq"))
+            try:
+                self._save(caps)
+            except OSError as e:
+                return f"cannot record original clock limits ({e})"
+            for cpu in cpus:
+                floor = self._read(cpu, "cpuinfo_min_freq")
+                with contextlib.suppress(OSError, ValueError):
+                    floor = max(floor, self._read(cpu, "scaling_min_freq"))
+                target = min(target_khz(self._read(cpu, "cpuinfo_max_freq"), floor, pct), caps[cpu])
+                try:
+                    self._write(cpu, target)
+                    got = self._read(cpu, "scaling_max_freq")
+                except (OSError, ValueError) as e:
+                    return f"cpu{cpu} scaling_max_freq write failed ({e})"
+                if got > target + _HONOUR_SLACK_KHZ:
+                    return f"cpu{cpu} driver did not honour scaling_max_freq ({got} kHz after writing {target} kHz)"
+        return None
+
     def restore(self) -> bool:
         """Write back every recorded original. True when nothing stays capped.
 
