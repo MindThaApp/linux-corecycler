@@ -181,9 +181,11 @@ class TestEngineWiring:
         eng = make_engine(db, topo_single_ccd, mock_backend, clock_sweep=True, frequency_steps=[100, 60])
         eng._freq_cap = FreqCapper(fake_sysfs(tmp_path, [0]), tmp_path / "caps.json")
         captured = {}
-        with patch("corecycler.tuner.engine.CoreScheduler", side_effect=lambda **kw: captured.update(kw)):
-            with patch("corecycler.tuner.engine._TunerWorker"):
-                eng._start_worker(0, 300, freq_steps=[100, 60], motion=eng._clock_motion())
+        with (
+            patch("corecycler.tuner.engine.CoreScheduler", side_effect=lambda **kw: captured.update(kw)),
+            patch("corecycler.tuner.engine._TunerWorker"),
+        ):
+            eng._start_worker(0, 300, freq_steps=[100, 60], motion=eng._clock_motion())
         assert captured["clock_motion"].sweep is True
         assert {seg.freq_pct for seg in captured["segments"]} == {100}
         assert captured["freq_cap"] is eng._freq_cap and eng._freq_cap_used
@@ -194,9 +196,11 @@ class TestEngineWiring:
         captured = {}
         logs = []
         eng.log_message.connect(logs.append)
-        with patch("corecycler.tuner.engine.CoreScheduler", side_effect=lambda **kw: captured.update(kw)):
-            with patch("corecycler.tuner.engine._TunerWorker"):
-                eng._start_worker(0, 300, motion=eng._clock_motion())
+        with (
+            patch("corecycler.tuner.engine.CoreScheduler", side_effect=lambda **kw: captured.update(kw)),
+            patch("corecycler.tuner.engine._TunerWorker"),
+        ):
+            eng._start_worker(0, 300, motion=eng._clock_motion())
         assert "clock_motion" not in captured
         assert any("unavailable" in m for m in logs)
 
