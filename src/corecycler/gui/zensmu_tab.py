@@ -38,6 +38,7 @@ from corecycler.gui.style import theme
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.zensmu import (
+    ACTIVE_PROFILE,
     APU_MODES,
     CO_RESET,
     PBO_RESET,
@@ -55,6 +56,7 @@ from corecycler.power.zensmu import (
     apu_set_args,
     co_set_args,
     pbo_set_args,
+    profile_fmax,
     shaper_set_args,
 )
 
@@ -165,9 +167,14 @@ class ZenSmuTab(QWidget):
         igpu_clock: IgpuClock | None = None,
         igpu_boot: IgpuBoot | None = None,
         is_tuning: Callable[[], bool] | None = None,
+        clock_guard: Callable[..., bool | None] | None = None,
     ) -> None:
         super().__init__()
         self._is_tuning = is_tuning
+        # Asked before a clock goes above the proven one (gui.clock_raise_dialog).
+        self._clock_guard = clock_guard
+        # The iGPU CO this tab last applied (None = unknown), for the panic record.
+        self.last_igpu_co: int | None = None
         self._igpu_clock = igpu_clock or IgpuClock()
         self._igpu_boot = igpu_boot or IgpuBoot()
         self._boot = BootStatus(False, None, 5)
@@ -239,6 +246,7 @@ class ZenSmuTab(QWidget):
         self._build_profiles()
         self._build_persist()
         self._build_undo()
+        self._build_panic_shortcut()
         self._body.addStretch()
 
         bottom = QHBoxLayout()
@@ -250,10 +258,67 @@ class ZenSmuTab(QWidget):
         bottom.addWidget(self._status, stretch=1)
         outer.addLayout(bottom)
 
+    def _build_panic_shortcut(self) -> None:
+        from corecycler.panic_shortcut import PanicSudoers
+
+        box = QGroupBox("Panic shortcut")
+        v = QVBoxLayout(box)
+        self._panic_sudoers = PanicSudoers()
+        self._panic_chk = QCheckBox("Allow the panic command without a password")
+        self._panic_chk.setToolTip(
+            "Adds /etc/sudoers.d/corecycler-panic so a keyboard shortcut can run the panic\n"
+            "command (every undervolt and clock cap to stock) through sudo -n."
+        )
+        self._panic_chk.setChecked(self._panic_sudoers.installed())
+        self._panic_chk.toggled.connect(self._toggle_panic_shortcut)
+        v.addWidget(self._panic_chk)
+        self._body.addWidget(box)
+
+    def _toggle_panic_shortcut(self, checked: bool) -> None:
+        from corecycler import panic_shortcut as ps
+        from corecycler.config.paths import invoking_uid
+
+        def revert() -> None:
+            self._panic_chk.blockSignals(True)
+            self._panic_chk.setChecked(not checked)
+            self._panic_chk.blockSignals(False)
+
+        if not checked:
+            ok, msg = self._panic_sudoers.remove()
+            self._say(msg)
+            if not ok:
+                revert()
+            return
+        user = ps.invoking_user()
+        cmd = " ".join(ps.panic_command())
+        risky = ps.writable_by_user(ps.panic_command()[0], invoking_uid())
+        text = (
+            f"This adds /etc/sudoers.d/corecycler-panic, which lets the user {user} run exactly this "
+            f"command as root without a password:\n\n{cmd}\n\nNothing else is allowed. "
+            "The file is checked with visudo before it is put in place."
+        )
+        if risky:
+            text += (
+                f"\n\nNote: {', '.join(risky)} can be changed by {user}, so code placed there would run as "
+                "root through this rule."
+            )
+        if QMessageBox.question(self, "Panic shortcut", text + "\n\nAdd it?") != QMessageBox.StandardButton.Yes:
+            revert()
+            return
+        ok, msg = self._panic_sudoers.install(user)
+        if not ok:
+            revert()
+            self._say(msg)
+            return
+        self._say(msg)
+        QMessageBox.information(self, "Panic shortcut", ps.shortcut_help())
+
     def _build_workload_profiles(self) -> None:
         from corecycler.gui.profiles_panel import ProfilesPanel
 
-        self._workload_panel = ProfilesPanel(self._zen, self._igpu_clock, is_tuning=self._is_tuning)
+        self._workload_panel = ProfilesPanel(
+            self._zen, self._igpu_clock, is_tuning=self._is_tuning, clock_guard=self._clock_guard
+        )
         self._body.addWidget(self._workload_panel)
 
     def _build_live(self) -> None:
@@ -457,11 +522,22 @@ class ZenSmuTab(QWidget):
         self._igpu_boot_chk.setChecked(value)
         self._igpu_boot_chk.blockSignals(False)
 
+    def _guarded(self, apply: Callable[[], bool], **raised) -> bool:
+        """Run ``apply``, first asking about a clock above the proven one."""
+        if self._clock_guard is not None:
+            handled = self._clock_guard(lambda _backed: apply(), **raised)
+            if handled is not None:
+                return handled
+        return apply()
+
     def _apply_igpu_clock(self) -> None:
         mhz = self._igpu_clk.value()
+        self._guarded(lambda: self._set_igpu_clock(mhz), new_igpu=mhz)
+
+    def _set_igpu_clock(self, mhz: int) -> bool:
         text = f"Set the iGPU maximum clock to {mhz} MHz?\n\nThis resets on reboot. Idle down-clocking still works."
         if QMessageBox.question(self, "Apply iGPU clock", text) != QMessageBox.StandardButton.Yes:
-            return
+            return False
         done, msg = self._igpu_clock.set_max(mhz)
         self._say(msg)
         if done and self._boot.enabled:
@@ -479,6 +555,7 @@ class ZenSmuTab(QWidget):
                 else:
                     self._drift_off = True
         self._show_igpu_clock(self._igpu_clock.read())
+        return done
 
     def _reset_igpu_clock(self) -> None:
         text = "Return the iGPU clock to automatic?"
@@ -812,7 +889,8 @@ class ZenSmuTab(QWidget):
         if all(v is None for v in values.values()):
             self._say("Nothing changed")
             return
-        self._run_confirmed("Apply PBO", pbo_set_args(values))
+        args = pbo_set_args(values)
+        self._guarded(lambda: self._run_confirmed("Apply PBO", args), new_fmax=values.get("fmax"))
 
     def _reset_pbo(self) -> None:
         self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits.")
@@ -845,10 +923,12 @@ class ZenSmuTab(QWidget):
         if err:
             self._say(err)
             return
-        self._run_confirmed("Apply iGPU Curve Optimizer", co_set_args(igpu=int(v)), _IGPU_WARNING)
+        if self._run_confirmed("Apply iGPU Curve Optimizer", co_set_args(igpu=int(v)), _IGPU_WARNING):
+            self.last_igpu_co = int(v)
 
     def _reset_co(self) -> None:
-        self._run_confirmed("Reset Curve Optimizer", CO_RESET, "Sets every Curve Optimizer margin (and iGPU) to 0.")
+        if self._run_confirmed("Reset Curve Optimizer", CO_RESET, "Sets every Curve Optimizer margin (and iGPU) to 0."):
+            self.last_igpu_co = 0
 
     def _apply_shaper_all(self) -> None:
         v = self._sh_all.sent()
@@ -894,7 +974,11 @@ class ZenSmuTab(QWidget):
         path = self._selected_profile()
         if path is None or not self._validate_profile():
             return
-        self._run_confirmed("Apply profile", ["profile", "apply", str(path)], f"Applies {path.name} to the hardware.")
+        args = ["profile", "apply", str(path)]
+        self._guarded(
+            lambda: self._run_confirmed("Apply profile", args, f"Applies {path.name} to the hardware."),
+            new_fmax=profile_fmax(path),
+        )
 
     def _save_profile(self, per_core: dict[int, int] | None) -> None:
         name = self._profile_name.text().strip() or "corecycler"
@@ -933,12 +1017,19 @@ class ZenSmuTab(QWidget):
 
     def _persist(self, action: str, from_profile: bool = False) -> None:
         args = list(PERSIST_ACTIONS[action])
+        fmax = None
         if from_profile:
             path = self._selected_profile()
             if path is None:
                 return
             args += ["--from", str(path)]
-        self._run_confirmed(f"Persistence: {action}", args, _BOOT_NOTE, refresh_telemetry=False)
+            fmax = profile_fmax(path)
+        elif action == "enable":
+            fmax = profile_fmax(ACTIVE_PROFILE)
+        self._guarded(
+            lambda: self._run_confirmed(f"Persistence: {action}", args, _BOOT_NOTE, refresh_telemetry=False),
+            new_fmax=fmax,
+        )
 
     def _rollback(self) -> None:
         self._run_confirmed("Rollback", ROLLBACK, "Restores the state saved before the last change.")

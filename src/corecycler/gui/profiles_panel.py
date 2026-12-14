@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -63,8 +64,10 @@ class ProfilesPanel(QGroupBox):
         is_tuning: Callable[[], bool] | None = None,
         async_io: bool = True,
         poll_seconds: float = POLL_SECONDS,
+        clock_guard: Callable[..., bool | None] | None = None,
     ) -> None:
         super().__init__("Workload profiles")
+        self._clock_guard = clock_guard
         self._zen = zen or ZenSmu()
         self._igpu = igpu or IgpuClock()
         self._base = base
@@ -406,6 +409,16 @@ class ProfilesPanel(QGroupBox):
             self._busy = False
             self._say("A tuning session is running; profiles cannot be applied now")
             return
+        if self._clock_guard is not None:
+            handled = self._clock_guard(
+                lambda backed: self._apply_now(prof, cur, card, backed),
+                new_fmax=prof.fmax_mhz,
+                new_igpu=prof.igpu_max_mhz,
+                cpu_result=prof.cpu_result,
+            )
+            if handled is not None:
+                self._busy = False
+                return
         steps = "\n".join(f"{i}. {s.label}" for i, s in enumerate(plan.steps, 1))
         unproven = not plan.proof.proven
         if unproven:
@@ -439,6 +452,26 @@ class ProfilesPanel(QGroupBox):
             self._say(rep.message)
 
         self._bg(work, done)
+
+    def _apply_now(self, prof: wl.WorkloadProfile, cur, card, backed: dict[int, int] | None) -> bool:
+        """Apply in this thread (the clock-raise path), with backed-off CPU
+        offsets in place of the result's own when given."""
+        results = self._results
+        if backed is not None:
+            offsets = {str(c): v for c, v in sorted(backed.items())}
+            results = [replace(r, offsets=offsets) if r.id == prof.cpu_result else r for r in results]
+        rep = wl.apply(
+            prof,
+            self._zen,
+            self._igpu,
+            results,
+            allow_unproven=True,
+            is_tuning=self._is_tuning,
+            current=cur,
+            card_max_mhz=card,
+        )
+        self._say(rep.message)
+        return rep.ok
 
     # --- auto-switch -------------------------------------------------------------
 

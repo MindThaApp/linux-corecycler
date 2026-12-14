@@ -39,6 +39,8 @@ SHAPER_TIERS = ("min", "low", "med", "high", "max")
 SHAPER_BANDS = ("low", "med", "high")
 # CO limits when ``zensmu info`` gives none (zensmu's own bounds on Zen 4/5).
 DEFAULT_CO_BOUNDS = (-50, 50)
+# The profile zensmu applies at boot once persistence is enabled.
+ACTIVE_PROFILE = Path("/etc/zensmu/active.toml")
 
 
 @dataclass(frozen=True)
@@ -427,6 +429,28 @@ PERSIST_ACTIONS = {
     "enforce-enable": ["persist", "enforce-enable"],
     "enforce-disable": ["persist", "enforce-disable"],
 }
+
+
+def profile_fmax(path: Path) -> float | None:
+    """The Fmax a zensmu profile file sets (any ``fmax``/``fmax_mhz`` number), or None."""
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+    def find(node) -> float | None:
+        if isinstance(node, dict):
+            for key in ("fmax", "fmax_mhz"):
+                v = node.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return float(v)
+            for v in node.values():
+                got = find(v)
+                if got is not None:
+                    return got
+        return None
+
+    return find(data)
 
 
 def unique_path(directory: Path, name: str) -> Path:

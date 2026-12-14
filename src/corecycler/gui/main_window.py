@@ -11,15 +11,17 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QStatusBar,
     QTabWidget,
     QToolBar,
@@ -33,6 +35,7 @@ from corecycler.engine.backends import get_backend, load_all
 from corecycler.engine.backends.base import StressConfig, StressResult
 from corecycler.engine.scheduler import CoreScheduler, CoreTestStatus, SchedulerConfig
 from corecycler.engine.topology import CPUTopology, detect_topology
+from corecycler.gui.clock_raise_dialog import ClockGuard
 from corecycler.gui.config_tab import ConfigTab
 from corecycler.gui.history_tab import HistoryTab
 from corecycler.gui.memory_tab import MemoryTab
@@ -51,6 +54,7 @@ from corecycler.history.timefmt import format_local
 from corecycler.monitor.frequency import read_core_frequencies
 from corecycler.monitor.hwmon import HWMonReader
 from corecycler.monitor.msr import MSRReader
+from corecycler.profiles import results as tuning_results
 from corecycler.smu.reapply import start_reapplier
 
 log = logging.getLogger(__name__)
@@ -237,7 +241,16 @@ class MainWindow(QMainWindow):
 
         smu_for_zen = self._smu_tab.smu if hasattr(self._smu_tab, "smu") else None
         shadow = smu_for_zen.shadow_offsets if smu_for_zen is not None else None
-        self._zensmu_tab = ZenSmuTab(shadow_provider=shadow, is_tuning=self._tuning_active)
+        self._clock_guard = ClockGuard(
+            self,
+            db_fn=lambda: self._history_db,
+            smu_fn=lambda: getattr(self._smu_tab, "smu", None),
+            tuner_fn=lambda: self._tuner_tab,
+            results_fn=lambda: tuning_results.list_results(self._history_db),
+        )
+        self._zensmu_tab = ZenSmuTab(
+            shadow_provider=shadow, is_tuning=self._tuning_active, clock_guard=self._clock_guard
+        )
         self._tabs.addTab(self._zensmu_tab, "ZenSMU")
 
         self._tabs.currentChanged.connect(self._on_tab_changed)
@@ -287,6 +300,68 @@ class MainWindow(QMainWindow):
         load_action = QAction("Load Profile", self)
         load_action.triggered.connect(self._load_profile)
         toolbar.addAction(load_action)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+
+        self._restore_good_btn = QPushButton("Restore good")
+        self._restore_good_btn.setFixedHeight(36)
+        self._restore_good_btn.setToolTip(
+            "Apply only proven Curve Optimizer values (from the last panic record or the newest\n"
+            "session and tested setup) and the recorded iGPU clock cap; shows them first."
+        )
+        self._restore_good_btn.clicked.connect(self._restore_good)
+        toolbar.addWidget(self._restore_good_btn)
+
+        self._panic_btn = QPushButton("Panic")
+        self._panic_btn.setFixedHeight(36)
+        self._panic_btn.setToolTip("Stop tuning and set all undervolts and clock caps to stock")
+        self._panic_btn.setStyleSheet(
+            f"QPushButton {{ background: {theme.BTN_RED}; color: white; padding: 0 16px; "
+            "border-radius: 4px; font-weight: bold; font-size: 13px; } "
+            f"QPushButton:hover {{ background: {theme.COLOR_FAIL_DARK}; }}"
+        )
+        self._panic_btn.clicked.connect(self._panic)
+        toolbar.addWidget(self._panic_btn)
+
+    def _panic(self) -> None:
+        """Emergency: no confirmation. Stops tuning, then every undervolt and
+        clock cap goes to stock; a record of what was live is saved first."""
+        from corecycler import panic
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            if self._worker is not None and self._worker.isRunning():
+                self._stop_test()
+            abort = self._tuner_tab.force_stop if self._tuner_tab.is_running else None
+            report = panic.panic(
+                smu=getattr(self._smu_tab, "smu", None),
+                db=self._history_db,
+                igpu_co=self._zensmu_tab.last_igpu_co,
+                abort_engine=abort,
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._status_msg.setText("Panic: everything set to stock" if report.ok else "Panic: some steps failed")
+        box = QMessageBox.information if report.ok else QMessageBox.warning
+        box(self, "Panic", "\n".join(report.lines()))
+
+    def _restore_good(self) -> None:
+        from corecycler import panic
+
+        plan = panic.plan_restore(self._history_db)
+        text = "\n".join(plan.lines())
+        if not plan.offsets and plan.igpu_clock_mhz is None and not plan.limits:
+            QMessageBox.information(self, "Restore good", text + "\n\nNothing to restore.")
+            return
+        if QMessageBox.question(self, "Restore good", text + "\n\nApply these values?") != (
+            QMessageBox.StandardButton.Yes
+        ):
+            return
+        report = panic.restore_good(plan, smu=getattr(self._smu_tab, "smu", None))
+        box = QMessageBox.information if report.ok else QMessageBox.warning
+        box(self, "Restore good", "\n".join(report.lines()))
 
     def _setup_status_bar(self) -> None:
         self._status_bar = QStatusBar()

@@ -197,6 +197,26 @@ class TunerTab(QWidget):
         self._summary_events.setReadOnly(True)
         self._summary_events.setMaximumHeight(110)
         summary_layout.addWidget(self._summary_events)
+        self._resume_table = QTableWidget(0, 5)
+        self._resume_table.setHorizontalHeaderLabels(["Core", "Phase", "Proven", "Resume from", "Note"])
+        self._resume_table.verticalHeader().setVisible(False)
+        self._resume_table.setMaximumHeight(180)
+        self._resume_table.setToolTip(
+            "Resume from: closer to 0 than the proven value is taken as known good and the core\n"
+            "searches further from there; more negative is untested, so the core confirms it\n"
+            "first and backs off if it fails. Every edit is logged."
+        )
+        summary_layout.addWidget(self._resume_table)
+        edit_row = QHBoxLayout()
+        self._resume_apply_btn = QPushButton("Apply resume values")
+        self._resume_apply_btn.setToolTip("Store the edited Resume from values; Resume then continues from them.")
+        self._resume_apply_btn.clicked.connect(self._apply_resume_edits)
+        edit_row.addWidget(self._resume_apply_btn)
+        edit_row.addStretch()
+        summary_layout.addLayout(edit_row)
+        self._resume_spins: dict[int, QSpinBox] = {}
+        self._resume_proven: dict[int, int] = {}
+        self._summary_session_id: int | None = None
         self._summary_panel.setVisible(False)
         top_layout.addWidget(self._summary_panel)
 
@@ -489,6 +509,32 @@ class TunerTab(QWidget):
         self._start_offset_spin.setToolTip("Starting CO value for all cores (0 = BIOS baseline)")
         search_layout.addRow("Start offset:", self._start_offset_spin)
 
+        self._per_core_start_check = QCheckBox("Per-core start values")
+        self._per_core_start_check.setToolTip(
+            "Give each core its own start value instead of the single one above.\n"
+            "Typed values are untested: each core searches, confirms and backs off\n"
+            "from there as usual, and stock (0) stays its only proven fallback."
+        )
+        search_layout.addRow("", self._per_core_start_check)
+        core_ids = sorted(self._topology.cores) if self._topology else []
+        self._per_core_start_table = QTableWidget(len(core_ids), 2)
+        self._per_core_start_table.setHorizontalHeaderLabels(["Core", "Start"])
+        self._per_core_start_table.verticalHeader().setVisible(False)
+        self._per_core_start_table.setMaximumHeight(160)
+        self._per_core_start_spins: dict[int, QSpinBox] = {}
+        for row, core in enumerate(core_ids):
+            item = QTableWidgetItem(str(core))
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._per_core_start_table.setItem(row, 0, item)
+            spin = QSpinBox()
+            spin.setRange(-60, 30)
+            spin.setToolTip(f"Start value for core {core}")
+            self._per_core_start_table.setCellWidget(row, 1, spin)
+            self._per_core_start_spins[core] = spin
+        self._per_core_start_table.setVisible(False)
+        self._per_core_start_check.toggled.connect(self._per_core_start_table.setVisible)
+        search_layout.addRow("", self._per_core_start_table)
+
         self._inherit_current_check = QCheckBox("Inherit current CO from SMU")
         self._inherit_current_check.setToolTip(
             "Read current CO offsets from SMU at session start and use them\n"
@@ -588,7 +634,11 @@ class TunerTab(QWidget):
         )
         search_layout.addRow("Test order:", self._order_combo)
 
-        columns.addWidget(search_group)
+        left_col = QVBoxLayout()
+        left_col.addWidget(search_group)
+        left_col.addWidget(self._build_session_limits_group())
+        left_col.addStretch()
+        columns.addLayout(left_col)
 
         # --- Right column: Stress Test + Timing ---
         right_col = QVBoxLayout()
@@ -695,6 +745,37 @@ class TunerTab(QWidget):
         )
         stress_layout.addRow("Time per clock step:", self._freq_step_secs_spin)
 
+        self._wobble_spin = QSpinBox()
+        self._wobble_spin.setRange(0, 50)
+        self._wobble_spin.setSuffix(" %")
+        self._wobble_spin.setSpecialValueText("Off")
+        self._wobble_spin.setToolTip(
+            "Clock wobble: every 2-6 s the cap of the core under test moves to a random\n"
+            "value within this many percent of the clock step's target, so the confirm\n"
+            "also sees many nearby clocks. Always restored afterwards. 5 % is typical."
+        )
+        stress_layout.addRow("Clock wobble:", self._wobble_spin)
+
+        sweep_row = QHBoxLayout()
+        self._sweep_check = QCheckBox("Sweep")
+        self._sweep_check.setToolTip(
+            "Clock sweep: instead of fixed steps, the cap of the core under test\n"
+            "wanders at random across the range for the whole confirm test\n"
+            "(re-targeted every 2-6 s, always restored afterwards)."
+        )
+        sweep_row.addWidget(self._sweep_check)
+        self._sweep_min_spin = QSpinBox()
+        self._sweep_min_spin.setRange(10, 100)
+        self._sweep_min_spin.setValue(40)
+        self._sweep_min_spin.setPrefix("from ")
+        self._sweep_min_spin.setSuffix(" % to 100 %")
+        self._sweep_min_spin.setToolTip("Lowest clock the sweep goes to, in % of the maximum clock.")
+        sweep_row.addWidget(self._sweep_min_spin)
+        sweep_row.addStretch()
+        stress_layout.addRow("Clock sweep:", sweep_row)
+        self._sweep_check.toggled.connect(self._sweep_min_spin.setEnabled)
+        self._sweep_min_spin.setEnabled(False)
+
         self._confirm_info = QLabel()
         stress_layout.addRow("", self._confirm_info)
 
@@ -791,7 +872,53 @@ class TunerTab(QWidget):
             if self._freq_steps_check.isChecked()
             else [],
             frequency_step_seconds=self._freq_step_secs_spin.value(),
+            clock_wobble_pct=self._wobble_spin.value(),
+            clock_sweep=self._sweep_check.isChecked(),
+            clock_sweep_min_pct=self._sweep_min_spin.value(),
+            start_offsets={str(c): sp.value() for c, sp in self._per_core_start_spins.items()}
+            if self._per_core_start_check.isChecked()
+            else {},
+            session_fmax_mhz=self._session_fmax_spin.value(),
+            session_power_w=[sp.value() for sp in self._session_power_spins]
+            if all(sp.value() for sp in self._session_power_spins)
+            else [],
+            session_igpu_mhz=self._session_igpu_spin.value(),
         )
+
+    def _build_session_limits_group(self) -> QGroupBox:
+        box = QGroupBox("Session clocks and limits")
+        box.setToolTip(
+            "Applied before the session starts and recorded with it: the tuned values\n"
+            "are proven at these settings. Left at Leave, the current value is kept."
+        )
+        form = QFormLayout(box)
+        form.setSpacing(6)
+        self._session_fmax_spin = QSpinBox()
+        self._session_fmax_spin.setRange(0, 7000)
+        self._session_fmax_spin.setSingleStep(25)
+        self._session_fmax_spin.setSuffix(" MHz")
+        self._session_fmax_spin.setSpecialValueText("Leave")
+        self._session_fmax_spin.setToolTip("Fmax (maximum boost clock) for this session; needs ZenSMU.")
+        form.addRow("Fmax:", self._session_fmax_spin)
+        power_row = QHBoxLayout()
+        self._session_power_spins = []
+        for label in ("STAPM", "Slow", "Fast"):
+            spin = QSpinBox()
+            spin.setRange(0, 200)
+            spin.setSuffix(" W")
+            spin.setSpecialValueText("Leave")
+            spin.setToolTip(f"{label} power limit for this session (all three or none); needs ZenSMU.")
+            power_row.addWidget(spin)
+            self._session_power_spins.append(spin)
+        form.addRow("Power:", power_row)
+        self._session_igpu_spin = QSpinBox()
+        self._session_igpu_spin.setRange(0, 5000)
+        self._session_igpu_spin.setSingleStep(50)
+        self._session_igpu_spin.setSuffix(" MHz")
+        self._session_igpu_spin.setSpecialValueText("Leave")
+        self._session_igpu_spin.setToolTip("iGPU maximum clock for this session.")
+        form.addRow("iGPU clock:", self._session_igpu_spin)
+        return box
 
     def _refresh_config_ui(self, *_args) -> None:
         """Enable the option controls that apply and refresh the time estimate."""
@@ -859,6 +986,16 @@ class TunerTab(QWidget):
         self._mix_seg_spin.setValue(cfg.mix_segment_seconds)
         for wid, box in self._mix_checks.items():
             box.setChecked(wid in cfg.mix_workloads)
+        self._wobble_spin.setValue(cfg.clock_wobble_pct)
+        self._sweep_check.setChecked(cfg.clock_sweep)
+        self._sweep_min_spin.setValue(cfg.clock_sweep_min_pct)
+        self._per_core_start_check.setChecked(bool(cfg.start_offsets))
+        for core, spin in self._per_core_start_spins.items():
+            spin.setValue(cfg.start_for(core))
+        self._session_fmax_spin.setValue(cfg.session_fmax_mhz)
+        for spin, w in zip(self._session_power_spins, cfg.session_power_w or [0, 0, 0], strict=False):
+            spin.setValue(w)
+        self._session_igpu_spin.setValue(cfg.session_igpu_mhz)
 
     # ------------------------------------------------------------------
     # Actions
@@ -926,11 +1063,17 @@ class TunerTab(QWidget):
         if errors:
             QMessageBox.warning(self, "Invalid Configuration", "\n".join(errors))
             return
+        self._run_engine(backend, config)
+
+    def _run_engine(self, backend, config: TunerConfig, spec: dict | None = None) -> bool:
+        """Start a session (or a re-test from ``spec``) here or in the service."""
         if self._auto_resume_check.isChecked():
-            self._start_via_service("start", config=config.to_json())
-            return
+            fields = {"config": config.to_json()}
+            if spec is not None:
+                fields["retest_spec"] = spec
+            return bool(self._start_via_service("start", **fields))
         if not self._take_tuner_lock():
-            return
+            return False
         self._engine = TunerEngine(
             db=self._db,
             topology=self._topology,
@@ -939,20 +1082,49 @@ class TunerTab(QWidget):
             config=config,
         )
         self._wire_engine()
-
-        self._engine.start()
+        if spec is None:
+            self._engine.start()
+        else:
+            self._engine.start_retest(spec)
         if self._engine.status not in ACTIVE_STATUSES:
+            what = "re-test" if spec is not None else "session"
             QMessageBox.warning(
                 self,
                 "Tuner Did Not Start",
-                "The engine refused to start — see the log for the reason.",
+                f"The engine refused to start the {what} — see the log for the reason.",
             )
-            return
+            return False
         self._set_running_state(True)
 
         # Initialize table with all cores
         for core_id in self._engine.core_states:
             self._update_core_row(core_id)
+        return True
+
+    def start_clock_retest(self, spec: dict) -> bool:
+        """Re-test at a raised clock from backed-off values (see tuner.clock_raise)."""
+        return self._start_from_raise(spec=spec)
+
+    def start_deeper(self, offsets: dict[int, int]) -> bool:
+        """A normal tune that searches deeper again from backed-off values."""
+        return self._start_from_raise(offsets=offsets)
+
+    def _start_from_raise(self, *, spec: dict | None = None, offsets: dict[int, int] | None = None) -> bool:
+        from corecycler.tuner import clock_raise
+
+        if not self._can_start_session():
+            return False
+        backend = self._get_backend()
+        if backend is None:
+            return False
+        config = self._get_config()
+        if offsets is not None:
+            config = clock_raise.deeper_config(config, offsets)
+        errors = config.validate()
+        if errors:
+            QMessageBox.warning(self, "Invalid Configuration", "\n".join(errors))
+            return False
+        return self._run_engine(backend, config, spec)
 
     def _on_retest(self) -> None:
         plan, snapshot = self._retest_plan, self._retest_snapshot
@@ -982,30 +1154,7 @@ class TunerTab(QWidget):
             QMessageBox.warning(self, "Invalid Configuration", "\n".join(errors))
             return
         spec = rt.build_spec(plan, snapshot, chosen)
-        if self._auto_resume_check.isChecked():
-            self._start_via_service("start", config=config.to_json(), retest_spec=spec)
-            return
-        if not self._take_tuner_lock():
-            return
-        self._engine = TunerEngine(
-            db=self._db,
-            topology=self._topology,
-            smu=self._smu,
-            backend=backend,
-            config=config,
-        )
-        self._wire_engine()
-        self._engine.start_retest(spec)
-        if self._engine.status not in ACTIVE_STATUSES:
-            QMessageBox.warning(
-                self,
-                "Re-test Did Not Start",
-                "The engine refused to start the re-test — see the log for the reason.",
-            )
-            return
-        self._set_running_state(True)
-        for core_id in self._engine.core_states:
-            self._update_core_row(core_id)
+        self._run_engine(backend, config, spec)
 
     def _refresh_retest_panel(self) -> None:
         """Load the newest tested setup and read the current one once (CO values
@@ -1792,7 +1941,71 @@ class TunerTab(QWidget):
         self._core_table.setRowCount(0)
         for cs in states.values():
             self._fill_core_row(cs, sid)
+        self._fill_resume_table(sid, states)
         self._summary_panel.setVisible(True)
+
+    def _fill_resume_table(self, sid: int, states: dict) -> None:
+        from corecycler.tuner import manual
+
+        lo, hi = manual.co_limits(self._smu)
+        self._summary_session_id = sid
+        self._resume_spins = {}
+        self._resume_proven = {}
+        self._resume_table.setRowCount(len(states))
+        for row, (core, cs) in enumerate(sorted(states.items())):
+            proven = manual.proven_value(cs)
+            self._resume_proven[core] = proven
+            note = ""
+            if cs.user_offset is not None:
+                untested = cs.phase == TunerPhase.CONFIRMING and cs.best_offset == cs.user_offset
+                note = f"user edit {cs.user_offset}" + (" (untested)" if untested else "")
+            for col, text in enumerate((str(core), phase_label(cs.phase), str(proven))):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._resume_table.setItem(row, col, item)
+            spin = QSpinBox()
+            spin.setRange(lo, hi)
+            spin.setValue(max(lo, min(hi, proven)))
+            spin.setToolTip(f"Core {core} resumes from this value (proven {proven}).")
+            self._resume_table.setCellWidget(row, 3, spin)
+            self._resume_spins[core] = spin
+            note_item = QTableWidgetItem(note)
+            note_item.setFlags(note_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._resume_table.setItem(row, 4, note_item)
+
+    def resume_edits(self) -> dict[int, int]:
+        """Typed Resume from values that differ from the proven ones."""
+        return {c: sp.value() for c, sp in self._resume_spins.items() if sp.value() != self._resume_proven.get(c)}
+
+    def _apply_resume_edits(self) -> None:
+        from corecycler.tuner import manual
+
+        sid = self._summary_session_id
+        edits = self.resume_edits()
+        if sid is None or not self._db or not edits:
+            return
+        busy = svc.service_running() or (self._engine is not None and self._engine.status in ACTIVE_STATUSES)
+        if busy:
+            QMessageBox.warning(self, "Session Active", "Stop the running session before editing resume values.")
+            return
+        lines = []
+        for core, value in sorted(edits.items()):
+            proven = self._resume_proven[core]
+            if value < proven:
+                lines.append(f"Core {core}: {value} is beyond the proven {proven}: untested, confirmed first")
+            else:
+                lines.append(f"Core {core}: {value} is closer to 0 than {proven}: searches further from there")
+        ask = QMessageBox.question(self, "Resume values", "\n".join(lines) + "\n\nStore these resume values?")
+        if ask != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            done = manual.apply_resume_edits(self._db, sid, edits, limits=manual.co_limits(self._smu))
+        except ValueError as e:
+            QMessageBox.warning(self, "Resume values", str(e))
+            return
+        for line in done:
+            self._on_log_message(line)
+        self._refresh_session_summary()
 
     def _service_summary(self, session) -> str:
         from corecycler.config.settings import load_settings

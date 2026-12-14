@@ -210,6 +210,6 @@ class TestOldDatabases:
             session = db.list_tuner_sessions()[0]
             assert session.status == "running"
             assert (session.limits_json, session.service_resumes, session.service_note) == ("", 0, "")
-            assert db._execute_raw("SELECT version FROM schema_version").fetchone()[0] == 17
+            assert db._execute_raw("SELECT version FROM schema_version").fetchone()[0] == HistoryDB.SCHEMA_VERSION
         finally:
             db.close()
