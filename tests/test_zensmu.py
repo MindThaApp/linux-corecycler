@@ -1,10 +1,9 @@
-"""ZenSmu wrapper and Power tab (subprocess always mocked)."""
+"""ZenSmu wrapper (subprocess always mocked)."""
 
 from __future__ import annotations
 
 import json
 import subprocess
-import sys as _sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -101,18 +100,3 @@ def test_dry_run_skips_subprocess():
     with patch(RUN) as run:
         assert _zen(dry_run=True).set_limits(60, 70, 80)[0] is True
         run.assert_not_called()
-
-
-@pytest.mark.skipif(not hasattr(_sys.modules.get("PySide6", None), "__path__"), reason="needs PySide6")
-def test_power_tab_disabled_without_zensmu(monkeypatch):
-    from PySide6.QtWidgets import QApplication
-
-    QApplication.instance() or QApplication([])
-    from corecycler.gui.power_tab import PowerTab
-
-    monkeypatch.delenv("CORECYCLER_ZENSMU_BIN", raising=False)
-    with patch("corecycler.power.zensmu.shutil.which", return_value=None):
-        tab = PowerTab()
-    assert not tab._apply_btn.isEnabled()
-    assert not tab._spin["stapm"].isEnabled()
-    assert not tab._missing.isHidden() or tab._missing.isVisibleTo(tab)

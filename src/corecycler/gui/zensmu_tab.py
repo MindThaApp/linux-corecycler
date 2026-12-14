@@ -1,0 +1,779 @@
+"""ZenSMU tab: live APU power plus every ZenSMU setting, via the zensmu CLI.
+
+Each section is gated by the capabilities ``zensmu info`` reports. Every write
+asks zensmu for its own ``--dry-run`` plan first, shows it in the confirmation
+dialog, and only then runs the real command.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from corecycler.config.paths import user_home
+from corecycler.config.settings import load_settings
+from corecycler.gui.style import theme
+from corecycler.power.zensmu import (
+    APU_MODES,
+    CO_RESET,
+    PBO_RESET,
+    PERSIST_ACTIONS,
+    RESET_BASELINE,
+    RESET_STOCK,
+    ROLLBACK,
+    SHAPER_BANDS,
+    SHAPER_RESET,
+    SHAPER_TIERS,
+    PboInfo,
+    PowerReading,
+    ZenInfo,
+    ZenSmu,
+    apu_set_args,
+    co_set_args,
+    pbo_set_args,
+    shaper_set_args,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+_RESET_NOTE = "Limits reset on reboot unless saved under Persistence."
+_IGPU_WARNING = "iGPU undervolt can freeze the GPU and end your desktop session; it caused a crash on this machine."
+_BOOT_NOTE = (
+    "This applies at every boot. If the tune crashes during boot, zensmu's boot-loop crash guard "
+    "blocks auto-apply on the next boot until you clear it (zensmu profile clear-guard)."
+)
+_NOT_SUPPORTED = " (not supported on this CPU)"
+_CO_READBACK_NOTE = "Current values: unknown (read-back unsupported)"
+
+# key, label, lo, hi, suffix, tooltip
+_APU_FIELDS = (
+    ("stapm", "STAPM", 1, 300, " W", "Long-term sustained APU power limit averaged over the STAPM window."),
+    ("stapm_time", "STAPM time", 1, 3600, " s", "Window over which APU power averages down toward the STAPM limit."),
+    ("slow", "Slow PPT", 1, 300, " W", "Medium-duration limit bridging the Fast burst and STAPM."),
+    ("slow_time", "Slow PPT time", 1, 3600, " s", "Window governing Slow PPT averaging before it settles."),
+    ("fast", "Fast PPT", 1, 300, " W", "Short-burst power ceiling for transient CPU and iGPU boost."),
+    ("apu_slow", "APU Slow PPT", 1, 300, " W", "Slow PPT cap dedicated to the APU package."),
+    ("tdc_soc", "SoC TDC", 1, 300, " A", "Sustained VDDCR_SoC current ceiling (memory controller and fabric)."),
+    ("edc_soc", "SoC EDC", 1, 500, " A", "Peak transient VDDCR_SoC current ceiling."),
+    ("apu_skin", "APU skin temp", 20, 120, " C", "APU skin temperature limit capping chassis surface heat."),
+    (
+        "dgpu_skin",
+        "dGPU skin temp",
+        20,
+        120,
+        " C",
+        "Discrete/shared skin temperature target tracked by the APU policy.",
+    ),
+)
+_PBO_FIELDS = (
+    ("ppt", "PPT", 1, 600, " W", "Package power ceiling across cores, SoC and I/O.", "pbo_limits"),
+    ("tdc", "TDC", 1, 600, " A", "Sustained VRM current ceiling.", "pbo_limits"),
+    ("edc", "EDC", 1, 800, " A", "Peak transient VRM current ceiling.", "pbo_limits"),
+    ("tctl", "Tctl max", 40, 115, " C", "Maximum junction temperature before throttling.", "pbo_limits"),
+    ("scalar", "Scalar", 1, 10, "x", "Boost voltage-duration multiplier (1x is stock).", "pbo_scalar"),
+    ("fmax", "Fmax", 1000, 7000, " MHz", "Maximum boost clock ceiling.", "fmax_boost_limit"),
+)
+
+
+def _fmt_pair(now: float | None, limit: float | None) -> str:
+    if now is None and limit is None:
+        return "N/A"
+    n = f"{now:.1f}" if now is not None else "?"
+    lim = f"{limit:.0f}" if limit is not None else "?"
+    return f"{n} / {lim} W"
+
+
+class _Spin(QDoubleSpinBox):
+    """Spin box that only reports a value the user actually changed.
+
+    With ``unset`` the minimum is an "unchanged" placeholder, so a field with
+    no known current value is never sent.
+    """
+
+    def __init__(self, lo: float, hi: float, suffix: str = "", unset: bool = True) -> None:
+        super().__init__()
+        self.setDecimals(0)
+        self._has_unset = unset
+        self._dirty = False
+        self._unset = lo
+        self.setSuffix(suffix)
+        self.set_bounds(lo, hi)
+        self.valueChanged.connect(self._touch)
+
+    def set_bounds(self, lo: float, hi: float) -> None:
+        self._unset = lo - 1 if self._has_unset else lo
+        self.blockSignals(True)
+        self.setRange(self._unset, hi)
+        if self._has_unset:
+            self.setSpecialValueText("unchanged")
+            self.setValue(self._unset)
+        self.blockSignals(False)
+        self._dirty = False
+
+    def _touch(self, _v: float) -> None:
+        self._dirty = True
+
+    def prefill(self, v: float) -> None:
+        self.blockSignals(True)
+        self.setValue(max(self._unset + (1 if self._has_unset else 0), min(self.maximum(), v)))
+        self.blockSignals(False)
+        self._dirty = False
+
+    def sent(self) -> float | None:
+        if not self._dirty or (self._has_unset and self.value() <= self._unset):
+            return None
+        return self.value()
+
+
+class ZenSmuTab(QWidget):
+    _sample = Signal(object)
+    _slow = Signal(object)
+    _caps_ready = Signal()
+
+    def __init__(
+        self,
+        zen: ZenSmu | None = None,
+        capabilities: frozenset[str] | None = None,
+        shadow_provider: Callable[[], dict[int, int]] | None = None,
+    ) -> None:
+        super().__init__()
+        self._zen = zen or ZenSmu()
+        self._shadow = shadow_provider
+        self._polling = False
+        self._slow_polling = False
+        self._prefilled = False
+        self._pbo_prefilled = False
+        self._caps: frozenset[str] = frozenset()
+        self._co_soft_min: int | None = None
+        self._profiles: list[dict] = []
+        self._setup_ui()
+        self._sample.connect(self._on_sample)
+        self._slow.connect(self._on_slow)
+        self._caps_ready.connect(self._on_caps_ready)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll)
+        available = self._zen.available()
+        if capabilities is not None:
+            self._apply_caps(capabilities, ZenInfo(caps=capabilities))
+        else:
+            self._apply_caps(frozenset(), ZenInfo())
+            if available:
+                threading.Thread(target=self._load_caps, daemon=True).start()
+        if available:
+            self._timer.start(int(load_settings().poll_interval * 1000) or 2000)
+            self._poll()
+
+    # --- UI -----------------------------------------------------------------
+
+    def _group(self, title: str) -> tuple[QGroupBox, QVBoxLayout]:
+        box = QGroupBox(title)
+        box._base_title = title  # type: ignore[attr-defined]
+        v = QVBoxLayout(box)
+        self._body.addWidget(box)
+        return box, v
+
+    @staticmethod
+    def _button(text: str, tip: str, slot: Callable[[], None], row: QHBoxLayout) -> QPushButton:
+        b = QPushButton(text)
+        b.setToolTip(tip)
+        b.clicked.connect(slot)
+        row.addWidget(b)
+        return b
+
+    def _setup_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+        self._missing = QLabel("ZenSMU is not installed (zensmu not found). Its controls are disabled.")
+        self._missing.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        outer.addWidget(self._missing)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        self._body = QVBoxLayout(inner)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, stretch=1)
+
+        self._groups: dict[str, QGroupBox] = {}
+        self._build_live()
+        self._build_apu()
+        self._build_pbo()
+        self._build_co()
+        self._build_shaper()
+        self._build_profiles()
+        self._build_persist()
+        self._build_undo()
+        self._body.addStretch()
+
+        bottom = QHBoxLayout()
+        self._extreme = QCheckBox("Allow extreme values")
+        self._extreme.setToolTip("Passes --allow-extreme to zensmu, lifting its conservative soft limits.")
+        bottom.addWidget(self._extreme)
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        bottom.addWidget(self._status, stretch=1)
+        outer.addLayout(bottom)
+
+    def _build_live(self) -> None:
+        live, v = self._group("Live power")
+        self._groups["live"] = live
+        form = QFormLayout()
+        v.addLayout(form)
+        self._lbl = {}
+        for key, title in (("stapm", "STAPM"), ("fast", "Fast PPT"), ("slow", "Slow PPT"), ("tctl", "Tctl")):
+            lab = QLabel("N/A")
+            self._lbl[key] = lab
+            form.addRow(title, lab)
+
+    def _build_apu(self) -> None:
+        box, v = self._group("APU power (DPTC)")
+        self._groups["apu"] = box
+        form = QFormLayout()
+        v.addLayout(form)
+        self._apu: dict[str, _Spin] = {}
+        for key, label, lo, hi, suffix, tip in _APU_FIELDS:
+            sp = _Spin(lo, hi, suffix)
+            sp.setToolTip(f"{tip} {_RESET_NOTE}")
+            self._apu[key] = sp
+            form.addRow(label, sp)
+        self._apu_mode = QComboBox()
+        self._apu_mode.addItems(["unchanged", *APU_MODES])
+        self._apu_mode.setToolTip("Firmware policy bias: max performance or power saving.")
+        form.addRow("Mode", self._apu_mode)
+        row = QHBoxLayout()
+        self._apu_btn = self._button("Apply", "Write the changed APU limits. " + _RESET_NOTE, self._apply_apu, row)
+        row.addStretch()
+        v.addLayout(row)
+
+    def _build_pbo(self) -> None:
+        box, v = self._group("PBO")
+        self._groups["pbo"] = box
+        self._pbo_view = QLabel("PBO state: unknown")
+        self._pbo_view.setWordWrap(True)
+        v.addWidget(self._pbo_view)
+        form = QFormLayout()
+        v.addLayout(form)
+        self._pbo: dict[str, _Spin] = {}
+        self._pbo_cap: dict[str, str] = {}
+        for key, label, lo, hi, suffix, tip, cap in _PBO_FIELDS:
+            sp = _Spin(lo, hi, suffix)
+            sp.setToolTip(f"{tip} {_RESET_NOTE}")
+            self._pbo[key] = sp
+            self._pbo_cap[key] = cap
+            form.addRow(label, sp)
+        row = QHBoxLayout()
+        self._pbo_btn = self._button("Apply", "Write the changed PBO values.", self._apply_pbo, row)
+        self._pbo_reset_btn = self._button(
+            "Reset to factory", "Restore the fused factory PBO limits (pbo reset).", self._reset_pbo, row
+        )
+        row.addStretch()
+        v.addLayout(row)
+
+    def _build_co(self) -> None:
+        box, v = self._group("Curve Optimizer (via ZenSMU)")
+        self._groups["co"] = box
+        self._co_note = QLabel(_CO_READBACK_NOTE)
+        self._co_note.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        v.addWidget(self._co_note)
+        form = QFormLayout()
+        v.addLayout(form)
+        self._co_all = _Spin(-50, 50)
+        self._co_all.setToolTip("All-core offset (negative = undervolt). Per-core values override it.")
+        form.addRow("All cores", self._co_all)
+        self._co_grid = QGridLayout()
+        v.addLayout(self._co_grid)
+        self._co_cores: list[_Spin] = []
+        row = QHBoxLayout()
+        self._co_btn = self._button("Apply CO", "Write the changed all-core and per-core offsets.", self._apply_co, row)
+        self._co_reset_btn = self._button(
+            "Reset CO", "Set every Curve Optimizer margin to 0 (co reset).", self._reset_co, row
+        )
+        row.addStretch()
+        v.addLayout(row)
+        self._igpu = _Spin(-50, 50, unset=False)
+        self._igpu.setToolTip(_IGPU_WARNING)
+        self._igpu.prefill(0)
+        igrow = QHBoxLayout()
+        igrow.addWidget(QLabel("iGPU CO"))
+        igrow.addWidget(self._igpu)
+        self._igpu_btn = self._button("Apply iGPU CO", _IGPU_WARNING, self._apply_igpu, igrow)
+        igrow.addStretch()
+        v.addLayout(igrow)
+
+    def _build_shaper(self) -> None:
+        box, v = self._group("Curve Shaper")
+        self._groups["shaper"] = box
+        row = QHBoxLayout()
+        self._sh_all = _Spin(-50, 50)
+        self._sh_all.setToolTip("Uniform margin across all 5 frequency tiers and 3 temperature bands.")
+        row.addWidget(QLabel("All tiers"))
+        row.addWidget(self._sh_all)
+        self._sh_all_btn = self._button(
+            "Apply all", "Apply the uniform margin to every tier.", self._apply_shaper_all, row
+        )
+        row.addStretch()
+        v.addLayout(row)
+        row2 = QHBoxLayout()
+        self._sh_tier = QComboBox()
+        self._sh_tier.addItems(SHAPER_TIERS)
+        row2.addWidget(self._sh_tier)
+        self._sh_band: dict[str, _Spin] = {}
+        for band in SHAPER_BANDS:
+            sp = _Spin(-50, 50)
+            self._sh_band[band] = sp
+            row2.addWidget(QLabel(band))
+            row2.addWidget(sp)
+        self._sh_tier_btn = self._button(
+            "Apply tier", "Apply margins for one frequency tier.", self._apply_shaper_tier, row2
+        )
+        self._sh_reset_btn = self._button("Reset", "Reset every tier to 0 (shaper reset).", self._reset_shaper, row2)
+        row2.addStretch()
+        v.addLayout(row2)
+
+    def _build_profiles(self) -> None:
+        box, v = self._group("Profiles")
+        self._groups["profiles"] = box
+        self._profile_dir = user_home() / ".config" / "corecycler" / "zensmu-profiles"
+        v.addWidget(QLabel(f"Folder: {self._profile_dir}"))
+        top = QHBoxLayout()
+        self._profile_combo = QComboBox()
+        self._profile_combo.setMinimumWidth(240)
+        top.addWidget(self._profile_combo, stretch=1)
+        self._button("Refresh", "Rescan the profile folder.", self._refresh_slow, top)
+        v.addLayout(top)
+        row = QHBoxLayout()
+        self._prof_validate_btn = self._button(
+            "Validate", "Check schema, CPU and safety bounds.", self._validate_profile, row
+        )
+        self._prof_diff_btn = self._button("Diff", "Compare the profile with live state.", self._diff_profile, row)
+        self._prof_apply_btn = self._button(
+            "Apply", "Validate, preview, then write the profile to hardware.", self._apply_profile, row
+        )
+        row.addStretch()
+        v.addLayout(row)
+        save = QHBoxLayout()
+        self._profile_name = QLineEdit("corecycler")
+        self._profile_name.setToolTip("Profile name. An existing file is never overwritten; a number is added.")
+        save.addWidget(self._profile_name)
+        self._prof_save_btn = self._button(
+            "Save current", "Capture live state into a new profile.", self._save_current, save
+        )
+        self._prof_tuned_btn = self._button(
+            "Save tuned CO to profile",
+            "Capture live state and merge CoreCycler's tuned per-core CO offsets into a new profile.",
+            self._save_tuned,
+            save,
+        )
+        v.addLayout(save)
+
+    def _build_persist(self) -> None:
+        box, v = self._group("Persistence")
+        self._groups["persist"] = box
+        self._persist_view = QLabel("Status: unknown")
+        self._persist_view.setWordWrap(True)
+        v.addWidget(self._persist_view)
+        row = QHBoxLayout()
+        self._persist_btns: dict[str, QPushButton] = {}
+        tips = {
+            "save": "Save the live state to /etc/zensmu/active.toml and set up autoload.",
+            "enable": "Enable zensmu-apply.service so the saved profile applies at boot.",
+            "disable": "Disable zensmu-apply.service (and the enforce service).",
+            "enforce-enable": "Enable the watchdog that restores limits overwritten by the firmware.",
+            "enforce-disable": "Disable the enforce watchdog.",
+        }
+        labels = {
+            "save": "Save",
+            "enable": "Enable",
+            "disable": "Disable",
+            "enforce-enable": "Enforce on",
+            "enforce-disable": "Enforce off",
+        }
+        for action in PERSIST_ACTIONS:
+            self._persist_btns[action] = self._button(
+                labels[action], tips[action], lambda a=action: self._persist(a), row
+            )
+        row.addStretch()
+        v.addLayout(row)
+        row2 = QHBoxLayout()
+        self._persist_from_btn = self._button(
+            "Save selected profile",
+            "Save the profile chosen above as /etc/zensmu/active.toml (persist save --from).",
+            lambda: self._persist("save", from_profile=True),
+            row2,
+        )
+        row2.addStretch()
+        v.addLayout(row2)
+
+    def _build_undo(self) -> None:
+        box, v = self._group("Undo")
+        self._groups["undo"] = box
+        row = QHBoxLayout()
+        self._rollback_btn = self._button(
+            "Rollback", "Restore the SMU state from before the last change.", self._rollback, row
+        )
+        self._reset_btn = self._button(
+            "Reset to boot", "Restore the boot-time baseline snapshot.", self._reset_boot, row
+        )
+        self._stock_btn = self._button(
+            "Reset to stock",
+            "Revert CO/Shaper to 0, scalar to 1x and limits to fused factory defaults.",
+            self._reset_stock,
+            row,
+        )
+        row.addStretch()
+        v.addLayout(row)
+
+    # --- capability gating -----------------------------------------------------
+
+    def _load_caps(self) -> None:
+        self._zen.capabilities()
+        with contextlib.suppress(RuntimeError):
+            self._caps_ready.emit()
+
+    def _on_caps_ready(self) -> None:
+        self._apply_caps(self._zen.capabilities(), self._zen.info())
+
+    def _apply_caps(self, caps: frozenset[str], info: ZenInfo) -> None:
+        ok = self._zen.available()
+        self._caps = caps
+        self._missing.setVisible(not ok)
+
+        def gate(key: str, supported: bool) -> None:
+            box = self._groups[key]
+            box.setEnabled(ok and supported)
+            base = box._base_title  # type: ignore[attr-defined]
+            box.setTitle(base if (supported or not ok) else base + _NOT_SUPPORTED)
+
+        gate("live", True)
+        gate("apu", "apu_dptc" in caps)
+        gate("pbo", bool({"pbo_limits", "pbo_scalar", "fmax_boost_limit"} & caps))
+        for key, sp in self._pbo.items():
+            sp.setEnabled(self._pbo_cap[key] in caps)
+        gate("co", "curve_optimizer_write" in caps)
+        self._igpu.setEnabled("igpu_co" in caps)
+        self._igpu_btn.setEnabled("igpu_co" in caps)
+        read_ok = "curve_optimizer_read" in caps
+        self._co_note.setText("" if read_ok else _CO_READBACK_NOTE)
+        self._co_note.setVisible(not read_ok)
+        self._set_co_bounds(info)
+        gate("shaper", "curve_shaper" in caps)
+        # Profiles, persistence and undo work for whatever the CPU supports.
+        any_cap = bool(caps)
+        gate("profiles", any_cap)
+        gate("persist", any_cap)
+        gate("undo", any_cap)
+        self._extreme.setEnabled(ok)
+        if ok:
+            self._refresh_slow()
+
+    def _set_co_bounds(self, info: ZenInfo) -> None:
+        lo, hi = info.co_min, info.co_max
+        for sp in (self._co_all, self._igpu, self._sh_all, *self._sh_band.values()):
+            sp.set_bounds(lo, hi)
+        self._igpu.prefill(0)
+        self._co_soft_min = info.co_soft_min
+        while len(self._co_cores) < info.physical_cores:
+            i = len(self._co_cores)
+            sp = _Spin(lo, hi)
+            sp.setToolTip(f"Curve Optimizer offset for core {i} (negative = undervolt).")
+            self._co_cores.append(sp)
+            self._co_grid.addWidget(QLabel(f"C{i}"), i // 4, (i % 4) * 2)
+            self._co_grid.addWidget(sp, i // 4, (i % 4) * 2 + 1)
+        for sp in self._co_cores:
+            sp.set_bounds(lo, hi)
+
+    # --- async reads -----------------------------------------------------------
+
+    def _poll(self) -> None:
+        if self._polling:
+            return
+        self._polling = True
+
+        def work() -> None:
+            reading = self._zen.telemetry()
+            with contextlib.suppress(RuntimeError):  # tab already deleted
+                self._sample.emit(reading)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _refresh_slow(self) -> None:
+        if self._slow_polling or not self._zen.available():
+            return
+        self._slow_polling = True
+        pbo_caps = bool(self._caps & {"pbo_limits", "pbo_scalar", "fmax_boost_limit"})
+
+        def work() -> None:
+            data = {
+                "pbo": self._zen.pbo_get() if pbo_caps else None,
+                "persist": self._zen.persist_status(),
+                "profiles": self._zen.profile_list(self._profile_dir),
+            }
+            with contextlib.suppress(RuntimeError):
+                self._slow.emit(data)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_sample(self, reading: PowerReading | None) -> None:
+        self._polling = False
+        if reading is None:
+            for lab in self._lbl.values():
+                lab.setText("N/A")
+            return
+        self._lbl["stapm"].setText(_fmt_pair(reading.stapm_w, reading.stapm_limit_w))
+        self._lbl["fast"].setText(_fmt_pair(reading.fast_w, reading.fast_limit_w))
+        self._lbl["slow"].setText(_fmt_pair(reading.slow_w, reading.slow_limit_w))
+        self._lbl["tctl"].setText(f"{reading.tctl_c:.1f} C" if reading.tctl_c is not None else "N/A")
+        if not self._prefilled:
+            self._prefilled = True
+            for key, lim in (
+                ("stapm", reading.stapm_limit_w),
+                ("slow", reading.slow_limit_w),
+                ("fast", reading.fast_limit_w),
+                ("apu_slow", reading.apu_slow_limit_w),
+            ):
+                if lim is not None:
+                    self._apu[key].prefill(round(lim))
+
+    def _on_slow(self, data: dict) -> None:
+        self._slow_polling = False
+        pbo: PboInfo | None = data.get("pbo")
+        self._pbo_view.setText(_describe_pbo(pbo))
+        if pbo is not None and not self._pbo_prefilled:
+            self._pbo_prefilled = True
+            for key, val in (
+                ("ppt", pbo.ppt_w),
+                ("tdc", pbo.tdc_a),
+                ("edc", pbo.edc_a),
+                ("tctl", pbo.tctl_c),
+                ("scalar", pbo.scalar),
+                ("fmax", pbo.fmax_mhz),
+            ):
+                if val is not None:
+                    self._pbo[key].prefill(round(val))
+        self._persist_view.setText(_describe_persist(data.get("persist")))
+        self._profiles = data.get("profiles") or []
+        current = self._profile_combo.currentData()
+        self._profile_combo.clear()
+        for row in self._profiles:
+            tag = "" if row.get("valid") else " (invalid)"
+            self._profile_combo.addItem(f"{row.get('name', '?')}{tag}", row.get("path"))
+        idx = self._profile_combo.findData(current)
+        if idx >= 0:
+            self._profile_combo.setCurrentIndex(idx)
+
+    # --- write flow ------------------------------------------------------------
+
+    def _say(self, msg: str) -> None:
+        self._status.setText(msg)
+
+    def _run_confirmed(self, title: str, args: list[str], extra: str = "", refresh_telemetry: bool = True) -> bool:
+        """Preview with zensmu --dry-run, confirm with the user, then write."""
+        extreme = self._extreme.isChecked()
+        ok, plan = self._zen.run_write(args, allow_extreme=extreme, preview=True)
+        if not ok:
+            self._say(plan)
+            return False
+        text = (extra + "\n\n" if extra else "") + "Planned operations:\n" + plan
+        answer = QMessageBox.question(self, title, text)
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        ok, msg = self._zen.run_write(args, allow_extreme=extreme)
+        self._say(msg or ("Done" if ok else "Failed"))
+        if ok:
+            if refresh_telemetry:
+                self._poll()
+            self._refresh_slow()
+        return ok
+
+    def _apply_apu(self) -> None:
+        values: dict = {k: sp.sent() for k, sp in self._apu.items()}
+        mode = self._apu_mode.currentText()
+        values["mode"] = mode if mode in APU_MODES else None
+        if all(v is None for v in values.values()):
+            self._say("Nothing changed")
+            return
+        self._run_confirmed("Apply APU power", apu_set_args(values), _RESET_NOTE)
+
+    def _apply_pbo(self) -> None:
+        values = {k: sp.sent() for k, sp in self._pbo.items() if sp.isEnabled()}
+        if all(v is None for v in values.values()):
+            self._say("Nothing changed")
+            return
+        self._run_confirmed("Apply PBO", pbo_set_args(values))
+
+    def _reset_pbo(self) -> None:
+        self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits.")
+
+    def _check_co(self, values: list[int]) -> str | None:
+        soft = self._co_soft_min
+        if soft is not None and not self._extreme.isChecked() and any(v < soft for v in values):
+            return f"Values below {soft} need 'Allow extreme values'"
+        return None
+
+    def _apply_co(self) -> None:
+        all_v = self._co_all.sent()
+        cores = {i: int(v) for i, sp in enumerate(self._co_cores) if (v := sp.sent()) is not None}
+        if all_v is None and not cores:
+            self._say("Nothing changed")
+            return
+        err = self._check_co(([int(all_v)] if all_v is not None else []) + list(cores.values()))
+        if err:
+            self._say(err)
+            return
+        args = co_set_args(all_core=int(all_v) if all_v is not None else None, per_core=cores or None)
+        self._run_confirmed("Apply Curve Optimizer", args, "Too aggressive an offset can crash or corrupt work.")
+
+    def _apply_igpu(self) -> None:
+        v = self._igpu.sent()
+        if v is None:
+            self._say("Nothing changed")
+            return
+        err = self._check_co([int(v)])
+        if err:
+            self._say(err)
+            return
+        self._run_confirmed("Apply iGPU Curve Optimizer", co_set_args(igpu=int(v)), _IGPU_WARNING)
+
+    def _reset_co(self) -> None:
+        self._run_confirmed("Reset Curve Optimizer", CO_RESET, "Sets every Curve Optimizer margin (and iGPU) to 0.")
+
+    def _apply_shaper_all(self) -> None:
+        v = self._sh_all.sent()
+        if v is None:
+            self._say("Nothing changed")
+            return
+        self._run_confirmed("Apply Curve Shaper", shaper_set_args(all_margin=int(v)))
+
+    def _apply_shaper_tier(self) -> None:
+        temps = {b: int(v) for b, sp in self._sh_band.items() if (v := sp.sent()) is not None}
+        if not temps:
+            self._say("Nothing changed")
+            return
+        args = shaper_set_args(freq=self._sh_tier.currentText(), temps=temps)
+        self._run_confirmed("Apply Curve Shaper", args)
+
+    def _reset_shaper(self) -> None:
+        self._run_confirmed("Reset Curve Shaper", SHAPER_RESET)
+
+    # --- profiles --------------------------------------------------------------
+
+    def _selected_profile(self) -> Path | None:
+        path = self._profile_combo.currentData()
+        if not path:
+            self._say("No profile selected")
+            return None
+        return Path(path)
+
+    def _validate_profile(self) -> bool:
+        path = self._selected_profile()
+        if path is None:
+            return False
+        ok, msg = self._zen.profile_check("validate", path, self._extreme.isChecked())
+        self._say(msg)
+        return ok
+
+    def _diff_profile(self) -> None:
+        path = self._selected_profile()
+        if path is not None:
+            self._say(self._zen.profile_check("diff", path, self._extreme.isChecked())[1])
+
+    def _apply_profile(self) -> None:
+        path = self._selected_profile()
+        if path is None or not self._validate_profile():
+            return
+        self._run_confirmed("Apply profile", ["profile", "apply", str(path)], f"Applies {path.name} to the hardware.")
+
+    def _save_profile(self, per_core: dict[int, int] | None) -> None:
+        name = self._profile_name.text().strip() or "corecycler"
+        ok, msg, path = self._zen.save_profile(self._profile_dir, name, per_core)
+        self._say(msg)
+        if ok and path is not None:
+            valid, vmsg = self._zen.profile_check("validate", path, True)
+            if not valid:
+                self._say(f"{msg}; validation failed: {vmsg}")
+            self._refresh_slow()
+
+    def _save_current(self) -> None:
+        self._save_profile(None)
+
+    def _save_tuned(self) -> None:
+        offsets = self._shadow() if self._shadow else {}
+        if not offsets:
+            self._say("No tuned CO values from this session to save")
+            return
+        self._save_profile(offsets)
+
+    # --- persistence and undo --------------------------------------------------
+
+    def _persist(self, action: str, from_profile: bool = False) -> None:
+        args = list(PERSIST_ACTIONS[action])
+        if from_profile:
+            path = self._selected_profile()
+            if path is None:
+                return
+            args += ["--from", str(path)]
+        self._run_confirmed(f"Persistence: {action}", args, _BOOT_NOTE, refresh_telemetry=False)
+
+    def _rollback(self) -> None:
+        self._run_confirmed("Rollback", ROLLBACK, "Restores the state saved before the last change.")
+
+    def _reset_boot(self) -> None:
+        self._run_confirmed("Reset to boot baseline", RESET_BASELINE, "Restores the boot-time snapshot.")
+
+    def _reset_stock(self) -> None:
+        self._run_confirmed("Reset to stock", RESET_STOCK, "Reverts CO, Shaper, scalar, PBO and APU limits to factory.")
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)
+
+
+def _describe_pbo(pbo: PboInfo | None) -> str:
+    if pbo is None:
+        return "PBO state: unknown"
+
+    def f(v: float | None, unit: str) -> str:
+        return f"{v:g}{unit}" if v is not None else "?"
+
+    lines = [
+        f"Active: PPT {f(pbo.ppt_w, ' W')}, TDC {f(pbo.tdc_a, ' A')}, EDC {f(pbo.edc_a, ' A')}, "
+        f"Tctl {f(pbo.tctl_c, ' C')}; scalar {f(pbo.scalar, 'x')}, Fmax {f(pbo.fmax_mhz, ' MHz')}"
+    ]
+    if pbo.fused:
+        lines.append("Fused: " + ", ".join(f"{k} {v}" for k, v in pbo.fused.items() if v is not None))
+    if pbo.core_scores:
+        ranked = ", ".join(f"C{s[0]}#{s[1]}" for s in pbo.core_scores if isinstance(s, list) and len(s) == 2)
+        lines.append("Core ranking: " + ranked)
+    return "\n".join(lines)
+
+
+def _describe_persist(st: dict | None) -> str:
+    if not st:
+        return "Status: unknown"
+    prof = "present" if st.get("active_profile_exists") else "none"
+    return (
+        f"Active profile: {prof}; apply service: {st.get('service_state', '?')}; "
+        f"enforce service: {st.get('enforce_service_state', '?')}; "
+        f"boot guard tripped: {'yes' if st.get('boot_guard_tripped') else 'no'}"
+    )

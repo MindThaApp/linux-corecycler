@@ -50,6 +50,7 @@ class PowerReading:
     slow_w: float | None = None
     slow_limit_w: float | None = None
     tctl_c: float | None = None
+    apu_slow_limit_w: float | None = None
 
 
 def _num(data: dict, key: str) -> float | None:
@@ -75,6 +76,7 @@ def parse_telemetry(text: str) -> PowerReading | None:
         slow_w=_num(data, "slow_value_w"),
         slow_limit_w=_num(data, "slow_limit_w"),
         tctl_c=_num(data, "tctl_value_c"),
+        apu_slow_limit_w=_num(data, "apu_slow_limit_w"),
     )
 
 

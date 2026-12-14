@@ -37,13 +37,13 @@ from corecycler.gui.config_tab import ConfigTab
 from corecycler.gui.history_tab import HistoryTab
 from corecycler.gui.memory_tab import MemoryTab
 from corecycler.gui.monitor_tab import MonitorTab
-from corecycler.gui.power_tab import PowerTab
 from corecycler.gui.results_tab import ResultsTab
 from corecycler.gui.smu_tab import SMUTab
 from corecycler.gui.style import theme
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.gui.tuner_tab import TunerTab
 from corecycler.gui.widgets.core_grid import CoreGridWidget
+from corecycler.gui.zensmu_tab import ZenSmuTab
 from corecycler.history.context import detect_bios_change
 from corecycler.history.db import HistoryDB, adopt_legacy_root_db
 from corecycler.history.logger import TestRunLogger
@@ -235,8 +235,10 @@ class MainWindow(QMainWindow):
         self._memory_tab.memory_stress_done.connect(self._on_memory_stress_done)
         self._tabs.addTab(self._memory_tab, "Memory")
 
-        self._power_tab = PowerTab()
-        self._tabs.addTab(self._power_tab, "Power")
+        smu_for_zen = self._smu_tab.smu if hasattr(self._smu_tab, "smu") else None
+        shadow = smu_for_zen.shadow_offsets if smu_for_zen is not None else None
+        self._zensmu_tab = ZenSmuTab(shadow_provider=shadow)
+        self._tabs.addTab(self._zensmu_tab, "ZenSMU")
 
         self._tabs.currentChanged.connect(self._on_tab_changed)
         main_layout.addWidget(self._tabs, stretch=2)

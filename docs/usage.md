@@ -90,14 +90,37 @@ non-zero shadow values every N minutes, for example to restore them after S3 sle
 resets CO without a reboot. A re-apply never runs across a reboot, and a rejected re-apply
 is logged as a warning.
 
-## Power tab (ZenSMU)
+## ZenSMU tab
 
-Reads live APU power (STAPM, Fast PPT, Slow PPT as "now / limit" watts, plus Tctl) and sets
-the three limits through the separately installed [ZenSMU](https://github.com/brauliobo/zensmu)
-CLI (`zensmu`, found on `PATH` or via `CORECYCLER_ZENSMU_BIN`). Without it the tab shows a
-notice and its controls are disabled. Limits accept 15-200 W; the "Allow above 100 W" box
-passes `--allow-extreme`. Apply asks for confirmation. Limits are volatile and reset on
-reboot. The Auto-Tuner logs the reported limits when a session starts.
+Live APU power (STAPM, Fast PPT, Slow PPT as "now / limit" watts, plus Tctl) and every
+setting of the separately installed [ZenSMU](https://github.com/brauliobo/zensmu) CLI
+(`zensmu`, found on `PATH` or via `CORECYCLER_ZENSMU_BIN`). Without it the tab shows a
+notice and its controls are disabled. Sections follow what `zensmu info` reports for the CPU;
+unsupported ones stay greyed out with a note.
+
+- **APU power (DPTC)**: STAPM, STAPM time, Slow, Slow time, Fast, APU Slow, SoC TDC/EDC,
+  APU and dGPU skin temperature, and power mode. Fields start from the live values and only
+  the ones you change are sent.
+- **PBO**: active and fused limits, scalar, Fmax and core ranking, plus PPT/TDC/EDC/Tctl,
+  scalar and Fmax controls and "Reset to factory".
+- **Curve Optimizer**: all-core, per-core and iGPU offsets, and reset. Where zensmu cannot
+  read the offsets back, the tab says so instead of showing values. The iGPU control carries a
+  warning: an iGPU undervolt can freeze the GPU and end the desktop session.
+- **Curve Shaper**: Zen 5 only, per tier and temperature band, plus reset.
+- **Profiles**: list, validate, diff and apply profiles in
+  `~/.config/corecycler/zensmu-profiles`; "Save current" captures live state, and "Save
+  tuned CO to profile" merges the per-core offsets CoreCycler wrote this session. Saving never
+  overwrites a file: a name that exists gets a number added.
+- **Persistence**: shows the boot-profile status; save, enable, disable, enforce on/off.
+  These apply at every boot, and zensmu's boot-loop crash guard blocks auto-apply after a
+  crash during boot until it is cleared.
+- **Undo**: rollback, reset to the boot baseline, reset to stock.
+
+Every change first runs zensmu's own `--dry-run` and shows its planned operations in the
+confirmation dialog; the real command runs only after you confirm. "Allow extreme values"
+passes `--allow-extreme`. Writes need the privileges zensmu itself needs. Limits are volatile
+and reset on reboot unless saved under Persistence. The Auto-Tuner logs the reported limits
+when a session starts.
 
 ## Auto-Tuner
 
