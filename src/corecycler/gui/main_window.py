@@ -38,6 +38,7 @@ from corecycler.engine.topology import CPUTopology, detect_topology
 from corecycler.gui.clock_raise_dialog import ClockGuard
 from corecycler.gui.config_tab import ConfigTab
 from corecycler.gui.history_tab import HistoryTab
+from corecycler.gui.igpu_tab import IgpuTab
 from corecycler.gui.memory_tab import MemoryTab
 from corecycler.gui.monitor_tab import MonitorTab
 from corecycler.gui.results_tab import ResultsTab
@@ -228,6 +229,9 @@ class MainWindow(QMainWindow):
         self._tuner_tab.tuner_core_info.connect(self._on_tuner_core_info)
         self._tabs.addTab(self._tuner_tab, "Auto-Tuner")
 
+        self._igpu_tab = IgpuTab()
+        self._tabs.addTab(self._igpu_tab, "iGPU Tuning")
+
         self._history_tab = HistoryTab(self._history_db)
         if getattr(self, "_bios_changed", False):
             self._history_tab.set_bios_warning(self._bios_old, self._bios_current)
@@ -260,7 +264,7 @@ class MainWindow(QMainWindow):
         """True while the Auto-Tuner tab tunes in this window or the background service runs."""
         from corecycler.service import service_running
 
-        return self._tuner_tab.is_running or service_running()
+        return self._tuner_tab.is_running or self._igpu_tab.is_running or service_running()
 
     def _setup_toolbar(self) -> None:
         toolbar = QToolBar("Test Control")
@@ -335,6 +339,14 @@ class MainWindow(QMainWindow):
             if self._worker is not None and self._worker.isRunning():
                 self._stop_test()
             abort = self._tuner_tab.force_stop if self._tuner_tab.is_running else None
+            if self._igpu_tab.runs_here:
+                cpu_abort = abort
+
+                def abort() -> None:
+                    self._igpu_tab.force_stop()
+                    if cpu_abort is not None:
+                        cpu_abort()
+
             report = panic.panic(
                 smu=getattr(self._smu_tab, "smu", None),
                 db=self._history_db,
@@ -974,7 +986,7 @@ class MainWindow(QMainWindow):
         # Check if ANYTHING is running (manual test OR tuner OR memory stress)
         self._closing = True
         manual_running = self._worker and self._worker.isRunning()
-        tuner_running = self._tuner_tab.is_running
+        tuner_running = self._tuner_tab.is_running or self._igpu_tab.is_running
         memory_running = (
             hasattr(self, "_memory_tab")
             and self._memory_tab._stress_worker is not None
@@ -1025,6 +1037,7 @@ class MainWindow(QMainWindow):
         # Stop auto-tuner
         if tuner_running:
             self._tuner_tab.force_stop()
+            self._igpu_tab.force_stop()
 
         # Stop memory stress test if running
         if hasattr(self, "_memory_tab"):

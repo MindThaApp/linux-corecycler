@@ -1,0 +1,542 @@
+"""iGPU tuning tab: settings, a caution step before Start, and the live status.
+
+The search itself lives in tuner/igpu_tuner.py. It runs in a worker thread
+here, or in the background service when "Continue automatically after a
+crash" is on. Either way the state file is the one source of truth, so the
+status shown is read from it once a second.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from corecycler import service as svc
+from corecycler.engine.backends import gpu_load as gl
+from corecycler.gui.style import button_qss, font_mono, theme
+from corecycler.tuner import igpu_tuner as igt
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+log = logging.getLogger(__name__)
+
+CAUTION_TEXT = (
+    "An iGPU failure freezes the graphics chip. The screen can hang, the desktop can restart, "
+    "and open apps may close without saving.\n\n"
+    "-17 already crashed the GPU on this PC, so the search stops at -15 and moves in steps of 2. "
+    "Each value is tested under GPU load; the best one is then confirmed for longer. Outside a "
+    "test the iGPU is always back at 0.\n\n"
+    "The expected gain is small: about -5 to -10.\n\n"
+    'Save your work and close other apps first. Turning on "Continue automatically after a crash" '
+    "(Auto-Tuner tab) is recommended: a crash is then counted and the search backs off on its own."
+)
+STOP_WAIT_MS = 15_000
+
+
+class CautionDialog(QDialog):
+    """Start stays disabled until "I understand" is ticked."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Before iGPU tuning")
+        v = QVBoxLayout(self)
+        text = QLabel(CAUTION_TEXT)
+        text.setWordWrap(True)
+        text.setMinimumWidth(460)
+        v.addWidget(text)
+        self.understand = QCheckBox("I understand")
+        v.addWidget(self.understand)
+        self.buttons = QDialogButtonBox()
+        self.start_btn = self.buttons.addButton("Start", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        self.start_btn.setEnabled(False)
+        self.understand.toggled.connect(self.start_btn.setEnabled)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        v.addWidget(self.buttons)
+
+
+class IgpuWorker(QThread):
+    log_line = Signal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.tuner: igt.IgpuTuner | None = None
+        self.status = ""
+
+    def run(self) -> None:
+        try:
+            self.status = self.tuner.run()
+        except Exception as e:  # run() already wrote 0; never let the thread die silently
+            log.exception("iGPU tuning worker failed")
+            self.log_line.emit(f"iGPU tuning stopped by an error: {e}")
+
+
+class IgpuTab(QWidget):
+    running_changed = Signal(bool)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        zen=None,
+        preflight: Callable | None = None,
+        factories: Callable | None = None,
+        confirm: Callable[[QWidget], bool] | None = None,
+        ask: Callable[[str, str], bool] | None = None,
+        use_service: Callable[[], bool] | None = None,
+        tuner_kw: dict | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._zen = zen
+        self._preflight = preflight or igt.preflight
+        self._factories = factories or igt.default_factories
+        self._confirm = confirm or (lambda w: CautionDialog(w).exec() == QDialog.DialogCode.Accepted)
+        self._ask = ask or self._ask_box
+        self._use_service = use_service or _service_wanted
+        self._tuner_kw = tuner_kw or {}
+        self._worker: IgpuWorker | None = None
+        self._lock = None
+        self._build()
+        st = igt.load_state()
+        for line in st.log[-50:] if st is not None else []:
+            self._append(line)
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start()
+        self.refresh()
+
+    # --- layout ---
+
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        box = QGroupBox("Search settings")
+        form = QFormLayout(box)
+        self.start_spin = _spin(igt.HARD_FLOOR, 0, 0, "Value tested first (0 = stock).")
+        self.step_spin = _spin(1, 5, 2, "How far each step moves toward the floor.")
+        self.floor_spin = _spin(igt.HARD_FLOOR, -1, igt.HARD_FLOOR, "The search never goes below this (-15 at most).")
+        self.soak_spin = _dspin(0.5, 240, 5, " min", "GPU load time for each value in the search.")
+        self.confirm_spin = _dspin(
+            1, 600, 20, " min", "Mixed-load time for the final value (heavy bursts and idle gaps)."
+        )
+        self.temp_spin = _dspin(50, 105, 95, " °C", "A test stops and the session pauses at this GPU temperature.")
+        self.load_combo = QComboBox()
+        for key, label in (
+            (gl.AUTO, "Automatic (vkmark, else glmark2)"),
+            (gl.VKMARK, "vkmark (Vulkan)"),
+            (gl.GLMARK2, "glmark2 (OpenGL)"),
+            (gl.LLAMA, "llama-bench (AI-like load)"),
+        ):
+            self.load_combo.addItem(label, key)
+        self.load_combo.setToolTip("The GPU load each test runs. Tools are used as installed; nothing is downloaded.")
+        self.model_edit = QLineEdit()
+        self.model_edit.setPlaceholderText("model file for llama-bench")
+        self.model_edit.setToolTip("A GGUF model file; only used by the llama-bench load.")
+        for label, w in (
+            ("Start", self.start_spin),
+            ("Step", self.step_spin),
+            ("Floor", self.floor_spin),
+            ("Soak per value", self.soak_spin),
+            ("Confirm", self.confirm_spin),
+            ("Temperature limit", self.temp_spin),
+            ("Load", self.load_combo),
+            ("llama-bench model", self.model_edit),
+        ):
+            form.addRow(label, w)
+        root.addWidget(box)
+
+        row = QHBoxLayout()
+        self.start_btn = _button("Start", "Start a new iGPU search (asks first).", row)
+        self.start_btn.setStyleSheet(button_qss(theme.BTN_GREEN))
+        self.pause_btn = _button("Pause", "Stop the test in progress, set the iGPU to 0 and pause.", row)
+        self.stop_btn = _button("Stop", "Stop now and set the iGPU to 0.", row)
+        self.resume_btn = _button(
+            "Resume testing",
+            "Continue the unfinished session from its last proven value. A value that failed counts as\n"
+            "failed and the search backs off from it, then confirms.",
+            row,
+        )
+        self.restore_btn = _button(
+            "Restore last known good",
+            "Set the iGPU to the session's last proven value (0 when nothing is proven). Shows the value first.",
+            row,
+        )
+        self.apply_btn = _button("Apply result", "Set the iGPU to the confirmed value (asks first).", row)
+        row.addStretch()
+        root.addLayout(row)
+        self.start_btn.clicked.connect(self.start)
+        self.pause_btn.clicked.connect(self.pause)
+        self.stop_btn.clicked.connect(self.stop)
+        self.resume_btn.clicked.connect(self.resume)
+        self.restore_btn.clicked.connect(self.restore_good)
+        self.apply_btn.clicked.connect(self.apply_result)
+
+        status = QGroupBox("Status")
+        sv = QVBoxLayout(status)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        self.summary_label = QLabel()
+        self.summary_label.setWordWrap(True)
+        self.live_label = QLabel()
+        self.live_label.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM};")
+        sv.addWidget(self.status_label)
+        sv.addWidget(self.summary_label)
+        sv.addWidget(self.live_label)
+        edit = QHBoxLayout()
+        edit.addWidget(QLabel("Resume from"))
+        self.resume_from_spin = _spin(
+            igt.HARD_FLOOR,
+            0,
+            0,
+            "Closer to 0 than the proven value: taken as known good, the search continues deeper from there.\n"
+            "More negative: untested, so it is confirmed first. A failure backs off as usual.",
+        )
+        edit.addWidget(self.resume_from_spin)
+        self.resume_from_btn = _button("Set", "Store the Resume from value; Resume testing continues from it.", edit)
+        self.resume_from_btn.clicked.connect(self.set_resume_from)
+        edit.addStretch()
+        sv.addLayout(edit)
+        root.addWidget(status)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setFont(font_mono())
+        self.log_view.setMaximumBlockCount(2000)
+        root.addWidget(self.log_view, stretch=1)
+
+    # --- state ---
+
+    def config(self) -> igt.IgpuTuneConfig:
+        return igt.IgpuTuneConfig(
+            start=self.start_spin.value(),
+            step=self.step_spin.value(),
+            floor=self.floor_spin.value(),
+            soak_min=self.soak_spin.value(),
+            confirm_min=self.confirm_spin.value(),
+            temp_limit_c=self.temp_spin.value(),
+            load=self.load_combo.currentData(),
+            llama_model=self.model_edit.text().strip(),
+        )
+
+    @property
+    def runs_here(self) -> bool:
+        """Tuning runs in this window's worker (not in the background service)."""
+        return self._worker is not None and self._worker.isRunning()
+
+    @property
+    def is_running(self) -> bool:
+        return self.runs_here or self._service_tuning()
+
+    @staticmethod
+    def _service_tuning() -> bool:
+        """The background service runs the iGPU session (it may have been started before this window)."""
+        if not svc.service_running():
+            return False
+        st = igt.load_state()
+        return st is not None and st.status == igt.RUNNING
+
+    def refresh(self) -> None:
+        st = igt.load_state()
+        running = self.is_running
+        if st is None:
+            self.status_label.setText("No iGPU session yet.")
+            self.summary_label.setText("")
+        else:
+            text = f"Session: {st.status}" + (f". {st.note}" if st.note else "")
+            self.status_label.setText(text)
+            self.summary_label.setText("\n".join(igt.describe(st)))
+        prog = self._worker.tuner.progress if self._worker is not None and self._worker.tuner is not None else {}
+        if running and prog:
+            temp = prog.get("temp_c")
+            self.live_label.setText(
+                f"Testing {prog['value']} ({prog['kind']}), {prog['left_s'] / 60:.1f} min left"
+                + (f", GPU {temp:.0f} °C" if temp is not None else "")
+            )
+        else:
+            self.live_label.setText("")
+        idle = not running
+        resumable = st is not None and st.status in igt.RESUMABLE
+        for w in (self.start_spin, self.step_spin, self.floor_spin, self.soak_spin, self.confirm_spin):
+            w.setEnabled(idle)
+        self.start_btn.setEnabled(idle)
+        self.pause_btn.setEnabled(running)
+        self.stop_btn.setEnabled(running)
+        self.resume_btn.setEnabled(idle and resumable)
+        self.restore_btn.setEnabled(idle and st is not None)
+        self.apply_btn.setEnabled(
+            idle and st is not None and st.status == igt.COMPLETED and st.result_value is not None
+        )
+        self.resume_from_btn.setEnabled(idle and st is not None and not st.inflight)
+        self.resume_from_spin.setEnabled(idle and st is not None)
+
+    # --- actions ---
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        cfg = self.config()
+        service = self._use_service()
+        problems = self._problems(cfg, service)
+        if problems:
+            QMessageBox.warning(self, "iGPU tuning", "iGPU tuning cannot start:\n\n" + "\n".join(problems))
+            return
+        if not self._confirm(self):
+            return
+        st = igt.load_state()
+        if (
+            st is not None
+            and st.status in igt.RESUMABLE
+            and not self._ask(
+                "New iGPU search",
+                "An unfinished iGPU session exists. Start a new search anyway? (The old one is kept as a file.)",
+            )
+        ):
+            return
+        if service:
+            self._via_service(svc.IGPU_START, config=cfg.to_json())
+            return
+        if not self._take_lock():
+            return
+        try:
+            state = igt.new_session(cfg)
+        except (OSError, ValueError) as e:
+            self._release_lock()
+            QMessageBox.warning(self, "iGPU tuning", f"Could not start: {e}")
+            return
+        self._run(state)
+
+    def resume(self) -> None:
+        st = igt.load_state()
+        if self.is_running or st is None or st.status not in igt.RESUMABLE:
+            return
+        service = self._use_service()
+        problems = self._problems(st.config, service)
+        if problems:
+            QMessageBox.warning(self, "iGPU tuning", "iGPU tuning cannot resume:\n\n" + "\n".join(problems))
+            return
+        if service:
+            self._via_service(svc.IGPU_RESUME)
+            return
+        if not self._take_lock():
+            return
+        self._run(st)
+
+    def pause(self) -> None:
+        if self._worker is not None and self._worker.tuner is not None:
+            self._worker.tuner.request_pause()
+        elif self._service_tuning():
+            svc.request_pause()
+
+    def stop(self) -> None:
+        if self._worker is not None and self._worker.tuner is not None:
+            self._worker.tuner.request_stop()
+        elif self._service_tuning():
+            from corecycler.service_install import TunerService
+
+            ok, msg = TunerService().stop()
+            if not ok:
+                QMessageBox.warning(self, "iGPU tuning", msg)
+
+    def force_stop(self) -> None:
+        """Panic and window close: stop and wait until the iGPU is back at 0."""
+        if self._worker is not None and self._worker.isRunning():
+            if self._worker.tuner is not None:
+                self._worker.tuner.request_stop()
+            self._worker.wait(STOP_WAIT_MS)
+
+    def set_resume_from(self) -> None:
+        st = igt.load_state()
+        if st is None or self.is_running:
+            return
+        try:
+            line = igt.edit_resume(st, self.resume_from_spin.value())
+        except ValueError as e:
+            QMessageBox.warning(self, "Resume from", str(e))
+            return
+        if not line:
+            QMessageBox.information(self, "Resume from", "That is the proven value already; nothing changed.")
+            return
+        igt.save_state(st)
+        self._append(line)
+        self.refresh()
+
+    def restore_good(self) -> None:
+        st = igt.load_state()
+        if st is None or self.is_running:
+            return
+        value, source = igt.proven_value(st)
+        if not self._ask(
+            "Restore last known good",
+            f"Set the iGPU Curve Optimizer to {value} ({source})?\n\n"
+            "This is the last proven value; a value that was under test is never used.",
+        ):
+            return
+        ok, text = igt.restore_session_value(st, self._zen_obj())
+        self._append(text)
+        if not ok:
+            QMessageBox.warning(self, "Restore last known good", text)
+        self.refresh()
+
+    def apply_result(self) -> None:
+        st = igt.load_state()
+        if st is None or st.result_value is None or self.is_running:
+            return
+        if not self._ask(
+            "Apply result",
+            f"Set the iGPU Curve Optimizer to the confirmed value {st.result_value} now?\n\n"
+            "It stays until the next reboot; it is not applied at boot.",
+        ):
+            return
+        ok, msg = igt.apply_result(st, self._zen_obj())
+        self._append(f"Apply result: iGPU CO {st.result_value}: {'done' if ok else msg}")
+        if not ok:
+            QMessageBox.warning(self, "Apply result", msg)
+
+    # --- helpers ---
+
+    def _problems(self, cfg: igt.IgpuTuneConfig, service: bool) -> list[str]:
+        problems = self._preflight(cfg, zen=self._zen_obj())
+        if service:  # the service runs as root and reads the kernel log itself
+            problems = [p for p in problems if "kernel log" not in p]
+        return problems
+
+    def _zen_obj(self):
+        if self._zen is None:
+            from corecycler.power.zensmu import ZenSmu
+
+            self._zen = ZenSmu()
+        return self._zen
+
+    def _run(self, state: igt.IgpuState) -> None:
+        try:
+            load_factory, monitor_factory = self._factories(state.config)
+        except RuntimeError as e:
+            self._release_lock()
+            QMessageBox.warning(self, "iGPU tuning", str(e))
+            return
+        worker = IgpuWorker(self)
+        worker.tuner = igt.IgpuTuner(
+            state,
+            zen=self._zen_obj(),
+            load_factory=load_factory,
+            monitor_factory=monitor_factory,
+            on_log=worker.log_line.emit,
+            **self._tuner_kw,
+        )
+        worker.log_line.connect(self._append)
+        worker.finished.connect(self._on_finished)
+        self._worker = worker
+        worker.start()
+        self.running_changed.emit(True)
+        self.refresh()
+
+    def _on_finished(self) -> None:
+        self._release_lock()
+        self._worker = None
+        self.running_changed.emit(False)
+        self.refresh()
+
+    def _via_service(self, action: str, **fields) -> None:
+        from corecycler.service_install import TunerService, current_spec
+
+        if svc.service_running():
+            QMessageBox.warning(self, "iGPU tuning", "The background service is already tuning.")
+            return
+        try:
+            svc.write_request(action, **fields)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "iGPU tuning", f"Could not hand the session to the service: {e}")
+            return
+        ok, msg = TunerService().start(current_spec())
+        if not ok:
+            svc.clear_request()
+            QMessageBox.warning(self, "iGPU tuning", f"The background service did not start: {msg}")
+            return
+        self._append("Handed to the background service")
+        self.running_changed.emit(True)
+
+    def _take_lock(self) -> bool:
+        if self._lock is not None:
+            return True
+        self._lock = svc.acquire_tuner_lock()
+        if self._lock is None:
+            QMessageBox.warning(
+                self,
+                "Session Active",
+                "Another tuner is running (CPU tuning, the background service or a headless run). "
+                "Pause or stop it first.",
+            )
+            return False
+        return True
+
+    def _release_lock(self) -> None:
+        if self._lock is not None:
+            self._lock.unlock()
+            self._lock = None
+
+    def _append(self, line: str) -> None:
+        self.log_view.appendPlainText(line)
+
+    def _ask_box(self, title: str, text: str) -> bool:
+        reply = QMessageBox.question(
+            self,
+            title,
+            text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+
+def _service_wanted() -> bool:
+    from corecycler.config.settings import load_settings
+
+    return load_settings().auto_resume_service
+
+
+def _spin(lo: int, hi: int, value: int, tip: str) -> QSpinBox:
+    s = QSpinBox()
+    s.setRange(lo, hi)
+    s.setValue(value)
+    s.setToolTip(tip)
+    return s
+
+
+def _dspin(lo: float, hi: float, value: float, suffix: str, tip: str) -> QDoubleSpinBox:
+    s = QDoubleSpinBox()
+    s.setRange(lo, hi)
+    s.setDecimals(1)
+    s.setValue(value)
+    s.setSuffix(suffix)
+    s.setToolTip(tip)
+    return s
+
+
+def _button(text: str, tip: str, row: QHBoxLayout) -> QPushButton:
+    b = QPushButton(text)
+    b.setToolTip(tip)
+    b.setAccessibleDescription(tip)
+    row.addWidget(b)
+    return b

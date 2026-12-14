@@ -145,7 +145,8 @@ class TestWorkerBridge:
 
 class TestConstruction:
     def test_the_window_wires_every_tab(self, window):
-        assert window._tabs.count() == 8
+        assert window._tabs.count() == 9
+        assert window._tabs.tabText(window._tabs.indexOf(window._igpu_tab)) == "iGPU Tuning"
         assert window._history_db is not None
         assert window._topology.model_name == "Test 8C X3D"
         assert window._start_btn.isEnabled()
@@ -179,7 +180,7 @@ class TestConstruction:
 
         win = _build(monkeypatch, tmp_path, db_factory=_boom)
         assert win._history_db is None
-        assert win._tabs.count() == 8
+        assert win._tabs.count() == 9
 
     def test_history_recording_can_be_switched_off(self, monkeypatch, tmp_path, db):
         win = _build(monkeypatch, tmp_path, db=db, settings=_settings(tmp_path, record_history=False))
