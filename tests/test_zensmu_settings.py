@@ -259,7 +259,7 @@ def app():
     return qt.QApplication.instance() or qt.QApplication([])
 
 
-def _tab(app, caps, zen=None, shadow=None, igpu_clock=None):
+def _tab(app, caps, zen=None, shadow=None, igpu_clock=None, igpu_boot=None):
     from corecycler.gui.zensmu_tab import ZenSmuTab
     from corecycler.power.zensmu import ZenInfo
 
@@ -270,7 +270,7 @@ def _tab(app, caps, zen=None, shadow=None, igpu_clock=None):
     zen.persist_status.return_value = None
     zen.profile_list.return_value = []
     with patch("corecycler.gui.zensmu_tab.threading.Thread"):
-        tab = ZenSmuTab(zen, capabilities=caps, shadow_provider=shadow, igpu_clock=igpu_clock)
+        tab = ZenSmuTab(zen, capabilities=caps, shadow_provider=shadow, igpu_clock=igpu_clock, igpu_boot=igpu_boot)
     tab._set_co_bounds(ZenInfo(caps=caps, physical_cores=4, co_soft_min=-35))
     return tab, zen
 
@@ -462,3 +462,92 @@ def test_igpu_clock_controls_follow_card(app, tmp_path):
     tab._show_igpu_clock(tab._igpu_clock.read())
     assert tab._igpu_clk_btn.isEnabled() and tab._igpu_clk.maximum() == 2900
     assert "now 1200 MHz" in tab._igpu_clk_lbl.text()
+
+
+def _boot_tab(app, tmp_path, enabled=False, mhz=None):
+    from corecycler.power.igpu_boot import BootStatus, IgpuBoot
+    from corecycler.power.igpu_clock import IgpuClock
+    from tests.test_igpu_clock import make
+
+    make(tmp_path)
+    boot = MagicMock(spec=IgpuBoot)
+    boot.enable.return_value = (True, "ok")
+    boot.disable.return_value = (True, "off")
+    clock = IgpuClock(tmp_path)
+    tab, _ = _tab(app, frozenset(), igpu_clock=clock, igpu_boot=boot)
+    tab._show_igpu_boot(BootStatus(enabled, mhz, 5))
+    tab._show_igpu_clock(clock.read())
+    return tab, boot, clock
+
+
+_YES = "corecycler.gui.zensmu_tab.QMessageBox.question"
+
+
+def test_igpu_boot_checkbox_reflects_status_and_enables(app, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    tab, boot, _ = _boot_tab(app, tmp_path)
+    assert not tab._igpu_boot_chk.isChecked()
+    tab._igpu_clk.setValue(2400)
+    tab._igpu_keep.setValue(3)
+    with patch(_YES, return_value=QMessageBox.StandardButton.No) as q:
+        tab._igpu_boot_chk.setChecked(True)
+    assert "2400 MHz" in q.call_args.args[2] and "/etc/corecycler/igpu-clock.conf" in q.call_args.args[2]
+    boot.enable.assert_not_called()
+    assert not tab._igpu_boot_chk.isChecked()
+    with patch(_YES, return_value=QMessageBox.StandardButton.Yes):
+        tab._igpu_boot_chk.setChecked(True)
+    boot.enable.assert_called_once_with(2400, 3)
+    assert tab._igpu_boot_chk.isChecked() and "at startup: 2400 MHz" in tab._igpu_clk_lbl.text()
+
+
+def test_igpu_boot_untick_disables(app, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    tab, boot, _ = _boot_tab(app, tmp_path, True, 2400)
+    assert tab._igpu_boot_chk.isChecked()
+    with patch(_YES, return_value=QMessageBox.StandardButton.Yes):
+        tab._igpu_boot_chk.setChecked(False)
+    boot.disable.assert_called_once()
+    assert "at startup" not in tab._igpu_clk_lbl.text()
+
+
+def test_igpu_reset_offers_to_turn_off_startup(app, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    tab, boot, _ = _boot_tab(app, tmp_path, True, 2400)
+    with patch(_YES, return_value=QMessageBox.StandardButton.Yes):
+        tab._reset_igpu_clock()
+    boot.disable.assert_called_once()
+    assert not tab._igpu_boot_chk.isChecked()
+
+
+def test_igpu_apply_offers_to_update_startup(app, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    tab, boot, _ = _boot_tab(app, tmp_path, True, 2400)
+    tab._igpu_clk.setValue(2000)
+    with patch(_YES, return_value=QMessageBox.StandardButton.Yes):
+        tab._apply_igpu_clock()
+    boot.enable.assert_called_once_with(2000, 5)
+
+
+def test_igpu_drift_is_reapplied_in_app(app, tmp_path):
+    tab, _, clock = _boot_tab(app, tmp_path, True, 2400)  # card is auto at 2900
+    tab._show_igpu_clock(clock.read(), heal=True)
+    assert "drifted to 2900 MHz - re-applied" in tab._igpu_clk_lbl.text()
+    assert (tmp_path / "card1/device/power_dpm_force_performance_level").read_text().strip() == "manual"
+
+
+def test_igpu_no_heal_after_user_override(app, tmp_path):
+    tab, _, clock = _boot_tab(app, tmp_path, True, 2400)
+    tab._drift_off = True
+    tab._show_igpu_clock(clock.read(), heal=True)
+    assert "drifted" not in tab._igpu_clk_lbl.text()
+    assert (tmp_path / "card1/device/power_dpm_force_performance_level").read_text().strip() == "auto"
+
+
+def test_igpu_no_heal_when_not_enabled(app, tmp_path):
+    tab, _, clock = _boot_tab(app, tmp_path)
+    tab._show_igpu_clock(clock.read(), heal=True)
+    assert "drifted" not in tab._igpu_clk_lbl.text()

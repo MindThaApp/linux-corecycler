@@ -8,6 +8,7 @@ dialog, and only then runs the real command.
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
 from corecycler.config.paths import user_home
 from corecycler.config.settings import load_settings
 from corecycler.gui.style import theme
+from corecycler.power.igpu_boot import BootStatus, IgpuBoot
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.zensmu import (
     APU_MODES,
@@ -60,6 +62,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _RESET_NOTE = "Limits reset on reboot unless saved under Persistence."
+log = logging.getLogger(__name__)
+
 _IGPU_WARNING = "iGPU undervolt can freeze the GPU and end your desktop session; it caused a crash on this machine."
 _BOOT_NOTE = (
     "This applies at every boot. If the tune crashes during boot, zensmu's boot-loop crash guard "
@@ -159,9 +163,13 @@ class ZenSmuTab(QWidget):
         capabilities: frozenset[str] | None = None,
         shadow_provider: Callable[[], dict[int, int]] | None = None,
         igpu_clock: IgpuClock | None = None,
+        igpu_boot: IgpuBoot | None = None,
     ) -> None:
         super().__init__()
         self._igpu_clock = igpu_clock or IgpuClock()
+        self._igpu_boot = igpu_boot or IgpuBoot()
+        self._boot = BootStatus(False, None, 5)
+        self._drift_off = False  # the user chose a value that differs from the startup one
         self._zen = zen or ZenSmu()
         self._shadow = shadow_provider
         self._polling = False
@@ -345,33 +353,122 @@ class ZenSmuTab(QWidget):
         )
         row.addStretch()
         v.addLayout(row)
+        brow = QHBoxLayout()
+        self._igpu_boot_chk = QCheckBox("Apply at startup")
+        self._igpu_boot_chk.setToolTip(
+            "Apply the iGPU clock cap at every boot and after sleep. Writes /etc/corecycler/igpu-clock.conf "
+            "and a systemd service."
+        )
+        self._igpu_boot_chk.toggled.connect(self._toggle_igpu_boot)
+        brow.addWidget(self._igpu_boot_chk)
+        self._igpu_keep = QSpinBox()
+        self._igpu_keep.setRange(0, 1440)
+        self._igpu_keep.setValue(5)
+        self._igpu_keep.setPrefix("Keep applied, check every ")
+        self._igpu_keep.setSuffix(" min")
+        self._igpu_keep.setSpecialValueText("Keep applied: off")
+        self._igpu_keep.setToolTip(
+            "Re-check the iGPU clock this often and re-apply the cap only if something reset it. "
+            "0 turns the check off. Used when startup apply is turned on or updated."
+        )
+        brow.addWidget(self._igpu_keep)
+        brow.addStretch()
+        v.addLayout(brow)
         self._igpu_clk_ready = False
         self._show_igpu_clock(self._igpu_clock.read())
 
-    def _show_igpu_clock(self, st: IgpuClockState | None) -> None:
+    def _show_igpu_clock(self, st: IgpuClockState | None, heal: bool = False) -> None:
         ok = st is not None
         self._groups["igpu_clock"].setToolTip("" if ok else "No amdgpu iGPU with overdrive support found.")
-        for w in (self._igpu_clk, self._igpu_clk_btn, self._igpu_clk_reset):
+        for w in (self._igpu_clk, self._igpu_clk_btn, self._igpu_clk_reset, self._igpu_boot_chk, self._igpu_keep):
             w.setEnabled(ok)
         if st is None:
             self._igpu_clk_lbl.setText("iGPU max clock: not available (no supported iGPU)")
             return
+        note = ""
+        want = self._boot.mhz
+        drifted = st.level != "manual" or st.od_max != want
+        if heal and self._boot.enabled and want is not None and not self._drift_off and drifted:
+            was = st.od_max
+            done, msg = self._igpu_clock.set_max(want)
+            log.warning("iGPU clock drifted (mode %s, %s MHz): %s", st.level, was, msg)
+            if done:
+                note = f" | drifted to {was} MHz - re-applied"
+                st = self._igpu_clock.read() or st
+            else:
+                note = f" | drifted to {was} MHz - re-apply failed"
         self._igpu_clk.setRange(max(st.range_min, st.od_min), st.range_max)
         if not self._igpu_clk_ready:
             self._igpu_clk_ready = True
             self._igpu_clk.setValue(st.od_max)
         now = f"{st.current_mhz} MHz" if st.current_mhz is not None else "unknown"
         mode = "auto" if st.level == "auto" else st.level
+        boot = f" | at startup: {want} MHz" if self._boot.enabled and want is not None else ""
         self._igpu_clk_lbl.setText(
-            f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode})"
+            f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode}){boot}{note}"
         )
+
+    def _show_igpu_boot(self, boot: BootStatus | None) -> None:
+        if boot is None:
+            return
+        self._boot = boot
+        self._revert_boot_chk(boot.enabled)
+        if boot.enabled:
+            self._igpu_keep.setValue(boot.check_minutes)
+
+    def _toggle_igpu_boot(self, checked: bool) -> None:
+        if checked:
+            mhz, keep = self._igpu_clk.value(), self._igpu_keep.value()
+            text = (
+                f"Applies a {mhz} MHz iGPU cap at every boot and after sleep. "
+                "Writes /etc/corecycler/igpu-clock.conf and a systemd service."
+            )
+            if QMessageBox.question(self, "Apply iGPU clock at startup", text) != QMessageBox.StandardButton.Yes:
+                self._revert_boot_chk(False)
+                return
+            ok, msg = self._igpu_boot.enable(mhz, keep)
+            self._say(msg)
+            self._boot = BootStatus(ok, mhz if ok else None, keep)
+            self._drift_off = False
+            self._revert_boot_chk(ok)
+        else:
+            text = "Stop applying the iGPU clock cap at startup?\n\nRemoves the CoreCycler startup service files."
+            if QMessageBox.question(self, "Turn off startup apply", text) != QMessageBox.StandardButton.Yes:
+                self._revert_boot_chk(True)
+                return
+            ok, msg = self._igpu_boot.disable()
+            self._say(msg)
+            if ok:
+                self._boot = BootStatus(False, None, 5)
+            self._revert_boot_chk(self._boot.enabled)
+        self._show_igpu_clock(self._igpu_clock.read())
+
+    def _revert_boot_chk(self, value: bool) -> None:
+        self._igpu_boot_chk.blockSignals(True)
+        self._igpu_boot_chk.setChecked(value)
+        self._igpu_boot_chk.blockSignals(False)
 
     def _apply_igpu_clock(self) -> None:
         mhz = self._igpu_clk.value()
         text = f"Set the iGPU maximum clock to {mhz} MHz?\n\nThis resets on reboot. Idle down-clocking still works."
         if QMessageBox.question(self, "Apply iGPU clock", text) != QMessageBox.StandardButton.Yes:
             return
-        self._say(self._igpu_clock.set_max(mhz)[1])
+        done, msg = self._igpu_clock.set_max(mhz)
+        self._say(msg)
+        if done and self._boot.enabled:
+            keep = self._igpu_keep.value()
+            if mhz == self._boot.mhz and keep == self._boot.check_minutes:
+                self._drift_off = False
+            else:
+                ask = f"Also update the startup value to {mhz} MHz (check every {keep} min)?"
+                if QMessageBox.question(self, "Update startup value", ask) == QMessageBox.StandardButton.Yes:
+                    ok, m = self._igpu_boot.enable(mhz, keep)
+                    self._say(m)
+                    if ok:
+                        self._boot = BootStatus(True, mhz, keep)
+                    self._drift_off = not ok
+                else:
+                    self._drift_off = True
         self._show_igpu_clock(self._igpu_clock.read())
 
     def _reset_igpu_clock(self) -> None:
@@ -379,6 +476,17 @@ class ZenSmuTab(QWidget):
         if QMessageBox.question(self, "Reset iGPU clock", text) != QMessageBox.StandardButton.Yes:
             return
         self._say(self._igpu_clock.reset()[1])
+        if self._boot.enabled:
+            ask = "Also turn off applying the iGPU clock at startup?"
+            if QMessageBox.question(self, "Turn off startup apply", ask) == QMessageBox.StandardButton.Yes:
+                ok, m = self._igpu_boot.disable()
+                self._say(m)
+                if ok:
+                    self._boot = BootStatus(False, None, 5)
+                    self._revert_boot_chk(False)
+                self._drift_off = not ok
+            else:
+                self._drift_off = True
         self._igpu_clk_ready = False
         self._show_igpu_clock(self._igpu_clock.read())
 
@@ -600,6 +708,7 @@ class ZenSmuTab(QWidget):
                 "persist": self._zen.persist_status(),
                 "profiles": self._zen.profile_list(self._profile_dir),
                 "igpu_clock": self._igpu_clock.read(),
+                "igpu_boot": self._igpu_boot.status(),
             }
             with contextlib.suppress(RuntimeError):
                 self._slow.emit(data)
@@ -629,7 +738,8 @@ class ZenSmuTab(QWidget):
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
-        self._show_igpu_clock(data.get("igpu_clock"))
+        self._show_igpu_boot(data.get("igpu_boot"))
+        self._show_igpu_clock(data.get("igpu_clock"), heal=True)
         pbo: PboInfo | None = data.get("pbo")
         self._pbo_view.setText(_describe_pbo(pbo))
         if pbo is not None and not self._pbo_prefilled:

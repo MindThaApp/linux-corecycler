@@ -108,7 +108,10 @@ unsupported ones stay greyed out with a note.
   warning: an iGPU undervolt can freeze the GPU and end the desktop session.
 - **iGPU clock**: shows and sets the iGPU maximum clock through the amdgpu overdrive files
   (needs root; resets on reboot; idle down-clocking still works). "Reset to automatic" restores
-  the default. Disabled when no supported iGPU is found.
+  the default. Disabled when no supported iGPU is found. "Apply at startup" (asks first) writes
+  `/etc/corecycler/igpu-clock.conf` and systemd units so the cap is applied at boot and after
+  sleep; "Keep applied" adds a timer that re-checks every N minutes and only writes when
+  something has reset the clock (0 turns it off). Unticking removes the files CoreCycler wrote.
 - **Curve Shaper**: Zen 5 only, per tier and temperature band, plus reset.
 - **Profiles**: list, validate, diff and apply profiles in
   `~/.config/corecycler/zensmu-profiles`; "Save current" captures live state, and "Save
