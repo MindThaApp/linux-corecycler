@@ -7,6 +7,8 @@ import json
 import logging
 from dataclasses import asdict, dataclass
 
+from corecycler.engine.sequence import MIX_WORKLOAD_IDS
+
 
 def _json_value_ok(default: object, value: object) -> bool:
     """True when a JSON-decoded value is type-compatible with a config field's
@@ -67,11 +69,15 @@ class TunerConfig:
     # stress-ng methods, y-cruncher; tools that are not installed are skipped).
     workload_mix: bool = False
     mix_segment_seconds: int = 20
+    # Which rotation members run (ids from engine.sequence.MIX_WORKLOAD_IDS).
+    mix_workloads: list[str] = dataclasses.field(default_factory=lambda: list(MIX_WORKLOAD_IDS))
 
     # Clock-speed steps: the confirm slot is split across these percentages of
     # the core's maximum clock (scaling_max_freq cap, restored after each step).
     # Empty = off. Typical: [100, 80, 60, 40].
     frequency_steps: list[int] = dataclasses.field(default_factory=list)
+    # Seconds each clock step runs; 0 = split confirm_duration_seconds across the steps.
+    frequency_step_seconds: int = 0
 
     # Clock stretch detection
     stretch_threshold_pct: float = 3.0  # treat as failure if stretch > this % during test
@@ -238,12 +244,16 @@ class TunerConfig:
                 errors.append(f"hardening_tiers[{i}] profile must be sustained or spectrum")
         if not 10 <= self.mix_segment_seconds <= 300:
             errors.append("mix_segment_seconds must be 10-300")
+        if not self.mix_workloads or not all(w in MIX_WORKLOAD_IDS for w in self.mix_workloads):
+            errors.append("mix_workloads must name at least one known workload")
+        if self.frequency_step_seconds != 0 and not 10 <= self.frequency_step_seconds <= 3600:
+            errors.append("frequency_step_seconds must be 0 or 10-3600")
         steps = self.frequency_steps
         if not all(isinstance(p, int) and not isinstance(p, bool) and 10 <= p <= 100 for p in steps):
             errors.append("frequency_steps must be whole percentages 10-100")
         elif len(steps) > 8:
             errors.append("frequency_steps allows at most 8 steps")
-        elif steps and self.confirm_duration_seconds / len(steps) < 10:
+        elif steps and not self.frequency_step_seconds and self.confirm_duration_seconds / len(steps) < 10:
             errors.append("confirm_duration_seconds is too short for frequency_steps (needs >= 10 s per step)")
         if not 60 <= self.max_temperature_c <= 110:
             errors.append(f"max_temperature_c must be 60-110, got {self.max_temperature_c}")

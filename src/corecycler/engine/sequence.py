@@ -25,6 +25,20 @@ MIN_SEGMENT_SECONDS = 10.0
 # rotation: three CPU methods plus the cache-heavy L1-cache stressor.
 STRESS_NG_METHODS: tuple[str, ...] = ("matrixprod", "fft", "int64", "l1cache")
 
+# Selectable rotation members, in rotation order (TunerConfig.mix_workloads).
+MIX_WORKLOAD_IDS: tuple[str, ...] = (
+    "mprime-sse",
+    "mprime-avx2",
+    *(f"stress-ng-{m}" for m in STRESS_NG_METHODS),
+    "y-cruncher",
+)
+
+# The tool (backend registry name) each selectable id needs.
+MIX_WORKLOAD_TOOL: dict[str, str] = {
+    i: ("mprime" if i.startswith("mprime") else "stress-ng" if i.startswith("stress-ng") else i)
+    for i in MIX_WORKLOAD_IDS
+}
+
 # The rotation, in order, for display.
 MIX_ROTATION: tuple[str, ...] = (
     "mprime SSE small FFT",
@@ -54,24 +68,31 @@ class Segment:
         return self.workload.label
 
 
-def mix_entries(resolve: Callable[[str], StressBackend | None]) -> list[tuple[Workload, ...]]:
+def mix_entries(
+    resolve: Callable[[str], StressBackend | None], selected: Sequence[str] | None = None
+) -> list[tuple[Workload, ...]]:
     """The mixed-workload rotation, restricted to installed tools.
 
     ``resolve`` returns a ready backend by registry name, or None when the
     tool is not available. Each entry holds the variants used in turn each
-    time that entry comes up.
+    time that entry comes up. ``selected`` limits the rotation to those
+    MIX_WORKLOAD_IDS (None = all), keeping the rotation order.
     """
+    chosen = set(MIX_WORKLOAD_IDS if selected is None else selected)
     entries: list[tuple[Workload, ...]] = []
     mprime = resolve("mprime")
     if mprime is not None:
         for mode in (StressMode.SSE, StressMode.AVX2):
+            if f"mprime-{mode.name.lower()}" not in chosen:
+                continue
             cfg = StressConfig(mode=mode, fft_preset=FFTPreset.SMALL)
             entries.append((Workload(f"mprime {mode.name} small FFT", mprime, cfg),))
     stress_ng = resolve("stress-ng")
-    if stress_ng is not None:
-        entries.append(tuple(Workload(f"stress-ng {m}", stress_ng, StressConfig(method=m)) for m in STRESS_NG_METHODS))
+    methods = [m for m in STRESS_NG_METHODS if f"stress-ng-{m}" in chosen]
+    if stress_ng is not None and methods:
+        entries.append(tuple(Workload(f"stress-ng {m}", stress_ng, StressConfig(method=m)) for m in methods))
     ycruncher = resolve("y-cruncher")
-    if ycruncher is not None:
+    if ycruncher is not None and "y-cruncher" in chosen:
         entries.append((Workload("y-cruncher", ycruncher, StressConfig(mode=StressMode.SSE)),))
     return entries
 

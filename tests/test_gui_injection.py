@@ -125,7 +125,7 @@ class TestTunerConfigPanel:
         assert out.workload_mix is True
         assert out.frequency_steps == [100, 80, 60, 40]
         assert "y-cruncher" in tab._workload_mix_check.toolTip()
-        assert "100/80/60/40" in tab._freq_steps_check.toolTip()
+        assert "100, 90, 75, 50, 30" in tab._freq_steps_edit.toolTip()
 
     @settings(deadline=None)
     @given(

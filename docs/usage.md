@@ -254,7 +254,9 @@ NOT_STARTED -> COARSE_SEARCH -> FINE_SEARCH -> SETTLED -> CONFIRMING -> CONFIRME
 | Inherit Current CO | false | true/false | Read current SMU offsets as starting points |
 | Mixed Workload | false | true/false | Rotate search and confirm slots through several workloads (see below) |
 | Mix Segment Seconds | 20 | 10-300 | Longest segment of a mixed slot (`mix_segment_seconds`) |
-| Test at Lower Clock Speeds | off | 10-100 % steps | Split confirm across clock caps, e.g. `[100, 80, 60, 40]` (`frequency_steps`) |
+| Mix Workloads | all | ids | Which rotation members run: `mprime-sse`, `mprime-avx2`, `stress-ng-matrixprod`, `stress-ng-fft`, `stress-ng-int64`, `stress-ng-l1cache`, `y-cruncher` (`mix_workloads`) |
+| Test at Lower Clock Speeds | off | 10-100 % steps | Run confirm at clock caps, any list such as `[100, 80, 60, 40]` or `[100, 90, 75, 50, 30]` (`frequency_steps`) |
+| Time per Clock Step | 0 | 0, 10-3600 s | Seconds each step runs; 0 splits the confirm duration across the steps (`frequency_step_seconds`) |
 
 Abort on Consecutive Failures, Resume Crash Quarantine Threshold and Allow Missing
 Thermal Sensor are not in the panel: set them in the JSON that `corecycler tune
@@ -286,7 +288,8 @@ multi-core validation keep their own workloads.
 
 Some marginal offsets only fail at lower clocks. With **Test at lower clock speeds**
 on (`"frequency_steps": [100, 80, 60, 40]`), each confirm slot is split equally
-across those steps. For a step below 100 % the core's logical CPUs get
+across those steps, or, with `frequency_step_seconds` set, each step runs that long
+(the confirm then takes steps x seconds). The Timing box shows a rough run-time estimate. For a step below 100 % the core's logical CPUs get
 `scaling_max_freq` capped to that share of `cpuinfo_max_freq` (never below
 `cpuinfo_min_freq` or the current `scaling_min_freq`). A failure at any step fails the
 confirm (the usual back-off follows) and names the step, e.g.

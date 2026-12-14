@@ -18,10 +18,12 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -35,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from corecycler.engine.backends.base import FFTPreset, StressMode
-from corecycler.engine.sequence import MIX_ROTATION
+from corecycler.engine.sequence import MIX_ROTATION, MIX_WORKLOAD_IDS, MIX_WORKLOAD_TOOL
 from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_label, theme
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.history.db import RESUMABLE_STATUSES
@@ -43,6 +45,7 @@ from corecycler.history.timefmt import format_local
 from corecycler.tuner import persistence as tp
 from corecycler.tuner.config import DEFAULT_FREQUENCY_STEPS, TunerConfig
 from corecycler.tuner.engine import TunerEngine
+from corecycler.tuner.estimate import confirm_seconds, estimate_seconds, format_estimate
 from corecycler.tuner.state import TunerPhase
 
 if TYPE_CHECKING:
@@ -56,6 +59,37 @@ log = logging.getLogger(__name__)
 _PHASE_TO_GRID = PHASE_TO_GRID
 
 ACTIVE_STATUSES = ("running", "validating", "hunting")
+
+
+def parse_clock_steps(text: str) -> list[int]:
+    """Clock steps from "100, 80, 60": de-duplicated, order kept. A bad token yields [0],
+    which TunerConfig.validate() rejects, so the start is refused with a clear message."""
+    steps: list[int] = []
+    for tok in text.replace(";", ",").replace(" ", ",").split(","):
+        if not tok:
+            continue
+        try:
+            pct = int(tok)
+        except ValueError:
+            return [0]
+        if pct not in steps:
+            steps.append(pct)
+    return steps or [0]
+
+
+def _mix_label(wid: str) -> str:
+    if wid.startswith("mprime-"):
+        return f"mprime {wid[7:].upper()} small FFT"
+    return wid.replace("-", " ", 1) if wid.startswith("stress-ng-") else wid
+
+
+def _tool_installed(tool: str) -> bool:
+    from corecycler.engine.backends import get_backend
+
+    try:
+        return get_backend(tool).is_available()
+    except KeyError:
+        return False
 
 
 class TunerTab(QWidget):
@@ -384,14 +418,62 @@ class TunerTab(QWidget):
         )
         stress_layout.addRow("", self._workload_mix_check)
 
-        steps = "/".join(str(p) for p in DEFAULT_FREQUENCY_STEPS)
+        self._mix_seg_spin = QSpinBox()
+        self._mix_seg_spin.setRange(10, 300)
+        self._mix_seg_spin.setValue(20)
+        self._mix_seg_spin.setSuffix("s")
+        self._mix_seg_spin.setToolTip(
+            "Longest segment of a mixed slot, in seconds. Shorter when that lets every\n"
+            "selected workload run once in a short slot (never under 10 s)."
+        )
+        stress_layout.addRow("Segment length:", self._mix_seg_spin)
+
+        self._mix_checks: dict[str, QCheckBox] = {}
+        mix_box = QWidget()
+        mix_grid = QGridLayout(mix_box)
+        mix_grid.setContentsMargins(0, 0, 0, 0)
+        for i, wid in enumerate(MIX_WORKLOAD_IDS):
+            box = QCheckBox(_mix_label(wid))
+            box.setChecked(True)
+            if _tool_installed(MIX_WORKLOAD_TOOL[wid]):
+                box.setToolTip("Include this workload in the mixed rotation.")
+            else:
+                box.setEnabled(False)
+                box.setToolTip("not installed")
+            self._mix_checks[wid] = box
+            mix_grid.addWidget(box, i // 2, i % 2)
+        stress_layout.addRow("Workloads:", mix_box)
+        self._mix_box = mix_box
+
+        steps = ", ".join(str(p) for p in DEFAULT_FREQUENCY_STEPS)
         self._freq_steps_check = QCheckBox("Test at lower clock speeds")
         self._freq_steps_check.setToolTip(
-            f"Split each confirm test across {steps} % of the core's maximum clock\n"
+            "Run each confirm test at several fractions of the core's maximum clock\n"
             "(scaling_max_freq cap, always restored afterwards). Some instability\n"
             "only shows at lower clocks. Runs uncapped if the clock limit cannot be set."
         )
         stress_layout.addRow("", self._freq_steps_check)
+
+        self._freq_steps_edit = QLineEdit(steps)
+        self._freq_steps_edit.setToolTip(
+            "Clock steps in % of the maximum clock: whole numbers 10-100, at most 8.\n"
+            'Enter any list, such as "100, 90, 75, 50, 30". Duplicates are dropped.'
+        )
+        stress_layout.addRow("Clock steps:", self._freq_steps_edit)
+
+        self._freq_step_secs_spin = QSpinBox()
+        self._freq_step_secs_spin.setRange(0, 3600)
+        self._freq_step_secs_spin.setSpecialValueText("Split confirm time")
+        self._freq_step_secs_spin.setSuffix("s")
+        self._freq_step_secs_spin.setToolTip(
+            "Seconds each clock step runs. When set, the confirm test takes\n"
+            "steps x seconds instead of splitting the confirm duration across the steps.\n"
+            "Allowed: Split confirm time (0) or 10-3600 s."
+        )
+        stress_layout.addRow("Time per clock step:", self._freq_step_secs_spin)
+
+        self._confirm_info = QLabel()
+        stress_layout.addRow("", self._confirm_info)
 
         right_col.addWidget(stress_group)
 
@@ -422,7 +504,34 @@ class TunerTab(QWidget):
         self._validate_dur_spin.setToolTip("Seconds per test during multi-core validation stages")
         timing_layout.addRow("Validate duration:", self._validate_dur_spin)
 
+        self._estimate_label = QLabel()
+        self._estimate_label.setToolTip(
+            "Estimate for a typical path: coarse and fine search, one confirm per core,\n"
+            "hardening tiers and one validation pass. Failures and back-offs add time."
+        )
+        timing_layout.addRow(self._estimate_label)
+
         right_col.addWidget(timing_group)
+
+        for w in (
+            self._workload_mix_check,
+            self._freq_steps_check,
+        ):
+            w.toggled.connect(self._refresh_config_ui)
+        for spin in (
+            self._search_dur_spin,
+            self._confirm_dur_spin,
+            self._validate_dur_spin,
+            self._start_offset_spin,
+            self._coarse_step_spin,
+            self._fine_step_spin,
+            self._max_offset_spin,
+            self._freq_step_secs_spin,
+        ):
+            spin.valueChanged.connect(self._refresh_config_ui)
+        self._freq_steps_edit.textChanged.connect(self._refresh_config_ui)
+        self._auto_validate_check.toggled.connect(self._refresh_config_ui)
+        self._refresh_config_ui()
 
         columns.addLayout(right_col)
         parent_layout.addLayout(columns)
@@ -453,8 +562,43 @@ class TunerTab(QWidget):
             stress_mode=self._mode_combo.currentText(),
             fft_preset=self._fft_combo.currentText(),
             workload_mix=self._workload_mix_check.isChecked(),
-            frequency_steps=list(DEFAULT_FREQUENCY_STEPS) if self._freq_steps_check.isChecked() else [],
+            mix_segment_seconds=self._mix_seg_spin.value(),
+            mix_workloads=[w for w, box in self._mix_checks.items() if box.isChecked()],
+            frequency_steps=parse_clock_steps(self._freq_steps_edit.text())
+            if self._freq_steps_check.isChecked()
+            else [],
+            frequency_step_seconds=self._freq_step_secs_spin.value(),
         )
+
+    def _refresh_config_ui(self, *_args) -> None:
+        """Enable the option controls that apply and refresh the time estimate."""
+        mix = self._workload_mix_check.isChecked()
+        clock = self._freq_steps_check.isChecked()
+        self._mix_seg_spin.setEnabled(mix)
+        self._mix_box.setEnabled(mix)
+        self._freq_steps_edit.setEnabled(clock)
+        self._freq_step_secs_spin.setEnabled(clock)
+        cfg = self._get_config()
+        if clock and cfg.frequency_steps and 0 not in cfg.frequency_steps:
+            n = len(cfg.frequency_steps)
+            secs = confirm_seconds(cfg)
+            if cfg.frequency_step_seconds:
+                per = cfg.frequency_step_seconds
+                text = f"Confirm: {n} \u00d7 {self._fmt_secs(per)} = {self._fmt_secs(secs)}"
+            else:
+                text = f"Confirm: {self._fmt_secs(secs)} split into {n} steps"
+            self._confirm_info.setText(text)
+        else:
+            self._confirm_info.setText("")
+        cores = (
+            len(cfg.cores_to_test) if cfg.cores_to_test else (self._topology.physical_cores if self._topology else 0)
+        )
+        per_core, total = estimate_seconds(cfg, cores or 8)
+        self._estimate_label.setText(format_estimate(per_core, total))
+
+    @staticmethod
+    def _fmt_secs(sec: int) -> str:
+        return f"{sec // 60} min" if sec >= 60 and sec % 60 == 0 else f"{sec} s"
 
     def _load_defaults(self) -> None:
         self._apply_config_to_ui(TunerConfig())
@@ -483,6 +627,14 @@ class TunerTab(QWidget):
         self._fft_combo.setCurrentText(cfg.fft_preset)
         self._workload_mix_check.setChecked(cfg.workload_mix)
         self._freq_steps_check.setChecked(bool(cfg.frequency_steps))
+        if cfg.frequency_steps:
+            self._freq_steps_edit.setText(", ".join(str(p) for p in cfg.frequency_steps))
+        else:
+            self._freq_steps_edit.setText(", ".join(str(p) for p in DEFAULT_FREQUENCY_STEPS))
+        self._freq_step_secs_spin.setValue(cfg.frequency_step_seconds)
+        self._mix_seg_spin.setValue(cfg.mix_segment_seconds)
+        for wid, box in self._mix_checks.items():
+            box.setChecked(wid in cfg.mix_workloads)
 
     # ------------------------------------------------------------------
     # Actions

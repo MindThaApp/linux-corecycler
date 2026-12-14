@@ -207,3 +207,26 @@ class TestConfig:
         from corecycler.tuner.config import DEFAULT_FREQUENCY_STEPS
 
         assert TunerConfig(frequency_steps=list(DEFAULT_FREQUENCY_STEPS)).validate() == []
+
+
+class TestStepSeconds:
+    def test_step_seconds_set_each_step_length(self, db, topo_single_ccd, mock_backend, tmp_path):
+        eng = make_engine(db, topo_single_ccd, mock_backend, frequency_steps=[100, 80, 60], frequency_step_seconds=120)
+        eng._freq_cap = FreqCapper(fake_sysfs(tmp_path, (0,)), tmp_path / "caps.json")
+        plan = eng._slot_plan(0, 300, te.Workload("x", mock_backend, None), mixed=False, freq_steps=[100, 80, 60])
+        assert [(s.freq_pct, s.seconds) for s in plan] == [(100, 120), (80, 120), (60, 120)]
+
+    def test_zero_keeps_the_split(self, db, topo_single_ccd, mock_backend, tmp_path):
+        eng = make_engine(db, topo_single_ccd, mock_backend, frequency_steps=[100, 60])
+        eng._freq_cap = FreqCapper(fake_sysfs(tmp_path, (0,)), tmp_path / "caps.json")
+        plan = eng._slot_plan(0, 300, te.Workload("x", mock_backend, None), mixed=False, freq_steps=[100, 60])
+        assert [s.seconds for s in plan] == [150, 150]
+
+    def test_selected_workloads_filter_the_rotation(self, db, topo_single_ccd, mock_backend):
+        eng = make_engine(
+            db, topo_single_ccd, mock_backend, workload_mix=True, mix_workloads=["y-cruncher", "mprime-avx2"]
+        )
+        with patch.object(eng, "_mix_backend", return_value=mock_backend):
+            plan = eng._slot_plan(0, 60, te.Workload("x", mock_backend, None), mixed=True, freq_steps=[])
+        assert {s.label for s in plan} == {"mprime AVX2 small FFT", "y-cruncher"}
+        assert plan[0].label == "mprime AVX2 small FFT"

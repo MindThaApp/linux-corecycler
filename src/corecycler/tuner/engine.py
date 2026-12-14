@@ -2539,7 +2539,7 @@ class TunerEngine(QObject):
         self, core_id: int, duration: int, primary: Workload, *, mixed: bool, freq_steps: list[int]
     ) -> list | None:
         """Segments for one slot, or None when the slot is a plain sustained run."""
-        entries = mix_entries(self._mix_backend) if mixed else []
+        entries = mix_entries(self._mix_backend, self._config.mix_workloads) if mixed else []
         if mixed and not entries:
             self.log_message.emit("Mixed workload: no rotation tool is installed, running the configured workload.")
         steps = list(freq_steps)
@@ -2553,6 +2553,8 @@ class TunerEngine(QObject):
                 steps = []
         if not entries and all(pct >= 100 for pct in steps):
             return None
+        if steps and self._config.frequency_step_seconds:
+            duration = len(steps) * self._config.frequency_step_seconds
         plan = build_plan(
             duration,
             entries or [(primary,)],
