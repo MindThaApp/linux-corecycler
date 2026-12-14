@@ -457,3 +457,13 @@ at once).
 reduce that core's CO (make it less negative). **Computation errors** are the most common
 CO-tuning failure. **Idle instability** is caught by the idle test phase and is a failure
 mode sustained-load tests miss entirely.
+
+## Workload profiles (ZenSMU tab)
+
+The top of the ZenSMU tab holds workload profiles: a named bundle of a tuned CPU result, an iGPU result, a CPU Fmax, an iGPU clock cap (or automatic), power limits and mode.
+
+- **Tuning results** lists every tested setup the tuner saved (named "CPU @ <clock> MHz (<date>)") plus iGPU results and a built-in "Stock" for each. Rename and Hide only change a label in `~/.local/share/corecycler/profiles/results.json`; the tested data is never touched.
+- **Profiles** live in `~/.local/share/corecycler/profiles/workloads.json`. Six editable presets are created on first run (they start on Stock results until you pick tuned ones). Names are unique, and saving a profile never replaces a different one.
+- A profile is **Proven** when its Fmax and iGPU cap stay within the clocks its chosen results were proven at (Stock is always fine; an automatic iGPU clock counts as the card maximum). Otherwise it is **Unproven**; hover the badge for the reasons.
+- **Apply** shows the planned steps and asks first. Lowering clocks applies power limits and clocks first and the core offsets last. Raising clocks applies the offsets first, then the clocks and limits, so deep offsets never meet a higher clock. If any step fails, the app rolls back. Unproven profiles need an extra "Apply anyway" confirmation, and nothing can be applied while a tuning session is running.
+- **Auto-switch** (off by default) applies a profile when a listed program starts or stops. Rules match a process name or command line (case-insensitive substring or `*` glob; separate alternatives with `|`). A change must hold for two checks (about 6 seconds) before it is applied. It never switches while tuning and never applies an Unproven profile.

@@ -164,8 +164,10 @@ class ZenSmuTab(QWidget):
         shadow_provider: Callable[[], dict[int, int]] | None = None,
         igpu_clock: IgpuClock | None = None,
         igpu_boot: IgpuBoot | None = None,
+        is_tuning: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
+        self._is_tuning = is_tuning
         self._igpu_clock = igpu_clock or IgpuClock()
         self._igpu_boot = igpu_boot or IgpuBoot()
         self._boot = BootStatus(False, None, 5)
@@ -228,6 +230,7 @@ class ZenSmuTab(QWidget):
         outer.addWidget(scroll, stretch=1)
 
         self._groups: dict[str, QGroupBox] = {}
+        self._build_workload_profiles()
         self._build_live()
         self._build_apu()
         self._build_pbo()
@@ -246,6 +249,12 @@ class ZenSmuTab(QWidget):
         self._status.setWordWrap(True)
         bottom.addWidget(self._status, stretch=1)
         outer.addLayout(bottom)
+
+    def _build_workload_profiles(self) -> None:
+        from corecycler.gui.profiles_panel import ProfilesPanel
+
+        self._workload_panel = ProfilesPanel(self._zen, self._igpu_clock, is_tuning=self._is_tuning)
+        self._body.addWidget(self._workload_panel)
 
     def _build_live(self) -> None:
         live, v = self._group("Live power")
