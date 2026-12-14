@@ -348,3 +348,10 @@ def test_the_entry_point_routes_igpu_tune(monkeypatch):
     monkeypatch.setattr(entry.sys, "argv", ["corecycler", "igpu-tune", "--resume"])
     assert entry.main() == 0
     assert seen == [["igpu-tune", "--resume"]]
+
+
+def test_service_refuses_unusable_igpu_settings(db):
+    save_settings(AppSettings(auto_resume_service=True))
+    svc.write_request(svc.IGPU_START, config='{"step": [1]')
+    code, runner, _ = _service(db)
+    assert code == cli.EXIT_REFUSED and runner.calls == []

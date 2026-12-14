@@ -804,8 +804,13 @@ def _service_igpu(request: dict | None, settings, sleep, uptime, runner) -> int:
     runner = runner or run_igpu
     svc.take_pause_request()  # a pause aimed at an earlier run
     if request is not None and request["action"] == svc.IGPU_START:
+        try:
+            config = igt.IgpuTuneConfig.from_json(request["config"])
+        except (ValueError, TypeError) as e:
+            print(f"corecycler service: unusable iGPU tuning settings: {e}", file=sys.stderr)
+            return EXIT_REFUSED
         print("corecycler service: starting an iGPU tuning session for the app", flush=True)
-        return runner(config=igt.IgpuTuneConfig.from_json(request["config"]), pause_requested=svc.take_pause_request)
+        return runner(config=config, pause_requested=svc.take_pause_request)
     state = igt.load_state()
     if state is None or state.status not in igt.RESUMABLE:
         print("corecycler service: no unfinished iGPU session", flush=True)
