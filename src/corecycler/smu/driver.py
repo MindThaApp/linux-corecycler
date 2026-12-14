@@ -10,6 +10,7 @@ POST, and SMU writes here overlay (replace) them until the next power cycle.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import struct
@@ -30,6 +31,25 @@ from .commands import (
 log = logging.getLogger(__name__)
 
 SYSFS_BASE = Path("/sys/kernel/ryzen_smu_drv")
+
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+
+# Env var that turns on trust-writes mode when no setting or flag does.
+TRUST_WRITES_ENV = "CORECYCLER_TRUST_CO_WRITES"
+
+
+def default_shadow_path() -> Path:
+    """Where the trust-mode CO shadow lives: beside the other per-user state."""
+    from corecycler.config.paths import user_home
+
+    return user_home() / ".local" / "share" / "corecycler" / "co_shadow.json"
+
+
+def _read_boot_id(path: Path = BOOT_ID_PATH) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
 
 # Sane bounds for PBO power/current limits (PPT watts, TDC/EDC amps). The firmware
 # enforces the true per-chip cap; this only rejects the unambiguously malformed:
@@ -134,6 +154,11 @@ class RyzenSMU:
       - Read-back verification after every CO write
       - ``backup_co_offsets()`` / ``restore_co_offsets()`` for save/restore
       - Permission pre-check before attempting writes
+
+    ``trust_writes`` mode is for CPUs whose CO read command returns garbage
+    while the write command works (e.g. Strix Halo): an SMU-accepted write is
+    assumed applied, recorded in a per-boot shadow store, and reads return the
+    shadow instead of querying the SMU. Values are then assumed, not verified.
     """
 
     def __init__(
@@ -141,11 +166,19 @@ class RyzenSMU:
         commands: SMUCommandSet,
         sysfs_path: Path = SYSFS_BASE,
         dry_run: bool = False,
+        trust_writes: bool = False,
+        shadow_path: Path | None = None,
     ) -> None:
         self.commands = commands
         self.sysfs = sysfs_path
         self.dry_run = dry_run
-        self._smu_lock = threading.Lock()
+        # Re-entrant: trust-mode writes and reapply_shadow hold it across a
+        # send plus the shadow update, and _send_command takes it again inside.
+        self._smu_lock = threading.RLock()
+        self._shadow_path = shadow_path
+        self._shadow: dict[int, int] = {}
+        self._shadow_loaded = False
+        self._trust_writes = False
         self._backup: dict[int, int] | None = None
         # Legacy CCD map {core_id: ccd_index} from L3 topology, used only when
         # no discovered core map exists (set_topology never called, or a dense
@@ -158,6 +191,7 @@ class RyzenSMU:
         self._core_map_error: str | None = None
         self._known_core_ids: list[int] | None = None
         self._offline_hint = ""
+        self.trust_writes = trust_writes
 
     def set_topology(self, topology) -> None:
         """Discover how OS core ids map onto SMU (CCD, physical slot) addresses.
@@ -399,6 +433,98 @@ class RyzenSMU:
         return True, "OK"
 
     # ------------------------------------------------------------------
+    # Trust-writes mode: shadow store of accepted CO writes
+    # ------------------------------------------------------------------
+
+    @property
+    def trust_writes(self) -> bool:
+        return self._trust_writes
+
+    @trust_writes.setter
+    def trust_writes(self, enabled: bool) -> None:
+        self._trust_writes = bool(enabled)
+        if self._trust_writes and not self._shadow_loaded:
+            self._load_shadow()
+
+    def _shadow_file(self) -> Path:
+        return self._shadow_path if self._shadow_path is not None else default_shadow_path()
+
+    def _load_shadow(self) -> None:
+        """Load the persisted shadow; a file from another boot is discarded
+        because CO resets to 0 on every reboot."""
+        self._shadow_loaded = True
+        path = self._shadow_file()
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            log.warning("CO shadow %s unreadable (%s) — starting empty", path, exc)
+            return
+        if not isinstance(data, dict) or data.get("boot_id") != _read_boot_id() or not data.get("boot_id"):
+            log.info("CO shadow %s is from another boot — discarded (CO resets on reboot)", path)
+            return
+        try:
+            offsets = {int(k): int(v) for k, v in data.get("offsets", {}).items()}
+        except (AttributeError, TypeError, ValueError) as exc:
+            log.warning("CO shadow %s malformed (%s) — starting empty", path, exc)
+            return
+        with self._smu_lock:
+            self._shadow = offsets
+        log.info("Loaded CO shadow for this boot: %s", offsets)
+
+    def _save_shadow(self) -> None:
+        """Persist the shadow atomically. A failed save is logged, never
+        raised: the hardware write it records has already succeeded."""
+        from corecycler.config.paths import atomic_write
+
+        path = self._shadow_file()
+        data = {
+            "boot_id": _read_boot_id(),
+            "offsets": {str(k): v for k, v in sorted(self._shadow.items())},
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, json.dumps(data, indent=2))
+        except OSError as exc:
+            log.warning("Could not persist CO shadow to %s: %s", path, exc)
+
+    def shadow_offsets(self) -> dict[int, int]:
+        """Copy of the CO values this app last wrote per core this boot."""
+        with self._smu_lock:
+            return dict(self._shadow)
+
+    def reapply_shadow(self) -> bool:
+        """Re-send every non-zero shadow value with the per-core command.
+
+        Holds the SMU lock for the whole pass so it cannot interleave with a
+        tuner write. Returns False if any write is rejected; no-op in dry-run.
+        The shadow is empty after a reboot, so nothing is ever re-applied
+        across one.
+        """
+        if self.dry_run or not self.commands.has_co:
+            return True
+        ok = True
+        with self._smu_lock:
+            for core_id, value in sorted(self._shadow.items()):
+                if value == 0:
+                    continue
+                addr = self._co_address(core_id)
+                if addr is None:
+                    log.warning("CO re-apply skipped for core %d: not addressable", core_id)
+                    ok = False
+                    continue
+                ccd, slot = addr
+                arg = encode_co_arg(core_id, value, self.commands.generation, ccd=ccd, slot=slot)
+                resp = self._send_command(self.commands.set_co_cmd, (arg,))
+                if resp.success:
+                    log.debug("Re-applied core %d CO %d", core_id, value)
+                else:
+                    log.warning("SMU rejected CO re-apply for core %d value %d", core_id, value)
+                    ok = False
+        return ok
+
+    # ------------------------------------------------------------------
     # Backup / restore
     # ------------------------------------------------------------------
 
@@ -540,6 +666,10 @@ class RyzenSMU:
                 self._core_map_error or "core is not in the discovered core map",
             )
             return None
+        if self._trust_writes:
+            # Read-back is unsupported: report what this app last wrote.
+            with self._smu_lock:
+                return self._shadow.get(core_id, 0)
         ccd, slot = addr
         arg = encode_co_arg(core_id, 0, self.commands.generation, ccd=ccd, slot=slot)
         if self.commands.get_co_by_slot:
@@ -567,6 +697,8 @@ class RyzenSMU:
           - Range-checked against the generation's CO limits
           - In ``dry_run`` mode, logs the intended write without touching HW
           - Verifies via read-back that the value was applied correctly
+            (in ``trust_writes`` mode an accepted write is assumed applied
+            and recorded in the shadow store instead)
           - Pre-checks file permissions before writing
         """
         if not self.commands.has_co:
@@ -604,6 +736,17 @@ class RyzenSMU:
 
         ccd, slot = addr
         arg = encode_co_arg(core_id, value, self.commands.generation, ccd=ccd, slot=slot)
+        if self._trust_writes:
+            with self._smu_lock:
+                resp = self._send_command(self.commands.set_co_cmd, (arg,))
+                if not resp.success:
+                    log.error("SMU rejected CO write for core %d value %d", core_id, value)
+                    return False
+                self._shadow[core_id] = value
+                self._save_shadow()
+            log.info("Set core %d CO to %d (assumed applied; read-back unsupported)", core_id, value)
+            return True
+
         resp = self._send_command(self.commands.set_co_cmd, (arg,))
         if not resp.success:
             log.error("SMU rejected CO write for core %d value %d", core_id, value)
@@ -645,6 +788,21 @@ class RyzenSMU:
 
         if self.dry_run:
             log.info("[DRY RUN] Would set all cores CO to %d (not written)", value)
+            return True
+
+        if self.commands.set_all_co_cmd is not None and self._trust_writes:
+            margin = value & 0xFFFF
+            with self._smu_lock:
+                resp = self._send_command(self.commands.set_all_co_cmd, (margin,))
+                if not resp.success:
+                    log.error("SMU rejected set_all_co with value %d", value)
+                    return False
+                if not self._known_core_ids:
+                    log.warning("set_all_co: no topology loaded — the CO shadow cannot record per-core values")
+                for core_id in self._known_core_ids or []:
+                    self._shadow[core_id] = value
+                self._save_shadow()
+            log.info("Set all cores CO to %d (assumed applied; read-back unsupported)", value)
             return True
 
         if self.commands.set_all_co_cmd is not None:
