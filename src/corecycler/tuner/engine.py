@@ -764,6 +764,7 @@ class TunerEngine(QObject):
         try:
             igpu = self._read_igpu_cap()
         except Exception:
+            log.exception("could not read the iGPU clock cap")
             igpu = None
         if igpu is not None:
             limits["igpu_clock_mhz"] = igpu

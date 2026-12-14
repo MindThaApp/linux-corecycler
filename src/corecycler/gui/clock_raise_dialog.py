@@ -184,6 +184,7 @@ class ClockGuard:
                 if not smu.set_co_offset(core, value):
                     failed.append(core)
             except Exception:
+                log.exception("back-off write failed on core %d", core)
                 failed.append(core)
         if failed:
             QMessageBox.warning(

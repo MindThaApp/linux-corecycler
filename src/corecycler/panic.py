@@ -428,6 +428,7 @@ def _reset_co(zen, smu) -> tuple[bool, str]:
             if not smu.set_co_offset(core, 0):
                 failed.append(core)
         except Exception:
+            log.exception("panic: CO reset failed on core %d", core)
             failed.append(core)
     if failed:
         problems.append(f"cores {failed} could not be set to 0")
@@ -586,6 +587,7 @@ def _apply_offsets(offsets: dict[int, int], smu, zen) -> tuple[bool, str]:
                 if not smu.set_co_offset(core, value):
                     failed.append(core)
             except Exception:
+                log.exception("restore: CO write failed on core %d", core)
                 failed.append(core)
         if failed:
             return False, f"cores {failed} were refused; the others are applied"
