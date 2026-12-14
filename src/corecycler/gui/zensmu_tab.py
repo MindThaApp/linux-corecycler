@@ -356,6 +356,14 @@ class ZenSmuTab(QWidget):
         self._groups["profiles"] = box
         self._profile_dir = user_home() / ".config" / "corecycler" / "zensmu-profiles"
         v.addWidget(QLabel(f"Folder: {self._profile_dir}"))
+        # CO read-back is unsupported on some CPUs, so ZenSMU only knows tuned
+        # values once they are saved into a profile.
+        self._profiles_note = QLabel(
+            "Tuned CO values reach ZenSMU only through a profile. Set Fmax to the value you tuned at "
+            "first, then Save tuned CO to profile, and use Persistence to apply it at every boot."
+        )
+        self._profiles_note.setWordWrap(True)
+        v.addWidget(self._profiles_note)
         top = QHBoxLayout()
         self._profile_combo = QComboBox()
         self._profile_combo.setMinimumWidth(240)
@@ -381,7 +389,9 @@ class ZenSmuTab(QWidget):
         )
         self._prof_tuned_btn = self._button(
             "Save tuned CO to profile",
-            "Capture live state and merge CoreCycler's tuned per-core CO offsets into a new profile.",
+            "Capture live state (including the current Fmax) and merge CoreCycler's tuned per-core CO "
+            "offsets into a new profile. The offsets are only proven at the Fmax you tuned at, so set "
+            "Fmax to that value first. To apply at every boot: Persistence > Save selected profile > Enable.",
             self._save_tuned,
             save,
         )
@@ -721,6 +731,19 @@ class ZenSmuTab(QWidget):
         offsets = self._shadow() if self._shadow else {}
         if not offsets:
             self._say("No tuned CO values from this session to save")
+            return
+        pbo = self._zen.pbo_get()
+        fmax = f"{pbo.fmax_mhz:g} MHz" if pbo is not None and pbo.fmax_mhz is not None else "unknown"
+        values = ", ".join(f"core {c}: {v}" for c, v in sorted(offsets.items()))
+        text = (
+            f"The new profile will contain:\n\nCO {values}\nFmax {fmax} (the live value now)\n\n"
+            "These CO values are only proven at the Fmax you tuned at. If that was different, "
+            "set Fmax first and save again.\n\n"
+            "Saving only writes a profile file. To apply it at every boot use "
+            "Persistence > Save selected profile > Enable.\n\nSave the profile?"
+        )
+        answer = QMessageBox.question(self, "Save tuned CO to profile", text)
+        if answer != QMessageBox.StandardButton.Yes:
             return
         self._save_profile(offsets)
 

@@ -407,7 +407,8 @@ def test_tab_save_tuned_uses_shadow(app, tmp_path):
     tab, zen = _tab(app, frozenset({"curve_optimizer_write"}), shadow=lambda: {0: -12})
     zen.save_profile.return_value = (True, "Saved", tmp_path / "a.toml")
     zen.profile_check.return_value = (True, "ok")
-    tab._save_tuned()
+    with _yes():
+        tab._save_tuned()
     assert zen.save_profile.call_args.args[2] == {0: -12}
     zen.save_profile.reset_mock()
     tab2, zen2 = _tab(app, frozenset({"curve_optimizer_write"}), shadow=lambda: {})
@@ -426,3 +427,26 @@ def test_tab_profile_apply_validates_first(app):
     with _yes():
         tab._apply_profile()
     assert zen.run_write.call_args.args[0] == ["profile", "apply", "/p/a.toml"]
+
+
+def test_tab_save_tuned_confirms_with_the_live_fmax(app, tmp_path):
+    """Tuned CO is only proven at the Fmax used while tuning: the save dialog
+    names the Fmax the profile will carry, and No saves nothing."""
+    from corecycler.power.zensmu import PboInfo
+
+    tab, zen = _tab(app, frozenset({"curve_optimizer_write"}), shadow=lambda: {0: -12, 1: -8})
+    zen.pbo_get.return_value = PboInfo(fmax_mhz=4800)
+    zen.save_profile.return_value = (True, "Saved", tmp_path / "a.toml")
+    zen.profile_check.return_value = (True, "ok")
+    with patch("corecycler.gui.zensmu_tab.QMessageBox.question", return_value=qt.QMessageBox.StandardButton.No) as ask:
+        tab._save_tuned()
+    text = ask.call_args.args[2]
+    assert "4800 MHz" in text and "Fmax" in text
+    assert "Persistence" in text
+    zen.save_profile.assert_not_called()
+
+
+def test_tab_profiles_section_explains_where_tuned_values_go(app):
+    tab, _zen = _tab(app, frozenset({"curve_optimizer_write"}))
+    assert "Fmax" in tab._profiles_note.text()
+    assert "Fmax" in tab._prof_tuned_btn.toolTip()
