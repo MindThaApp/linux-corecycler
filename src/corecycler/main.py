@@ -319,6 +319,7 @@ def main() -> int:
         "profile",
         "panic",
         "restore-good",
+        "igpu-tune",
     ):
         from corecycler.cli import cli_main
 

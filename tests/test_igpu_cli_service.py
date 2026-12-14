@@ -337,3 +337,14 @@ def test_restore_good_cli_asks_before_the_igpu_value(monkeypatch, tmp_path):
     assert applied == []
     assert cli.cmd_restore_good([], hardware=(None, None), ask=lambda _q: "y") == 0
     assert applied[0].igpu_co == -7
+
+
+def test_the_entry_point_routes_igpu_tune(monkeypatch):
+    from corecycler import main as entry
+
+    seen = []
+    monkeypatch.setattr(entry, "setup_logging", lambda: None)
+    monkeypatch.setattr(cli, "cli_main", lambda argv: seen.append(argv) or 0)
+    monkeypatch.setattr(entry.sys, "argv", ["corecycler", "igpu-tune", "--resume"])
+    assert entry.main() == 0
+    assert seen == [["igpu-tune", "--resume"]]
