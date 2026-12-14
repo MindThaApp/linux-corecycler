@@ -586,3 +586,24 @@ class TestCloseEvent:
         window.closeEvent(event)
         assert window._tuner_tab.force_stop.called
         assert event.accept.called
+
+
+class TestTrustCoWrites:
+    def test_saved_trust_mode_shows_warning_and_reaches_tab(self, monkeypatch, tmp_path, db):
+        win = _build(monkeypatch, tmp_path, db=db, settings=_settings(tmp_path, trust_co_writes=True))
+        try:
+            assert win._smu_tab.trust_writes is True
+            assert not win._trust_label.isHidden()
+            assert win._co_reapplier is None  # re-apply off by default
+        finally:
+            win._history_db = None
+
+    def test_toggle_persists_settings_and_hides_warning(self, monkeypatch, tmp_path, db):
+        win = _build(monkeypatch, tmp_path, db=db, settings=_settings(tmp_path, trust_co_writes=True))
+        try:
+            win._smu_tab._trust_cb.setChecked(False)
+            assert win._settings.trust_co_writes is False
+            assert win._trust_label.isHidden()
+            mw.save_settings.assert_called()
+        finally:
+            win._history_db = None

@@ -139,3 +139,25 @@ class TestCoreMapRefusal:
         assert row0_btn is not None and not row0_btn.isEnabled()
         tab._read_all_co()
         assert tab._table.item(0, 2).text() == "--"
+
+
+class TestTrustOptions:
+    def test_toggle_sets_driver_and_emits(self):
+        tab = _tab()
+        tab._smu = MagicMock()
+        seen = []
+        tab.trust_options_changed.connect(lambda e, m: seen.append((e, m)))
+        tab._trust_cb.setChecked(True)
+        assert tab._smu.trust_writes is True
+        tab._reapply_spin.setValue(3)
+        assert seen == [(True, 0), (True, 3)]
+
+    def test_set_trust_options_applies_without_emitting(self):
+        tab = _tab()
+        tab._smu = MagicMock()
+        seen = []
+        tab.trust_options_changed.connect(lambda e, m: seen.append((e, m)))
+        tab.set_trust_options(True, 5)
+        assert tab.trust_writes is True and tab.reapply_minutes == 5
+        assert tab._smu.trust_writes is True
+        assert seen == []

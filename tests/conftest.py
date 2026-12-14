@@ -657,6 +657,13 @@ def tool_search_roots(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_trust_co_writes_env(monkeypatch):
+    """A developer's CORECYCLER_TRUST_CO_WRITES must never switch tests into
+    trust-writes mode; tests that cover the env fallback set it themselves."""
+    monkeypatch.delenv("CORECYCLER_TRUST_CO_WRITES", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_blocking_dialogs(monkeypatch):
     """A modal dialog in a test hangs the suite forever -- fail loudly instead.
 

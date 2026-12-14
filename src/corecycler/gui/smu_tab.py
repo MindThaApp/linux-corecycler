@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 
 class SMUTab(QWidget):
     """Curve Optimizer read/write interface."""
+
+    # (trust CO writes, re-apply minutes) changed by the user
+    trust_options_changed = Signal(bool, int)
 
     def __init__(self, topology: CPUTopology | None = None) -> None:
         super().__init__()
@@ -131,6 +134,30 @@ class SMUTab(QWidget):
 
         co_layout.addLayout(safety_layout)
 
+        # trust-writes row (CPUs whose CO read-back is unsupported)
+        trust_layout = QHBoxLayout()
+
+        self._trust_cb = QCheckBox("Trust CO writes (read-back unsupported on this CPU)")
+        self._trust_cb.setToolTip(
+            "Treat a CO write the SMU accepts as applied, without read-back verification.\n"
+            "Only for CPUs whose CO read returns garbage (e.g. Strix Halo). Values shown\n"
+            "are the last ones this app wrote this boot — assumed, not verified."
+        )
+        self._trust_cb.toggled.connect(self._on_trust_toggled)
+        trust_layout.addWidget(self._trust_cb)
+
+        trust_layout.addWidget(QLabel("Re-apply every:"))
+        self._reapply_spin = QSpinBox()
+        self._reapply_spin.setRange(0, 1440)
+        self._reapply_spin.setSuffix(" min")
+        self._reapply_spin.setSpecialValueText("Off")
+        self._reapply_spin.setToolTip("In trust mode, re-send the written CO values every N minutes (Off = never)")
+        self._reapply_spin.valueChanged.connect(self._on_reapply_changed)
+        trust_layout.addWidget(self._reapply_spin)
+        trust_layout.addStretch()
+
+        co_layout.addLayout(trust_layout)
+
         # CO Profile save/load row
         profile_layout = QHBoxLayout()
 
@@ -170,7 +197,11 @@ class SMUTab(QWidget):
         has_co = self._commands is not None and self._commands.has_co
 
         if smu_available and has_co:
-            self._smu = RyzenSMU(self._commands, dry_run=self._dry_run_cb.isChecked())
+            self._smu = RyzenSMU(
+                self._commands,
+                dry_run=self._dry_run_cb.isChecked(),
+                trust_writes=self._trust_cb.isChecked(),
+            )
             self._smu.set_topology(topology)
             map_err = core_map_blocked(self._smu)
             if map_err is not None:
@@ -187,7 +218,11 @@ class SMUTab(QWidget):
                 co_min, co_max = self._commands.co_range
                 self._range_label.setText(f"CO Range: [{co_min}, {co_max}]")
         elif smu_available and not has_co:
-            self._smu = RyzenSMU(self._commands, dry_run=self._dry_run_cb.isChecked())
+            self._smu = RyzenSMU(
+                self._commands,
+                dry_run=self._dry_run_cb.isChecked(),
+                trust_writes=self._trust_cb.isChecked(),
+            )
             self._smu.set_topology(topology)
             self._status_label.setText("ryzen_smu: Connected (no CO support)")
             self._status_label.setStyleSheet(f"color: {theme.COLOR_ORANGE};")
@@ -247,6 +282,39 @@ class SMUTab(QWidget):
     # ------------------------------------------------------------------
     # Dry-run toggle
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Trust-writes mode
+    # ------------------------------------------------------------------
+
+    @property
+    def trust_writes(self) -> bool:
+        return self._trust_cb.isChecked()
+
+    @property
+    def reapply_minutes(self) -> int:
+        return self._reapply_spin.value()
+
+    def set_trust_options(self, enabled: bool, minutes: int) -> None:
+        """Apply saved trust-mode options without emitting a change."""
+        self._trust_cb.blockSignals(True)
+        self._reapply_spin.blockSignals(True)
+        self._trust_cb.setChecked(enabled)
+        self._reapply_spin.setValue(max(0, minutes))
+        self._trust_cb.blockSignals(False)
+        self._reapply_spin.blockSignals(False)
+        self._apply_trust(enabled)
+
+    def _apply_trust(self, enabled: bool) -> None:
+        if self._smu:
+            self._smu.trust_writes = enabled
+
+    def _on_trust_toggled(self, checked: bool) -> None:
+        self._apply_trust(checked)
+        self.trust_options_changed.emit(checked, self._reapply_spin.value())
+
+    def _on_reapply_changed(self, minutes: int) -> None:
+        self.trust_options_changed.emit(self._trust_cb.isChecked(), minutes)
 
     def _on_dry_run_toggled(self, checked: bool) -> None:
         if self._smu:

@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from corecycler.config.paths import ensure_work_dir, user_home
-from corecycler.config.settings import load_settings, save_settings
+from corecycler.config.settings import load_settings, save_settings, trust_co_writes_enabled
 from corecycler.engine.backends import get_backend, load_all
 from corecycler.engine.backends.base import StressConfig, StressResult
 from corecycler.engine.scheduler import CoreScheduler, CoreTestStatus, SchedulerConfig
@@ -50,6 +50,7 @@ from corecycler.history.timefmt import format_local
 from corecycler.monitor.frequency import read_core_frequencies
 from corecycler.monitor.hwmon import HWMonReader
 from corecycler.monitor.msr import MSRReader
+from corecycler.smu.reapply import start_reapplier
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +155,7 @@ class MainWindow(QMainWindow):
         self._setup_ui()
         self._setup_toolbar()
         self._setup_status_bar()
+        self._init_trust_mode()
         self._setup_timer()
 
         self.resize(self._settings.window_width, self._settings.window_height)
@@ -296,6 +298,33 @@ class MainWindow(QMainWindow):
             )
             priv_label.setStyleSheet(f"color: {theme.COLOR_WARN_SOFT}; font: 10px monospace;")
             self._status_bar.addPermanentWidget(priv_label)
+
+    def _init_trust_mode(self) -> None:
+        """Apply the saved trust-CO-writes options to the shared SMU driver."""
+        self._co_reapplier = None
+        self._trust_label = QLabel(
+            "  \u26a0 Trust CO writes ON \u2014 CO values are assumed applied, not verified"
+        )
+        self._trust_label.setStyleSheet(f"color: {theme.COLOR_WARN_SOFT}; font: 10px monospace;")
+        self._trust_label.setToolTip("CO read-back is unsupported on this CPU; values are the app's own writes")
+        self._status_bar.addPermanentWidget(self._trust_label)
+        enabled = trust_co_writes_enabled(self._settings)
+        minutes = self._settings.co_reapply_minutes
+        self._smu_tab.set_trust_options(enabled, minutes)
+        self._smu_tab.trust_options_changed.connect(self._on_trust_options_changed)
+        self._apply_trust_mode(enabled, minutes)
+
+    def _on_trust_options_changed(self, enabled: bool, minutes: int) -> None:
+        self._settings.trust_co_writes = enabled
+        self._settings.co_reapply_minutes = minutes
+        save_settings(self._settings)
+        self._apply_trust_mode(enabled, minutes)
+
+    def _apply_trust_mode(self, enabled: bool, minutes: int) -> None:
+        self._trust_label.setVisible(enabled)
+        if self._co_reapplier is not None:
+            self._co_reapplier.stop()
+        self._co_reapplier = start_reapplier(self._smu_tab.smu, enabled, minutes)
 
     def _setup_timer(self) -> None:
         self._elapsed_timer = QTimer(self)
@@ -910,6 +939,10 @@ class MainWindow(QMainWindow):
         # Stop memory stress test if running
         if hasattr(self, "_memory_tab"):
             self._memory_tab.force_stop()
+
+        reapplier = getattr(self, "_co_reapplier", None)
+        if reapplier is not None:
+            reapplier.stop()
 
         # save window size
         self._settings.window_width = self.width()
