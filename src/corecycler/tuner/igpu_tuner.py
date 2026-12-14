@@ -525,14 +525,14 @@ class IgpuTuner:
                     load.stop(wait=False)
                 deadline = start + seconds
                 while not tripped.is_set():
-                    left = deadline - self._clock()
-                    if left <= 0:
-                        break
                     if load.done.is_set():
                         tripped.wait(LOAD_EXIT_GRACE_S)
                         break
                     interrupted = self._interrupt()
                     if interrupted is not None:
+                        break
+                    left = deadline - self._clock()
+                    if left <= 0:
                         break
                     self.progress = {
                         "value": value,
