@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QSplitter,
@@ -44,7 +45,7 @@ from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
 from corecycler.tuner import persistence as tp
 from corecycler.tuner.config import DEFAULT_FREQUENCY_STEPS, TunerConfig
-from corecycler.tuner.engine import TunerEngine
+from corecycler.tuner.engine import TunerEngine, _rebooted_since
 from corecycler.tuner.estimate import confirm_seconds, estimate_seconds, format_estimate
 from corecycler.tuner.state import TunerPhase
 
@@ -149,6 +150,26 @@ class TunerTab(QWidget):
         top_layout = QVBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
 
+        # Unfinished-session summary (hidden unless the newest session is unfinished)
+        self._summary_panel = QGroupBox("Unfinished session")
+        summary_layout = QVBoxLayout(self._summary_panel)
+        self._summary_header = QLabel("")
+        self._summary_header.setFont(QFont("monospace", 10, QFont.Weight.Bold))
+        self._summary_header.setWordWrap(True)
+        summary_layout.addWidget(self._summary_header)
+        self._summary_advice = QLabel("")
+        self._summary_advice.setWordWrap(True)
+        summary_layout.addWidget(self._summary_advice)
+        self._summary_stopped = QLabel("")
+        self._summary_stopped.setWordWrap(True)
+        summary_layout.addWidget(self._summary_stopped)
+        self._summary_events = QPlainTextEdit()
+        self._summary_events.setReadOnly(True)
+        self._summary_events.setMaximumHeight(110)
+        summary_layout.addWidget(self._summary_events)
+        self._summary_panel.setVisible(False)
+        top_layout.addWidget(self._summary_panel)
+
         # Config panel — no scroll, just a plain container
         self._config_container = QWidget()
         config_inner = QVBoxLayout(self._config_container)
@@ -160,6 +181,7 @@ class TunerTab(QWidget):
         # Action buttons
         btn_layout = QHBoxLayout()
         self._start_btn = QPushButton("Start Tuning")
+        self._start_btn.setToolTip("Starts a new session; the unfinished one stays in History.")
         self._start_btn.setStyleSheet(button_qss(theme.BTN_GREEN))
         self._start_btn.clicked.connect(self._on_start)
         btn_layout.addWidget(self._start_btn)
@@ -196,7 +218,7 @@ class TunerTab(QWidget):
 
         # Core status table
         self._core_table = QTableWidget()
-        self._core_table.setColumnCount(7)
+        self._core_table.setColumnCount(9)
         self._core_table.setHorizontalHeaderLabels(
             [
                 "Core",
@@ -206,6 +228,8 @@ class TunerTab(QWidget):
                 "Best Offset",
                 "Tests Run",
                 "Last Result",
+                "Crashes",
+                "Thermal Aborts",
             ]
         )
         self._core_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -1051,6 +1075,7 @@ class TunerTab(QWidget):
                     "before retrying.",
                     urgency="critical",
                 )
+        self._refresh_session_summary()
 
     @Slot(int, int, int)
     def _on_validation_progress(self, stage: int, current: int, total: int) -> None:
@@ -1095,7 +1120,10 @@ class TunerTab(QWidget):
         cs = self._engine.core_states.get(core_id)
         if cs is None:
             return
+        self._fill_core_row(cs, self._engine.session_id)
 
+    def _fill_core_row(self, cs, session_id: int | None) -> None:
+        core_id = cs.core_id
         # Find or create row
         row = self._find_core_row(core_id)
         if row < 0:
@@ -1111,8 +1139,10 @@ class TunerTab(QWidget):
             phase_label(cs.phase),
             str(cs.current_offset),
             str(cs.best_offset) if cs.best_offset is not None else "-",
-            str(self._count_tests(core_id)),
-            self._last_result(core_id),
+            str(self._count_tests(core_id, session_id)),
+            self._last_result(core_id, session_id),
+            str(cs.crash_count),
+            str(cs.thermal_aborts),
         ]
 
         color = QColor(theme.PHASE_COLORS[cs.phase])
@@ -1137,16 +1167,18 @@ class TunerTab(QWidget):
         """
         return sum(1 for e in entries if e.get("duration_seconds") is not None)
 
-    def _count_tests(self, core_id: int) -> int:
-        if not self._db or not self._engine or not self._engine.session_id:
+    def _count_tests(self, core_id: int, session_id: int | None = None) -> int:
+        session_id = session_id or (self._engine.session_id if self._engine else None)
+        if not self._db or not session_id:
             return 0
-        entries = tp.get_test_log(self._db, self._engine.session_id, core_id=core_id)
+        entries = tp.get_test_log(self._db, session_id, core_id=core_id)
         return self._real_test_count(entries)
 
-    def _last_result(self, core_id: int) -> str:
-        if not self._db or not self._engine or not self._engine.session_id:
+    def _last_result(self, core_id: int, session_id: int | None = None) -> str:
+        session_id = session_id or (self._engine.session_id if self._engine else None)
+        if not self._db or not session_id:
             return "-"
-        entries = tp.get_test_log(self._db, self._engine.session_id, core_id=core_id)
+        entries = tp.get_test_log(self._db, session_id, core_id=core_id)
         if not entries:
             return "-"
         return "PASS" if entries[-1]["passed"] else "FAIL"
@@ -1318,6 +1350,65 @@ class TunerTab(QWidget):
                 )
             self._status_label.setText(text)
             self._resume_btn.setEnabled(True)
+        self._refresh_session_summary()
+
+    def _refresh_session_summary(self) -> None:
+        """Show what the newest unfinished session looks like, straight from the DB,
+        and keep the Resume/Start tooltips in step with it."""
+        if not self._db:
+            return
+        recoverable = self._db.list_recoverable_tuner_sessions(limit=1)
+        if recoverable:
+            self._resume_btn.setToolTip(
+                f"Continue session #{recoverable[0].id} ({status_label(recoverable[0].status)}) from where it stopped."
+            )
+        else:
+            self._resume_btn.setToolTip("No unfinished session to resume.")
+        busy = self._engine is not None and (self._engine.status in ACTIVE_STATUSES or self._engine.status == "paused")
+        latest = tp.get_latest_session(self._db)
+        if busy or latest is None or latest.status not in RESUMABLE_STATUSES:
+            self._summary_panel.setVisible(False)
+            return
+        sid = latest.id
+        started = format_local(latest.created_at) if latest.created_at else "?"
+        activity = self._db.latest_session_activity(sid)
+        last = format_local(activity) if activity else started
+        self._summary_header.setText(
+            f"Unfinished session {sid} \u2014 started {started}, last activity {last}, "
+            f"status {status_label(latest.status)}"
+        )
+        if _rebooted_since(activity):
+            crash = (
+                "the PC rebooted since then, so the core that was under test "
+                "is treated as a possible crash and backed off"
+            )
+        else:
+            crash = (
+                "the PC has not rebooted since then, so the app stopping is not "
+                "counted as a crash and the core that was under test is simply re-tested"
+            )
+        self._summary_advice.setText(
+            f"Resume continues from here ({crash}). Start tuning begins a new session from your settings."
+        )
+        states = tp.load_core_states(self._db, sid)
+        under_test = {cs.core_id: cs.current_offset for cs in states.values() if cs.in_test}
+        for core_id, value in tp.journal_suspects(self._db, sid):
+            under_test.setdefault(core_id, value)
+        if under_test:
+            what = ", ".join(f"core {c} was being tested at {o}" for c, o in sorted(under_test.items()))
+            self._summary_stopped.setText(f"When the app stopped: {what}.")
+        else:
+            self._summary_stopped.setText("When the app stopped: no core was under test.")
+        self._summary_events.setPlainText(
+            "\n".join(
+                f"{format_local(e.get('timestamp', ''))} {e.get('message', '')}"
+                for e in tp.get_events(self._db, sid, limit=10)
+            )
+        )
+        self._core_table.setRowCount(0)
+        for cs in states.values():
+            self._fill_core_row(cs, sid)
+        self._summary_panel.setVisible(True)
 
     def set_test_running(self, running: bool) -> None:
         """Called by MainWindow to disable tuner Start when manual test is active."""

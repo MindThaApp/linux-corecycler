@@ -472,6 +472,7 @@ class TestEngineInitiatedStops:
         ns._validate_btn = MagicMock()
         ns._export_btn = MagicMock()
         ns._notify = MagicMock()
+        ns._refresh_session_summary = MagicMock()
         return ns
 
     def test_engine_self_abort_reenables_ui(self):
