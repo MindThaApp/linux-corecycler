@@ -44,6 +44,8 @@ class TuningResult:
     hidden: bool = False
     stock: bool = False
     power: dict = field(default_factory=dict)
+    # Set when its values were run above the proven clock without a re-test.
+    unproven: str = ""
 
     @property
     def proven_clock(self) -> float | int | None:
@@ -70,7 +72,7 @@ def load_store(base: Path | None = None) -> dict:
         data = {}
     if not isinstance(data, dict):
         data = {}
-    for key, empty in (("names", {}), ("hidden", []), ("gpu", []), ("snapshots", {})):
+    for key, empty in (("names", {}), ("hidden", []), ("gpu", []), ("snapshots", {}), ("unproven", {})):
         if not isinstance(data.get(key), type(empty)):
             data[key] = empty
     return data
@@ -187,6 +189,7 @@ def _cpu_result(key: str, d: dict, data: dict) -> TuningResult:
         history=tuple(history),
         hidden=rid in data["hidden"],
         power=dict(d.get("power") or {}),
+        unproven=str(data["unproven"].get(rid) or ""),
     )
 
 
@@ -205,6 +208,7 @@ def _gpu_result(d: dict, data: dict) -> TuningResult | None:
         session_id=d.get("session_id") if isinstance(d.get("session_id"), int) else None,
         history=tuple(str(h) for h in d.get("history") or []),
         hidden=rid in data["hidden"],
+        unproven=str(data["unproven"].get(rid) or ""),
     )
 
 
@@ -241,6 +245,20 @@ def set_hidden(rid: str, hidden: bool, base: Path | None = None) -> bool:
     cur = set(data["hidden"])
     (cur.add if hidden else cur.discard)(rid)
     data["hidden"] = sorted(cur)
+    save_store(data, base)
+    return True
+
+
+def set_unproven(rid: str, note: str, base: Path | None = None) -> bool:
+    """Flag a result whose values now run above their proven clock (kept
+    until a re-test makes a new result); an empty note clears the flag."""
+    if rid in (STOCK_CPU, STOCK_GPU):
+        return False
+    data = load_store(base)
+    if note:
+        data["unproven"][rid] = note
+    else:
+        data["unproven"].pop(rid, None)
     save_store(data, base)
     return True
 

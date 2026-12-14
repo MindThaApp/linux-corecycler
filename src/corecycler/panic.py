@@ -519,8 +519,13 @@ def plan_restore(db=None, state: Path | None = None) -> RestorePlan:
         if core not in plan.offsets:
             plan.offsets[core] = val
             plan.sources[core] = f"tested setup of session {row['session_id']}"
-    if snap is not None and snap.get("unproven_clock"):
-        plan.notes.append("the tested setup was run above its proven clock without a re-test")
+    if row is not None:
+        with contextlib.suppress(Exception):
+            from corecycler.profiles import results as res
+
+            note = res.load_store()["unproven"].get(f"cpu-snap-{row['id']}")
+            if note:
+                plan.notes.append(f"the tested setup is flagged unproven: {note}")
     plan.offsets = {c: v for c, v in plan.offsets.items() if v != 0}
     return plan
 

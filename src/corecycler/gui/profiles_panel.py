@@ -230,11 +230,12 @@ class ProfilesPanel(QGroupBox):
         self._res_table.setRowCount(len(shown))
         for i, r in enumerate(shown):
             clock = f"{r.proven_clock:g} MHz" if r.proven_clock else "-"
-            cells = [r.name + (" (hidden)" if r.hidden else ""), r.kind.upper(), clock, r.created[:10]]
+            name = r.name + (" (hidden)" if r.hidden else "") + (" (unproven)" if r.unproven else "")
+            cells = [name, r.kind.upper(), clock, r.created[:10]]
             for c, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 it.setData(Qt.ItemDataRole.UserRole, r.id)
-                it.setToolTip("\n".join(r.history) or r.tests)
+                it.setToolTip("\n".join([*r.history, r.unproven] if r.unproven else r.history) or r.tests)
                 self._res_table.setItem(i, c, it)
         for combo, kind in ((self._cpu, "cpu"), (self._gpu, "gpu")):
             keep = combo.currentData()
