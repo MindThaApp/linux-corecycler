@@ -511,6 +511,72 @@ The top of the ZenSMU tab holds workload profiles: a named bundle of a tuned CPU
 - **Apply** shows the planned steps and asks first. Lowering clocks applies power limits and clocks first and the core offsets last. Raising clocks applies the offsets first, then the clocks and limits, so deep offsets never meet a higher clock. If any step fails, the app rolls back. Unproven profiles need an extra "Apply anyway" confirmation, and nothing can be applied while a tuning session is running.
 - **Auto-switch** (off by default) applies a profile when a listed program starts or stops. Rules match a process name or command line (case-insensitive substring or `*` glob; separate alternatives with `|`). A change must hold for two checks (about 6 seconds) before it is applied. It never switches while tuning and never applies an Unproven profile.
 
+## iGPU tuning
+
+The **iGPU Tuning** tab (and `corecycler igpu-tune`) searches the iGPU Curve Optimizer
+value of APUs whose zensmu supports it (Strix Halo / Radeon 8060S). A wrong value hangs
+the graphics chip: the screen can freeze, the desktop can restart and open apps may
+close. The search is therefore small and careful, and Start first shows a caution that
+needs **I understand** ticked.
+
+**What it needs.** zensmu with iGPU Curve Optimizer support, a GPU load tool and a
+readable kernel log. Loads, in this order for **Automatic**: `vkmark` (Vulkan, immediate
+present mode, headless when its headless window system is installed), `glmark2`
+(off-screen). `llama-bench` can be chosen as an AI-like load when it is on PATH and a
+model file is set. Nothing is installed or downloaded. `corecycler doctor` lists the
+load tools it found and the kernel-log source (`journalctl -k`, else `/dev/kmsg`); with
+no load tool or no readable kernel log the mode is disabled.
+
+**The search.**
+
+- Starts at 0 (or the chosen start), steps by 2 (1-5) and never goes below -15. Each
+  value is soaked under GPU load (default 5 minutes). The best value is then confirmed
+  under a mixed load (default 20 minutes): heavy bursts with idle gaps of 2-30 s,
+  because load changes are where a marginal value fails.
+- On a failure the search backs off 2 from the failed value (toward 0) and confirms
+  there; a failed confirm backs off again. A failure at 0 ends the session: that is not
+  an undervolt problem.
+- A confirmed value is stored as an iGPU result (Results list in the ZenSMU tab) with
+  the iGPU clock cap in force while it was tested (the card maximum when automatic), so
+  workload profiles know the clock it is proven at.
+
+**Watching for trouble.** While a test runs, the kernel log is followed line by line
+for amdgpu ring timeouts, GPU resets, page faults, `VM_L2_PROTECTION_FAULT`, MES and SMU
+failures, failed ring tests and amdgpu `*ERROR*` lines, and the GPU temperature is read
+from the card's hwmon. On the first kernel warning the load is stopped and the iGPU is
+set to 0 at once, and the value counts as failed. A temperature at or over the limit
+(default 95 °C) stops the test and pauses without blaming the value. A lost kernel-log
+reader, or a load tool that quits with an error but no kernel warning, also pauses:
+tuning never runs blind. After each passing test the kernel log since its start is
+checked once more for late lines.
+
+**The value is applied only during a test.** Every test end, failure, pause, stop,
+error and exit sets the iGPU back to 0. Nothing is applied at boot. **Apply result**
+sets the confirmed value only when you ask (it lasts until the next reboot).
+
+**Crashes.** The value under test is written to the session state
+(`~/.local/share/corecycler/igpu-tune.json`) before it is applied. If the machine
+reboots, the desktop or app crashes, or the kernel survived a GPU reset, the next resume
+counts that value as failed and backs off. With **Continue automatically after a
+crash** on (recommended), the background service runs the search and resumes it after
+a crash, with the same settle delay and automatic-resume limit as CPU tuning; three
+crashes in a row pause the session. CPU and iGPU tuning never run at the same time.
+
+**Status and resume.** The status area shows the proven value, the values that failed
+and what happens next.
+
+- **Resume testing** (`corecycler igpu-tune --resume`) continues the unfinished session
+  from its last proven value until its confirm passes; it also works after a panic.
+- **Resume from** sets where it continues, with the CPU rules: closer to 0 than the
+  proven value is taken as known good and the search continues deeper from there; more
+  negative is untested and is confirmed first (`--resume --resume-from N` in the CLI).
+- **Restore last known good** sets the session's last proven value (0 when nothing is
+  proven), never the value that was under test. It shows the value first and logs it.
+
+CLI: `corecycler igpu-tune [--start N] [--step N] [--floor N] [--soak-min N]
+[--confirm-min N] [--temp-limit C] [--load auto|vkmark|glmark2|llama-bench]`. A new
+search keeps the earlier session file as `igpu-tune-<n>.json`.
+
 ## Emergency: Panic and Restore good
 
 ### Panic
@@ -523,7 +589,8 @@ The red **Panic** button in the toolbar (always visible, no confirmation) and
    Curve Optimizer values, iGPU CO, Fmax, power limits, iGPU clock cap, CPU clock caps
    and the session's proven values.
 2. Tuning stops: the session in this window is aborted; a background service session is
-   stopped with `systemctl stop corecycler-tuner.service`.
+   stopped with `systemctl stop corecycler-tuner.service`. An iGPU test that the panic cut
+   short counts as failed, so Resume testing backs off from it.
 3. Every Curve Optimizer value and the iGPU CO go to 0.
 4. CPU clock caps and the iGPU clock cap are restored.
 5. The stored values that trust mode re-applies after sleep are cleared.
@@ -550,7 +617,9 @@ installer warns when that is the case.
 **Restore good** in the toolbar and `corecycler restore-good` apply only proven values:
 from the newest panic record, else the newest session's confirmed values and its tested
 setup, never a value that was still under test. The recorded iGPU clock cap is applied
-too, and Fmax and power limits only when they differ from the recorded ones. A preview
+too, and Fmax and power limits only when they differ from the recorded ones. The proven
+iGPU Curve Optimizer value is included when there is one: the iGPU tuning session's
+proven value, else the newest stored iGPU result (see [iGPU tuning](#igpu-tuning)). A preview
 is shown first and nothing changes until you confirm (`--yes` skips the question in the
 CLI). It is refused while a tuning session runs.
 
