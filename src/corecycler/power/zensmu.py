@@ -196,6 +196,13 @@ class ZenSmu:
     def pbo_get(self) -> PboInfo | None:
         return parse_pbo(self.read_json(["pbo", "get"]))
 
+    def version(self) -> str:
+        """``zensmu --version`` (e.g. "zensmu 0.13.5"), or "" when unavailable."""
+        res = self._run(["--version"], READ_TIMEOUT_S)
+        if isinstance(res, str) or res[0] != 0:
+            return ""
+        return res[1].strip()
+
     def persist_status(self) -> dict | None:
         return self.read_json(["persist", "status"])
 

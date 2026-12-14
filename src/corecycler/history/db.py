@@ -162,7 +162,7 @@ class TelemetrySample:
 class HistoryDB:
     """Crash-safe SQLite database for test run history."""
 
-    SCHEMA_VERSION = 15
+    SCHEMA_VERSION = 16
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self._db_path = Path(db_path)
@@ -336,7 +336,8 @@ CREATE TABLE IF NOT EXISTS tuner_sessions (
     validation_index    INTEGER NOT NULL DEFAULT 0,
     validation_half     INTEGER NOT NULL DEFAULT 0,
     validation_dirty    INTEGER NOT NULL DEFAULT 0,
-    validation_requeue  TEXT    NOT NULL DEFAULT '[]'
+    validation_requeue  TEXT    NOT NULL DEFAULT '[]',
+    retest_json         TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS tuner_core_states (
@@ -400,6 +401,14 @@ CREATE TABLE IF NOT EXISTS tuner_co_journal (
     updated_at  TEXT    NOT NULL,
     UNIQUE(session_id, core_id)
 );
+
+CREATE TABLE IF NOT EXISTS tuner_snapshots (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    INTEGER NOT NULL REFERENCES tuner_sessions(id) ON DELETE CASCADE,
+    created_at    TEXT    NOT NULL,
+    snapshot_json TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(session_id);
 """
     ).replace("__SCHEMA_VERSION__", str(SCHEMA_VERSION))
 
@@ -674,6 +683,24 @@ CREATE TABLE IF NOT EXISTS tuner_events (
 CREATE INDEX IF NOT EXISTS idx_tuner_events_session ON tuner_events(session_id);
 """
 
+    # v15 -> v16: a finished session stores what it proved (tested-setup
+    # snapshot), and a re-test session stores which tests it runs. Additive
+    # only: old sessions keep an empty retest_json and have no snapshot.
+    @staticmethod
+    def _migrate_v16(conn: sqlite3.Connection) -> None:
+        HistoryDB._add_columns(conn, "tuner_sessions", [("retest_json", "TEXT NOT NULL DEFAULT ''")])
+        conn.executescript(
+            """\
+CREATE TABLE IF NOT EXISTS tuner_snapshots (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    INTEGER NOT NULL REFERENCES tuner_sessions(id) ON DELETE CASCADE,
+    created_at    TEXT    NOT NULL,
+    snapshot_json TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(session_id);
+"""
+        )
+
     _MIGRATIONS: dict[int, str | callable] = {
         2: _migrate_v2,
         3: _DDL_MIGRATE_V3,
@@ -689,6 +716,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_events_session ON tuner_events(session_id);
         13: _migrate_v13,
         14: _migrate_v14,
         15: _DDL_MIGRATE_V15,
+        16: _migrate_v16,
     }
 
     # ------------------------------------------------------------------
@@ -1159,6 +1187,23 @@ CREATE INDEX IF NOT EXISTS idx_tuner_events_session ON tuner_events(session_id);
         )
         return cur.lastrowid
 
+    def set_tuner_session_retest(self, session_id: int, retest_json: str) -> None:
+        """Mark a session as a re-test and store the tests it runs."""
+        self.__conn.execute("UPDATE tuner_sessions SET retest_json=? WHERE id=?", (retest_json, session_id))
+
+    def save_tuner_snapshot(self, session_id: int, snapshot_json: str) -> int:
+        """Store the tested-setup snapshot a finished session proved. Never replaces older ones."""
+        cur = self.__conn.execute(
+            "INSERT INTO tuner_snapshots (session_id, created_at, snapshot_json) VALUES (?,?,?)",
+            (session_id, self._now_iso(), snapshot_json),
+        )
+        return cur.lastrowid
+
+    def get_latest_tuner_snapshot(self) -> dict | None:
+        """Newest tested-setup snapshot as {id, session_id, created_at, snapshot_json}, or None."""
+        row = self.__conn.execute("SELECT * FROM tuner_snapshots ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
+        return dict(row) if row is not None else None
+
     def update_tuner_session_status(self, session_id: int, status: str) -> None:
         self.__conn.execute(
             "UPDATE tuner_sessions SET status=?, updated_at=? WHERE id=?",
@@ -1627,6 +1672,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_events_session ON tuner_events(session_id);
             validation_half=row["validation_half"] or 0,
             validation_dirty=bool(row["validation_dirty"]),
             validation_requeue=row["validation_requeue"] or "[]",
+            retest_json=row["retest_json"] or "",
         )
 
     def _execute_raw(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
@@ -1719,6 +1765,11 @@ CREATE INDEX IF NOT EXISTS idx_tuner_events_session ON tuner_events(session_id);
                 "peak_stretch_pct",
             ),
             {"session_id": "tuner_sessions", "run_id": "runs"},
+        ),
+        (
+            "tuner_snapshots",
+            ("session_id", "created_at", "snapshot_json"),
+            {"session_id": "tuner_sessions"},
         ),
     )
 
@@ -1843,6 +1894,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_events_session ON tuner_events(session_id);
                     "validation_half",
                     "validation_dirty",
                     "validation_requeue",
+                    "retest_json",
                 ),
             )
             counts["tuner_sessions"] = len(maps["tuner_sessions"])

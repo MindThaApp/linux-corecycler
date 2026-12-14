@@ -80,3 +80,5 @@ class TunerSession:
     validation_half: int = 0
     validation_dirty: bool = False
     validation_requeue: str = "[]"  # JSON list of cores owing a solo re-test
+    # Re-test session: JSON of the planned tests (see tuner.retest); "" = a normal tune.
+    retest_json: str = ""
