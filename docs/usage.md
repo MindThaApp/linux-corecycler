@@ -306,6 +306,41 @@ while a cap is live, the next start restores it. When the limit cannot be writte
 (no root, no cpufreq) or the driver ignores it, the confirm runs at full clock and the
 log says why; the verdict is not affected.
 
+### Re-test only what changed
+
+When a session finishes with every core confirmed and validation passed, it saves the
+tested setup: each core's offset, Fmax (`zensmu pbo get`), the STAPM/Slow/Fast limits,
+the test recipe (workloads, clock steps, durations, hardening tiers, validation stages)
+and the system (BIOS, kernel, CPU, zensmu and app versions). Older snapshots are kept.
+
+Next time the tab opens, **Changes since last tested setup** compares that snapshot
+with now (and with the settings in the panel) and suggests only the tests the changes
+need, all ticked, with a time estimate:
+
+| Change | Suggested tests |
+|---|---|
+| BIOS, kernel or CPU | every core, full recipe, plus validation; a full new tune is recommended |
+| Fmax raised (or unreadable on one side) | every core: confirm + hardening; validation |
+| Fmax lowered, power limits changed | validation only |
+| A core's applied CO differs from the tested value | that core: confirm + hardening at the new value; validation |
+| Workloads added | every core: confirm with only the added workloads |
+| Clock steps added | every core: confirm at only the added steps |
+| Longer confirm / hardening slot | confirm / every hardening tier again |
+| Hardening tier added | only that tier |
+| Validation stage turned on or made longer | only that stage |
+| Something removed or shorter | nothing |
+
+**Re-test changes** starts a re-test session: no search; each core starts from its
+tested value (or the edited one) and runs only the ticked tests. A failed confirm or
+hardening tier backs off toward stock by fine steps and confirms again, as in a full
+tune, so no unproven value is left applied. During a per-core slot the other cores sit
+at stock (isolation, as in a tune); during validation every core holds its value. A
+clean finish saves a new snapshot; anything left unticked stays listed next time.
+Curve Optimizer values at stock everywhere (after a reboot) are not treated as edits.
+
+Headless: `corecycler retest --dry-run-plan` prints the plan; `corecycler retest` runs
+it (all suggested tests). Without `--config F` the tested session's settings are used.
+
 ### How each backend uses Mode and FFT Preset
 
 **Mode** (SSE/AVX/AVX2/AVX512) and **FFT Preset** mean different things per backend:
