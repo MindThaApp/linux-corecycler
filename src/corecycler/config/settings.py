@@ -76,6 +76,8 @@ class AppSettings:
     # unsupported, and optionally re-apply them every N minutes (0 = off).
     trust_co_writes: bool = False
     co_reapply_minutes: int = 0
+    # Auto-Tuner tab splitter layout (base64 QSplitter state; empty = default)
+    tuner_splitter_state: str = ""
 
     @property
     def active_profile(self) -> TestProfile:

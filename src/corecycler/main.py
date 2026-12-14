@@ -385,6 +385,7 @@ def main() -> int:
     from corecycler.gui import style
     from corecycler.gui.main_window import MainWindow
 
+    app.setStyle("Fusion")
     style.follow(app)
 
     tools.load_configured_paths()

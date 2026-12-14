@@ -266,6 +266,26 @@ def use_scheme(scheme: str, palette: QPalette) -> None:
     vars(theme).update(resolved)
 
 
+def scrollbar_qss(colors) -> str:
+    """Thick, rounded, arrow-less scrollbars in the scheme's neutrals."""
+    c = colors if isinstance(colors, dict) else vars(colors)
+    out = []
+    for orient, thick, length, edge in (
+        ("vertical", "width", "min-height", "height"),
+        ("horizontal", "height", "min-width", "width"),
+    ):
+        out.append(
+            f"QScrollBar:{orient} {{ background: {c['BG_PANEL']}; {thick}: 12px; margin: 0; border: none; }}"
+            f"QScrollBar::handle:{orient} {{ background: {c['COLOR_MUTED_DARK']}; {length}: 32px; "
+            f"border-radius: 5px; margin: 1px; }}"
+            f"QScrollBar::handle:{orient}:hover {{ background: {c['COLOR_MUTED']}; }}"
+            f"QScrollBar::handle:{orient}:pressed {{ background: {c['COLOR_TEXT_DIM']}; }}"
+            f"QScrollBar::add-line:{orient}, QScrollBar::sub-line:{orient} {{ {edge}: 0; {thick}: 0; }}"
+            f"QScrollBar::add-page:{orient}, QScrollBar::sub-page:{orient} {{ background: none; }}"
+        )
+    return "".join(out)
+
+
 def follow(app) -> None:
     """Render in the desktop's color scheme, now and whenever the desktop changes it."""
     hints = app.styleHints()
@@ -273,6 +293,7 @@ def follow(app) -> None:
     def _resolve() -> None:
         palette = app.palette()
         use_scheme(scheme_for(hints.colorScheme(), palette), palette)
+        app.setStyleSheet(scrollbar_qss(theme))
         for widget in app.allWidgets():
             widget.update()
 
