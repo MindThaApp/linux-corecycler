@@ -1,0 +1,20 @@
+schema = 1
+
+[target]
+codename = "strix-halo"
+physical_cores = 16
+
+[curve_optimizer]
+igpu = 0
+
+[pbo]
+ppt_w = 154
+tdc_a = 160
+tctl_c = 95
+scalar = 1
+fmax_mhz = 5150
+
+[apu]
+stapm_w = 132
+slow_w = 146
+apu_slow_w = 120

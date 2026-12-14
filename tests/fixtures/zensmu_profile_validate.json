@@ -1,0 +1,7 @@
+{
+  "path": "/tmp/profile.toml",
+  "valid": true,
+  "target_codename": "strix-halo",
+  "target_physical_cores": 16,
+  "host_codename": "strix-halo"
+}

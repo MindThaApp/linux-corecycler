@@ -1,0 +1,92 @@
+{
+ "codename": "strix-halo",
+ "codename_name": "Strix Halo (Zen 5 APU)",
+ "cpuid": {
+  "vendor": "AuthenticAMD",
+  "family": 26,
+  "model": 112,
+  "stepping": 0,
+  "pkg_type": 1
+ },
+ "driver": {
+  "drv_version": "0.4.2",
+  "smu_version": "10.100.2.0",
+  "codename_id": 26,
+  "mp1_if_version": 4,
+  "has_rsmu": true,
+  "has_pm_table": true,
+  "pm_table_version": 6554124,
+  "pm_table_size": 3664
+ },
+ "topology": {
+  "ccd_count": 2,
+  "physical_cores": 16,
+  "logical_cpus": 32,
+  "cores": [
+   {
+    "index": 0,
+    "ccd": 0,
+    "ccx": 0,
+    "core_in_ccd": 0,
+    "linux_cpus": [
+     0,
+     16
+    ]
+   },
+   {
+    "index": 1,
+    "ccd": 0,
+    "ccx": 0,
+    "core_in_ccd": 1,
+    "linux_cpus": [
+     1,
+     17
+    ]
+   }
+  ]
+ },
+ "capabilities": [
+  {
+   "name": "curve_optimizer_read",
+   "supported": false
+  },
+  {
+   "name": "curve_optimizer_write",
+   "supported": true
+  },
+  {
+   "name": "igpu_co",
+   "supported": true
+  },
+  {
+   "name": "curve_shaper",
+   "supported": false
+  },
+  {
+   "name": "pbo_limits",
+   "supported": true
+  },
+  {
+   "name": "pbo_scalar",
+   "supported": true
+  },
+  {
+   "name": "fmax_boost_limit",
+   "supported": true
+  },
+  {
+   "name": "fused_factory_limits",
+   "supported": true
+  },
+  {
+   "name": "apu_dptc",
+   "supported": true
+  }
+ ],
+ "co_bounds": {
+  "min": -50,
+  "max": 50,
+  "soft_min": -35
+ },
+ "false_ok_bug_affected": false
+}

@@ -1,0 +1,95 @@
+{
+  "codename": "strix-halo",
+  "active_limits": {
+    "ppt_w": 154.0,
+    "tdc_a": 160.0,
+    "edc_a": null,
+    "tctl_c": 95.0
+  },
+  "status": {
+    "scalar": 1.0,
+    "fmax_mhz": 5150,
+    "fused": {
+      "ppt_w": 160,
+      "slow_w": 140,
+      "fast_w": 160,
+      "apu_slow_w": 40,
+      "vdd_tdc_a": 224,
+      "edc_a": null,
+      "soc_tdc_a": 55,
+      "tdp_w": 55,
+      "tjmax_c": 95
+    },
+    "flags": {
+      "overclockable": true,
+      "expo_active": null,
+      "ln2_mode": null
+    },
+    "core_perf_scores": [
+      [
+        9,
+        1
+      ],
+      [
+        11,
+        2
+      ],
+      [
+        12,
+        3
+      ],
+      [
+        8,
+        4
+      ],
+      [
+        14,
+        5
+      ],
+      [
+        10,
+        6
+      ],
+      [
+        13,
+        7
+      ],
+      [
+        15,
+        8
+      ],
+      [
+        6,
+        9
+      ],
+      [
+        2,
+        10
+      ],
+      [
+        0,
+        11
+      ],
+      [
+        5,
+        12
+      ],
+      [
+        7,
+        13
+      ],
+      [
+        1,
+        14
+      ],
+      [
+        4,
+        15
+      ],
+      [
+        3,
+        16
+      ]
+    ]
+  }
+}

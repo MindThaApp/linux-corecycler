@@ -1,0 +1,19 @@
+{
+  "active_profile_path": "/etc/zensmu/active.toml",
+  "active_profile_exists": false,
+  "active_profile_valid": null,
+  "active_profile_error": null,
+  "active_profile_codename": null,
+  "modules_load_configured": true,
+  "service_name": "zensmu-apply.service",
+  "service_installed": true,
+  "service_enabled": false,
+  "service_state": "disabled",
+  "resume_hook_installed": true,
+  "boot_guard_tripped": false,
+  "enforce_service_name": "zensmu-enforce.service",
+  "enforce_service_installed": true,
+  "enforce_service_enabled": false,
+  "enforce_service_active": false,
+  "enforce_service_state": "disabled"
+}
