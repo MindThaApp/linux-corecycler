@@ -579,6 +579,13 @@ class TunerEngine(QObject):
                 if val is not None:
                     current_offsets[core_id] = val
             self.log_message.emit(f"Inherited current CO offsets from SMU: {current_offsets}")
+            if getattr(self._smu, "trust_writes", False) is True:
+                # Read-back is unsupported: these are this app's own writes this
+                # boot (0 when none), not what BIOS or another tool set.
+                self.log_message.emit(
+                    "Trust-CO-writes mode: inherited offsets are the values this app last "
+                    "wrote this boot (0 if none) — BIOS Curve Optimizer values are not visible."
+                )
 
         for core_id in cores:
             start = current_offsets.get(core_id, self._config.start_offset)

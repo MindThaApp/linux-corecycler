@@ -222,3 +222,96 @@ class TestTrustSetting:
         monkeypatch.setenv(TRUST_CO_WRITES_ENV, "1")
         assert trust_co_writes_enabled(AppSettings()) is True
         assert trust_co_writes_enabled(AppSettings(), flag=False) is False
+
+
+class TestTunerWithTrustMode:
+    """The tuner resumes on a CPU whose CO read returns garbage once trust mode is on."""
+
+    def _engine(self, db, topo, backend, smu):
+        from corecycler.tuner.config import TunerConfig
+        from corecycler.tuner.engine import TunerEngine
+
+        cfg = TunerConfig(cores_to_test=[0, 1], start_offset=-5, search_duration_seconds=1)
+        eng = TunerEngine(db=db, topology=topo, smu=smu, backend=backend, config=cfg)
+        eng._start_worker = lambda *a, **k: None  # no real worker threads
+        return eng
+
+    def _session(self, db, topo, backend, smu):
+        from unittest.mock import patch
+
+        eng = self._engine(db, topo, backend, smu)
+        with patch.object(eng, "_run_next"):
+            eng.start()
+        assert eng._apply_co(0, -5) and eng._apply_co(1, -5)
+        assert eng._apply_co(0, -10)  # mid-test offset resident at exit
+        return eng._session_id
+
+    def _smu_for(self, topo, shadow_path, *, trust=True):
+        smu = RyzenSMU(STRIX_HALO, MagicMock(), trust_writes=trust, shadow_path=shadow_path)
+        box = _Mailbox(STRIX_HALO)
+        smu._send_command = box.send
+        smu._send_rsmu_command = box.send
+        smu.check_writable = lambda: (True, "OK")
+        smu.check_smn_readable = lambda: (False, "no SMN in tests")
+        smu.set_topology(topo)
+        return smu, box
+
+    @pytest.fixture
+    def db(self):
+        from corecycler.history.db import HistoryDB
+
+        d = HistoryDB(":memory:")
+        yield d
+        d.close()
+
+    def test_resume_without_reboot_restores_baselines_and_sees_no_drift(
+        self, db, topo_single_ccd, mock_backend, boot_id, shadow_path, monkeypatch
+    ):
+        import corecycler.tuner.engine as engine_mod
+
+        monkeypatch.setattr(engine_mod, "_rebooted_since", lambda *a, **k: False)
+        smu, _ = self._smu_for(topo_single_ccd, shadow_path)
+        sid = self._session(db, topo_single_ccd, mock_backend, smu)
+
+        again, _ = self._smu_for(topo_single_ccd, shadow_path)  # app restarted, same boot
+        assert again.get_co_offset(0) == -10
+        eng = self._engine(db, topo_single_ccd, mock_backend, again)
+        drift: list[str] = []
+        eng.co_drift_detected.connect(drift.append)
+        eng.resume(sid)
+        assert drift == []
+        assert eng.status != "paused"
+        # Every value the tuner believes resident went through the write path.
+        applied = {c: v for c, v in eng._co_applied.items() if v is not None}
+        assert applied and again.shadow_offsets() == applied
+
+    def test_resume_after_reboot_starts_from_empty_shadow(
+        self, db, topo_single_ccd, mock_backend, boot_id, shadow_path
+    ):
+        smu, _ = self._smu_for(topo_single_ccd, shadow_path)
+        sid = self._session(db, topo_single_ccd, mock_backend, smu)
+
+        boot_id["id"] = "boot-B"
+        after, _ = self._smu_for(topo_single_ccd, shadow_path)
+        assert after.shadow_offsets() == {}
+        eng = self._engine(db, topo_single_ccd, mock_backend, after)
+        drift: list[str] = []
+        eng.co_drift_detected.connect(drift.append)
+        eng.resume(sid)
+        assert drift == []
+        assert eng.status != "paused"
+        applied = {c: v for c, v in eng._co_applied.items() if v is not None}
+        assert applied and after.shadow_offsets() == applied
+
+    def test_without_trust_mode_garbage_readback_pauses_resume(
+        self, db, topo_single_ccd, mock_backend, boot_id, shadow_path
+    ):
+        smu, _ = self._smu_for(topo_single_ccd, shadow_path)
+        sid = self._session(db, topo_single_ccd, mock_backend, smu)
+
+        strict, _ = self._smu_for(topo_single_ccd, shadow_path, trust=False)
+        eng = self._engine(db, topo_single_ccd, mock_backend, strict)
+        logs: list[str] = []
+        eng.log_message.connect(logs.append)
+        eng.resume(sid)
+        assert any("Baselines could not be restored" in m for m in logs)

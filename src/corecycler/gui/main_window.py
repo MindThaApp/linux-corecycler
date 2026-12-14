@@ -302,9 +302,7 @@ class MainWindow(QMainWindow):
     def _init_trust_mode(self) -> None:
         """Apply the saved trust-CO-writes options to the shared SMU driver."""
         self._co_reapplier = None
-        self._trust_label = QLabel(
-            "  \u26a0 Trust CO writes ON \u2014 CO values are assumed applied, not verified"
-        )
+        self._trust_label = QLabel("  \u26a0 Trust CO writes ON \u2014 CO values are assumed applied, not verified")
         self._trust_label.setStyleSheet(f"color: {theme.COLOR_WARN_SOFT}; font: 10px monospace;")
         self._trust_label.setToolTip("CO read-back is unsupported on this CPU; values are the app's own writes")
         self._status_bar.addPermanentWidget(self._trust_label)

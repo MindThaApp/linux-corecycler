@@ -48,6 +48,7 @@ def _read_boot_id(path: Path = BOOT_ID_PATH) -> str:
     except OSError:
         return ""
 
+
 # Sane bounds for PBO power/current limits (PPT watts, TDC/EDC amps). The firmware
 # enforces the true per-chip cap; this only rejects the unambiguously malformed:
 # non-positive (a negative wraps to a huge unsigned limit once encoded as value*1000,
