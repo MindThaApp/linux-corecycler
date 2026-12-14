@@ -30,6 +30,19 @@ def create_session(
     return db.create_tuner_session(config.to_json(), bios_version, cpu_model, context_id)
 
 
+def set_session_retest(db: HistoryDB, session_id: int, retest_json: str) -> None:
+    db.set_tuner_session_retest(session_id, retest_json)
+
+
+def save_snapshot(db: HistoryDB, session_id: int, snapshot_json: str) -> int:
+    return db.save_tuner_snapshot(session_id, snapshot_json)
+
+
+def get_latest_snapshot(db: HistoryDB) -> dict | None:
+    """Newest tested-setup snapshot row, or None."""
+    return db.get_latest_tuner_snapshot()
+
+
 def update_session_status(db: HistoryDB, session_id: int, status: str) -> None:
     db.update_tuner_session_status(session_id, status)
 

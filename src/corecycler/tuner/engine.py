@@ -35,11 +35,12 @@ from corecycler.engine.freq_cap import FreqCapper
 from corecycler.engine.memory_budget import MemoryBudgetUnavailable, memory_budget
 from corecycler.engine.parallel import ParallelStress
 from corecycler.engine.scheduler import CoreScheduler, SchedulerConfig
-from corecycler.engine.sequence import Workload, build_plan, mix_entries
+from corecycler.engine.sequence import MIX_WORKLOAD_IDS, Workload, build_plan, mix_entries
 from corecycler.monitor.msr import MSRReader
 from corecycler.smu.driver import core_map_blocked
 
 from . import persistence as tp
+from . import retest as rt
 from .config import TunerConfig
 from .state import CoreState, TunerPhase
 
@@ -510,6 +511,10 @@ class TunerEngine(QObject):
         # once a capped slot has been planned, so stop paths know to restore.
         self._freq_cap = FreqCapper()
         self._freq_cap_used = False
+        # Re-test session spec (tuner.retest.build_spec); None = a normal tune.
+        self._retest: dict | None = None
+        # (env, Fmax, power limits) for the tested-setup snapshot; injectable for tests.
+        self._capture_setup = rt.capture_setup
 
         # Clamp max_offset to CPU generation range
         if smu is not None:
@@ -535,6 +540,7 @@ class TunerEngine(QObject):
         """Start a new tuner session."""
         from corecycler.history.context import capture_system_context, find_or_create_context
 
+        self._retest = None
         self._abort_requested = False
         self._paused = False
         self._consecutive_start_failures = 0
@@ -621,6 +627,89 @@ class TunerEngine(QObject):
         self._log_zensmu_limits()
         self._run_next()
 
+    def start_retest(self, spec: dict) -> None:
+        """Start a re-test session (spec from tuner.retest.build_spec).
+
+        No search: every core starts from its tested value (or the user's
+        edited value when that test was chosen). Cores with a planned confirm
+        enter CONFIRMING with best_offset set, so a failure takes the normal
+        back-off path toward stock; cores with only hardening planned enter
+        their first planned tier; every other core keeps its tested value and
+        is done. Validation runs only the planned stages.
+        """
+        from corecycler.history.context import capture_system_context, find_or_create_context
+
+        self._abort_requested = False
+        self._paused = False
+        self._consecutive_start_failures = 0
+        self._validation_stage = 0
+        self._validation_dirty = False
+        self._validation_requeue = []
+        self._in_requeue = False
+        self._hunting = False
+        self._hunt_queue = []
+        self._soaking = False
+
+        errors = self._config.validate()
+        if errors:
+            self.log_message.emit(f"Invalid tuner config: {'; '.join(errors)}")
+            return
+        map_err = core_map_blocked(self._smu)
+        if map_err is not None:
+            self.log_message.emit(f"Cannot start: per-core CO is unavailable — {map_err}")
+            return
+        carried = {
+            c: v
+            for c, v in rt.spec_int_map(spec, "carried").items()
+            if isinstance(v, int) and not isinstance(v, bool) and c in self._topology.cores
+        }
+        if not carried:
+            self.log_message.emit("Cannot re-test: the tested setup holds no proven values for these cores.")
+            return
+        if not spec.get("items"):
+            self.log_message.emit("Nothing to re-test: no test was chosen.")
+            return
+
+        ctx = capture_system_context(self._smu, len(self._topology.cores))
+        context_id = find_or_create_context(self._db, ctx)
+        self._session_id = tp.create_session(
+            self._db,
+            self._config,
+            bios_version=ctx.bios_version,
+            cpu_model=self._topology.model_name,
+            context_id=context_id,
+        )
+        tp.set_session_retest(self._db, self._session_id, json.dumps(spec))
+        self._retest = spec
+
+        confirm = rt.spec_int_map(spec, "confirm")
+        starts = rt.spec_int_map(spec, "starts")
+        self._core_states = {}
+        for core_id, proven in sorted(carried.items()):
+            start = starts.get(core_id)
+            if not isinstance(start, int) or isinstance(start, bool):
+                start = proven
+            # Baseline stays stock: back-offs walk toward 0, and isolation keeps
+            # the other cores at stock during a per-core slot, as in a tune.
+            cs = CoreState(core_id=core_id, current_offset=start, best_offset=start, baseline_offset=0)
+            if core_id in confirm:
+                cs.phase = TunerPhase.CONFIRMING
+            else:
+                self._enter_hardening(cs)
+            self._core_states[core_id] = cs
+            tp.save_core_state(self._db, self._session_id, cs)
+            self._co_applied[core_id] = None
+
+        self._set_status("running")
+        busy = [c for c, cs in self._core_states.items() if cs.phase not in (TunerPhase.HARDENED, TunerPhase.CONFIRMED)]
+        self.log_message.emit(
+            f"Started re-test session {self._session_id} — tests: {', '.join(spec.get('items') or [])}; "
+            f"{len(busy)} core(s) with per-core tests, validation stages: "
+            f"{', '.join(spec.get('stages') or []) or 'none'}"
+        )
+        self._log_zensmu_limits()
+        self._run_next()
+
     def _log_zensmu_limits(self) -> None:
         """Log the APU power limits ZenSMU reports (if installed)."""
         from corecycler.power.zensmu import ZenSmu
@@ -666,6 +755,7 @@ class TunerEngine(QObject):
         self._config = TunerConfig.from_json(session.config_json)
         if self._smu is not None:
             self._config.clamp_max_offset(self._smu.commands.co_range)
+        self._retest = rt.load_spec(session.retest_json)
 
         # Fail closed on a corrupted/hand-edited config_json: from_json only
         # rejects wrong TYPES, so a well-typed but out-of-range value (e.g.
@@ -880,7 +970,7 @@ class TunerEngine(QObject):
         # Check if all cores are confirmed — if so, we were paused during
         # validation and should re-enter validation instead of per-core search.
         all_confirmed = all(cs.phase == TunerPhase.CONFIRMED for cs in self._core_states.values())
-        if all_confirmed and self._config.auto_validate and len(self._core_states) > 1:
+        if all_confirmed and self._wants_validation() and len(self._core_states) > 1:
             profile = {cs.core_id: cs.best_offset for cs in self._core_states.values() if cs.best_offset is not None}
             self.log_message.emit(f"Resumed session {session_id} — all cores confirmed, re-entering validation")
             self._enter_auto_validation(profile, resume_from=session)
@@ -973,6 +1063,7 @@ class TunerEngine(QObject):
         self._hunt_queue = []
         self._soaking = False
         self._session_id = session_id
+        self._retest = None  # re-validating a profile re-runs the full recipe
 
         profile = tp.get_best_profile(self._db, session_id)
         if not profile:
@@ -1051,8 +1142,8 @@ class TunerEngine(QObject):
         # --- Hardening transitions (checked before the main match) ---
         if cs.phase in (TunerPhase.HARDENING_T1, TunerPhase.HARDENING_T2):
             if passed:
-                next_tier = cs.hardening_tier_index + 1
-                if next_tier >= len(cfg.hardening_tiers):
+                next_tier = next((t for t in self._planned_tiers(core_id) if t > cs.hardening_tier_index), None)
+                if next_tier is None:
                     cs.phase = TunerPhase.HARDENED
                 else:
                     cs.hardening_tier_index = next_tier
@@ -1193,11 +1284,7 @@ class TunerEngine(QObject):
 
             case TunerPhase.CONFIRMING:
                 if passed:
-                    if cfg.hardening_tiers:
-                        cs.phase = TunerPhase.HARDENING_T1
-                        cs.hardening_tier_index = 0
-                    else:
-                        cs.phase = TunerPhase.CONFIRMED
+                    self._enter_hardening(cs)
                     cs.confirm_attempts = 0
                 else:
                     cs.confirm_attempts += 1
@@ -1302,11 +1389,7 @@ class TunerEngine(QObject):
                             # Converged: settle at the proven pass bound, then harden.
                             cs.best_offset = cs.backoff_pass_bound
                             cs.current_offset = cs.backoff_pass_bound
-                            if cfg.hardening_tiers:
-                                cs.phase = TunerPhase.HARDENING_T1
-                                cs.hardening_tier_index = 0
-                            else:
-                                cs.phase = TunerPhase.CONFIRMED
+                            self._enter_hardening(cs)
                         else:
                             # Probe the midpoint as current ONLY (never recorded as
                             # best until it passes).
@@ -1314,11 +1397,7 @@ class TunerEngine(QObject):
                             cs.current_offset = mid
                             cs.phase = TunerPhase.BACKOFF_PRECONFIRM
                     else:
-                        if cfg.hardening_tiers:
-                            cs.phase = TunerPhase.HARDENING_T1
-                            cs.hardening_tier_index = 0
-                        else:
-                            cs.phase = TunerPhase.CONFIRMED
+                        self._enter_hardening(cs)
                 else:
                     # Confirm failed — back to preconfirm, back off
                     cs.phase = TunerPhase.BACKOFF_PRECONFIRM
@@ -1340,6 +1419,59 @@ class TunerEngine(QObject):
         if self._session_id:
             tp.save_core_state(self._db, self._session_id, cs)
         self.core_state_changed.emit(cs.core_id, cs.phase, cs.current_offset)
+
+    def _planned_tiers(self, core_id: int) -> list[int]:
+        """Hardening tier indices this core runs: all of them in a normal tune,
+        only the planned ones in a re-test."""
+        n = len(self._config.hardening_tiers)
+        if self._retest is None:
+            return list(range(n))
+        raw = rt.spec_int_map(self._retest, "tiers").get(core_id)
+        if not isinstance(raw, list):
+            return []
+        return sorted({t for t in raw if isinstance(t, int) and not isinstance(t, bool) and 0 <= t < n})
+
+    def _enter_hardening(self, cs: CoreState) -> None:
+        """After a passed confirm: the first hardening tier this core runs, or done."""
+        tiers = self._planned_tiers(cs.core_id)
+        if tiers:
+            cs.hardening_tier_index = tiers[0]
+            cs.phase = TunerPhase.HARDENING_T1 if tiers[0] % 2 == 0 else TunerPhase.HARDENING_T2
+        elif self._retest is not None and self._config.hardening_tiers:
+            # Re-test: the tiers already passed at this value or a more aggressive one.
+            cs.phase = TunerPhase.HARDENED
+        else:
+            cs.phase = TunerPhase.CONFIRMED
+
+    def _confirm_restriction(self, core_id: int) -> tuple[list[str] | None, list[int] | None]:
+        """(only these workloads, only these clock steps) for a re-test confirm;
+        None = the full recipe. Anything unreadable means the full recipe."""
+        if self._retest is None:
+            return None, None
+        entry = rt.spec_int_map(self._retest, "confirm").get(core_id)
+        if not isinstance(entry, dict):
+            return None, None
+        w, s = entry.get("workloads"), entry.get("steps")
+        workloads = w if isinstance(w, list) and w and all(x in MIX_WORKLOAD_IDS for x in w) else None
+        steps = (
+            s
+            if isinstance(s, list)
+            and s
+            and all(isinstance(p, int) and not isinstance(p, bool) and 10 <= p <= 100 for p in s)
+            else None
+        )
+        return workloads, steps
+
+    def _wants_validation(self) -> bool:
+        if self._retest is not None:
+            return bool(self._retest.get("stages"))
+        return self._config.auto_validate
+
+    def _stage_planned(self, stage: int) -> bool:
+        if self._retest is None:
+            return True
+        planned = self._retest.get("stages") or []
+        return any(stage in rt.STAGE_NUMBERS.get(name, ()) for name in planned)
 
     def _enter_fine_search(self, cs: CoreState) -> None:
         """Fine search between best_offset and coarse_fail_offset."""
@@ -1568,11 +1700,15 @@ class TunerEngine(QObject):
         row, an upstream bug — is demoted to re-earn confirmation rather than
         being re-applied as truth by validation/finalize.
         """
+        carried = self._carried_proof()
         for cs in self._core_states.values():
             if cs.phase not in (TunerPhase.CONFIRMED, TunerPhase.HARDENED):
                 continue
             if cs.best_offset is None or cs.best_offset == cs.baseline_offset:
                 continue
+            held = carried.get(cs.core_id)
+            if held is not None and not self._is_more_aggressive(cs.best_offset, held):
+                continue  # a re-test carries this core's value from the tested setup
             proof = self._most_aggressive_pass(cs.core_id)
             if proof is not None and not self._is_more_aggressive(cs.best_offset, proof):
                 continue  # a pass at-or-beyond best exists — claim is backed
@@ -1583,6 +1719,18 @@ class TunerEngine(QObject):
                 f"best={claimed_best} with no logged pass to back it — demoted "
                 f"to re-confirm at {rollback}."
             )
+
+    def _carried_proof(self) -> dict[int, int]:
+        """Re-test: the tested-setup values of cores with no planned test here;
+        the snapshot that holds them is their evidence."""
+        if self._retest is None:
+            return {}
+        planned = set(rt.spec_int_map(self._retest, "confirm")) | set(rt.spec_int_map(self._retest, "tiers"))
+        return {
+            c: v
+            for c, v in rt.spec_int_map(self._retest, "carried").items()
+            if c not in planned and isinstance(v, int) and not isinstance(v, bool)
+        }
 
     def _attribute_crash_after_reboot(self, session) -> tuple[list[int], bool]:
         """Attribute a hard crash on the resume-after-reboot path.
@@ -2424,12 +2572,23 @@ class TunerEngine(QObject):
         # confirm only. Hardening tiers and validation keep their own load.
         searching = self._status != "validating" and not hardening
         confirming = searching and cs.phase in (TunerPhase.CONFIRMING, TunerPhase.BACKOFF_CONFIRMING)
+        mixed = searching and self._config.workload_mix
+        freq_steps = self._config.frequency_steps if confirming else None
+        mix_ids = None
+        if confirming:
+            # A re-test confirm may run only the added workloads or clock steps.
+            only_workloads, only_steps = self._confirm_restriction(core_id)
+            if only_workloads is not None:
+                mixed, mix_ids = True, only_workloads
+            if only_steps is not None:
+                freq_steps = only_steps
         self._start_worker(
             core_id,
             duration,
             spectrum=spectrum,
-            mixed=searching and self._config.workload_mix,
-            freq_steps=self._config.frequency_steps if confirming else None,
+            mixed=mixed,
+            freq_steps=freq_steps,
+            mix_ids=mix_ids,
         )
 
     def _fail_test_async(self, core_id: int, message: str) -> None:
@@ -2448,6 +2607,7 @@ class TunerEngine(QObject):
         spectrum: bool = False,
         mixed: bool = False,
         freq_steps: list[int] | None = None,
+        mix_ids: list[str] | None = None,
     ) -> None:
         """Launch a _TunerWorker thread for the given core.
 
@@ -2505,7 +2665,12 @@ class TunerEngine(QObject):
             if mixed or freq_steps:
                 label = f"{backend_name} {stress_mode_str} {fft_preset_str}"
                 segments = self._slot_plan(
-                    core_id, duration, Workload(label, backend, stress_config), mixed=mixed, freq_steps=freq_steps or []
+                    core_id,
+                    duration,
+                    Workload(label, backend, stress_config),
+                    mixed=mixed,
+                    freq_steps=freq_steps or [],
+                    mix_ids=mix_ids,
                 )
             plan_kwargs = {}
             if segments:
@@ -2547,10 +2712,19 @@ class TunerEngine(QObject):
         return backend if backend.is_available() else None
 
     def _slot_plan(
-        self, core_id: int, duration: int, primary: Workload, *, mixed: bool, freq_steps: list[int]
+        self,
+        core_id: int,
+        duration: int,
+        primary: Workload,
+        *,
+        mixed: bool,
+        freq_steps: list[int],
+        mix_ids: list[str] | None = None,
     ) -> list | None:
-        """Segments for one slot, or None when the slot is a plain sustained run."""
-        entries = mix_entries(self._mix_backend, self._config.mix_workloads) if mixed else []
+        """Segments for one slot, or None when the slot is a plain sustained run.
+        ``mix_ids`` narrows the rotation (a re-test of added workloads)."""
+        selected = mix_ids if mix_ids is not None else self._config.mix_workloads
+        entries = mix_entries(self._mix_backend, selected) if mixed else []
         if mixed and not entries:
             self.log_message.emit("Mixed workload: no rotation tool is installed, running the configured workload.")
         steps = list(freq_steps)
@@ -3126,7 +3300,7 @@ class TunerEngine(QObject):
         # If auto_validate is on and we just finished per-core search (not
         # already validating), enter multi-core validation instead of completing.
         if (
-            self._config.auto_validate
+            self._wants_validation()
             and self._status != "validating"
             and len(profile) > 1  # single-core has nothing to cross-validate
         ):
@@ -3137,8 +3311,9 @@ class TunerEngine(QObject):
 
         self._finalize_session(profile)
 
-    def _finalize_session(self, profile: dict[int, int]) -> None:
-        """Apply confirmed profile to SMU and emit completion."""
+    def _finalize_session(self, profile: dict[int, int], *, validated: bool = False) -> None:
+        """Apply confirmed profile to SMU and emit completion. ``validated`` =
+        reached through a clean validation pass."""
         if self._validation_dirty:
             # Invariant: DONE requires one final clean pass. The legit flow
             # (_run_validation_next's finalize sentinel) redirects a dirty pass
@@ -3175,6 +3350,10 @@ class TunerEngine(QObject):
             # A full clean pass just proved the profile; older unexplained
             # incidents are stale evidence and must not haunt the next resume.
             tp.set_unattributed_crashes(self._db, self._session_id, 0)
+            # Only a fully proven setup becomes the reference for later
+            # re-tests: validation passed, or a re-test that planned none.
+            if validated or (self._retest is not None and not self._retest.get("stages")):
+                self._save_snapshot(profile)
 
         self._validation_stage = 0
         self._validation_requeue = []
@@ -3185,6 +3364,27 @@ class TunerEngine(QObject):
         import json
 
         self.session_completed.emit(json.dumps(profile))
+
+    def _save_snapshot(self, profile: dict[int, int]) -> None:
+        """Store the tested setup this session proved (see tuner.retest)."""
+        try:
+            env, fmax, power = self._capture_setup(self._topology.model_name)
+        except Exception as e:
+            log.warning("tested-setup snapshot: reading the setup failed", exc_info=True)
+            self.log_message.emit(f"Tested setup not saved (could not read the setup: {e})")
+            return
+        snap = rt.build_snapshot(
+            self._config,
+            profile,
+            env=env,
+            fmax_mhz=fmax,
+            power=power,
+            available=lambda tool: self._mix_backend(tool) is not None,
+        )
+        if self._retest is not None:
+            snap = rt.carry_forward(snap, self._retest)
+        tp.save_snapshot(self._db, self._session_id, json.dumps(snap))
+        self.log_message.emit("Saved the tested setup: a later re-test runs only what changed.")
 
     # ------------------------------------------------------------------
     # Multi-core validation (3-stage)
@@ -3422,6 +3622,14 @@ class TunerEngine(QObject):
         if self._abort_requested or self._paused:
             return
 
+        stage = self._validation_stage
+        if 1 <= stage <= 7 and not self._stage_planned(stage):
+            # A re-test runs only its planned stages.
+            self._validation_stage = 4 if stage <= 3 else stage + 1
+            self._save_validation_pos()
+            QTimer.singleShot(0, self._run_validation_next)
+            return
+
         match self._validation_stage:
             case 1:
                 self._run_validation_stage1()
@@ -3484,7 +3692,7 @@ class TunerEngine(QObject):
                 self.log_message.emit("All validation stages passed in one clean pass")
                 self._validation_core_index = 0
                 self._validation_half_index = 0
-                self._finalize_session(profile)
+                self._finalize_session(profile, validated=True)
 
     def _run_validation_stage1(self) -> None:
         """Stage 1: test each core individually with all offsets applied."""
