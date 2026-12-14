@@ -173,9 +173,12 @@ def test_main_window_tuning_state_feeds_panel(monkeypatch):
 
     from corecycler.gui.main_window import MainWindow
 
-    fake = SimpleNamespace(_tuner_tab=SimpleNamespace(is_running=False))
+    fake = SimpleNamespace(_tuner_tab=SimpleNamespace(is_running=False), _igpu_tab=SimpleNamespace(is_running=False))
     monkeypatch.setattr("corecycler.service.service_running", lambda: False)
     assert MainWindow._tuning_active(fake) is False
+    fake._igpu_tab.is_running = True
+    assert MainWindow._tuning_active(fake) is True
+    fake._igpu_tab.is_running = False
     fake._tuner_tab.is_running = True
     assert MainWindow._tuning_active(fake) is True
     fake._tuner_tab.is_running = False
