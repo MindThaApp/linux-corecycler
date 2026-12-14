@@ -1,0 +1,11 @@
+{
+  "codename": "strix-halo",
+  "ppt_limit_w": 140.0,
+  "ppt_value_w": 15.176612,
+  "tctl_value_c": 35.413242,
+  "tctl_limit_c": 95.0,
+  "stapm_limit_w": 120.00001,
+  "stapm_value_w": 18.897282,
+  "slow_limit_w": 120.00001,
+  "slow_value_w": 11.424296
+}

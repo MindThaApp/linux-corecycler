@@ -37,6 +37,7 @@ from corecycler.gui.config_tab import ConfigTab
 from corecycler.gui.history_tab import HistoryTab
 from corecycler.gui.memory_tab import MemoryTab
 from corecycler.gui.monitor_tab import MonitorTab
+from corecycler.gui.power_tab import PowerTab
 from corecycler.gui.results_tab import ResultsTab
 from corecycler.gui.smu_tab import SMUTab
 from corecycler.gui.style import theme
@@ -233,6 +234,9 @@ class MainWindow(QMainWindow):
         self._memory_tab.memory_stress_started.connect(self._on_memory_stress_started)
         self._memory_tab.memory_stress_done.connect(self._on_memory_stress_done)
         self._tabs.addTab(self._memory_tab, "Memory")
+
+        self._power_tab = PowerTab()
+        self._tabs.addTab(self._power_tab, "Power")
 
         self._tabs.currentChanged.connect(self._on_tab_changed)
         main_layout.addWidget(self._tabs, stretch=2)

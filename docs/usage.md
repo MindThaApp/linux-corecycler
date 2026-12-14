@@ -90,6 +90,15 @@ non-zero shadow values every N minutes, for example to restore them after S3 sle
 resets CO without a reboot. A re-apply never runs across a reboot, and a rejected re-apply
 is logged as a warning.
 
+## Power tab (ZenSMU)
+
+Reads live APU power (STAPM, Fast PPT, Slow PPT as "now / limit" watts, plus Tctl) and sets
+the three limits through the separately installed [ZenSMU](https://github.com/brauliobo/zensmu)
+CLI (`zensmu`, found on `PATH` or via `CORECYCLER_ZENSMU_BIN`). Without it the tab shows a
+notice and its controls are disabled. Limits accept 15-200 W; the "Allow above 100 W" box
+passes `--allow-extreme`. Apply asks for confirmation. Limits are volatile and reset on
+reboot. The Auto-Tuner logs the reported limits when a session starts.
+
 ## Auto-Tuner
 
 The Auto-Tuner automates the entire PBO Curve Optimizer search via runtime SMU writes

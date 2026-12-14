@@ -612,7 +612,23 @@ class TunerEngine(QObject):
                 f"EDC {_fmt(ctx.edc_limit_a, 'A')}"
             )
 
+        self._log_zensmu_limits()
         self._run_next()
+
+    def _log_zensmu_limits(self) -> None:
+        """Log the APU power limits ZenSMU reports (if installed)."""
+        from corecycler.power.zensmu import ZenSmu
+
+        r = ZenSmu().telemetry()
+        if r is None:
+            return
+
+        def _w(v: float | None) -> str:
+            return f"{v:.0f} W" if v is not None else "unknown"
+
+        self.log_message.emit(
+            f"Power limits: STAPM {_w(r.stapm_limit_w)}, Slow {_w(r.slow_limit_w)}, Fast {_w(r.fast_limit_w)}"
+        )
 
     def resume(self, session_id: int) -> None:
         """Resume a crashed/paused session: attribute any crash from evidence
