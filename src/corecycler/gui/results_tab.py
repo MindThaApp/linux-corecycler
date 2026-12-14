@@ -9,7 +9,6 @@ from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QPlainTextEdit,
     QSplitter,
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from corecycler.gui.style import PENDING_VALUE, duration_str, state_label, theme
 from corecycler.gui.widgets import table_item as _item
+from corecycler.gui.widgets.columns import resizable_columns
 
 if TYPE_CHECKING:
     from corecycler.engine.scheduler import CoreTestStatus
@@ -67,12 +67,7 @@ class ResultsTab(QWidget):
         self._table = QTableWidget()
         self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels(["Core", "CCD", "Status", "Errors", "Iterations", "Time", "Last Error"])
-        header = self._table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._table)
         self._table.setColumnWidth(0, 60)
         self._table.setColumnWidth(1, 50)
         self._table.setColumnWidth(3, 60)

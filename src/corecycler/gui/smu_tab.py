@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from corecycler.config.paths import user_home
 from corecycler.gui.style import theme
+from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.smu.commands import SMUCommandSet, detect_generation, get_commands
 from corecycler.smu.driver import RyzenSMU, core_map_blocked
 
@@ -91,8 +91,7 @@ class SMUTab(QWidget):
         self._table = QTableWidget()
         self._table.setColumnCount(5)
         self._table.setHorizontalHeaderLabels(["Core", "CCD", "Current CO", "New CO", "Apply"])
-        header = self._table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        resizable_columns(self._table)
         self._table.setAlternatingRowColors(True)
         co_layout.addWidget(self._table)
 

@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLabel,
     QMenu,
@@ -31,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from corecycler.gui.style import duration_str, font_mono, phase_label, span_str, theme
 from corecycler.gui.widgets import table_item as _item
+from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.history.timefmt import format_local
 from corecycler.tuner import persistence as tp
 from corecycler.tuner.state import TunerPhase, TunerSession
@@ -142,12 +142,7 @@ class HistoryTab(QWidget):
         self._context_table.setHorizontalHeaderLabels(
             ["BIOS", "CO Profile", "PBO Scalar", "Runs", "Best Result", "Notes"]
         )
-        ctx_header = self._context_table.horizontalHeader()
-        ctx_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        ctx_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        ctx_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        ctx_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        ctx_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._context_table)
         self._context_table.setColumnWidth(0, 80)
         self._context_table.setColumnWidth(2, 80)
         self._context_table.setColumnWidth(3, 50)
@@ -171,15 +166,7 @@ class HistoryTab(QWidget):
         self._runs_table.setHorizontalHeaderLabels(
             ["Date", "Backend", "Mode", "Result", "Duration", "Status", "Cores", "BIOS"]
         )
-        header = self._runs_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._runs_table)
         self._runs_table.setColumnWidth(0, 140)
         self._runs_table.setColumnWidth(1, 70)
         self._runs_table.setColumnWidth(2, 50)
@@ -226,16 +213,7 @@ class HistoryTab(QWidget):
         self._core_results_table.setHorizontalHeaderLabels(
             ["Core", "CCD", "Cycle", "Result", "Duration", "Peak MHz", "Max C", "Vcore Range", "Error"]
         )
-        cr_header = self._core_results_table.horizontalHeader()
-        cr_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        cr_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        cr_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        cr_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        cr_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        cr_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        cr_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        cr_header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        cr_header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._core_results_table)
         self._core_results_table.setColumnWidth(0, 50)
         self._core_results_table.setColumnWidth(1, 40)
         self._core_results_table.setColumnWidth(2, 50)
@@ -587,15 +565,7 @@ class HistoryTab(QWidget):
         self._runs_table.setHorizontalHeaderLabels(
             ["Date", "Backend", "Mode", "Result", "Duration", "Status", "Cores", "BIOS"]
         )
-        header = self._runs_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._runs_table)
         self._runs_table.setColumnWidth(0, 140)
         self._runs_table.setColumnWidth(1, 70)
         self._runs_table.setColumnWidth(2, 50)
@@ -839,13 +809,7 @@ class HistoryTab(QWidget):
         self._runs_table.setSortingEnabled(False)
         self._runs_table.setColumnCount(7)
         self._runs_table.setHorizontalHeaderLabels(["Date", "Status", "CPU", "Cores", "Confirmed", "Duration", "BIOS"])
-        header = self._runs_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._runs_table)
         self._runs_table.setColumnWidth(0, 150)
         self._runs_table.setColumnWidth(1, 90)
         self._runs_table.setColumnWidth(3, 60)
@@ -939,11 +903,7 @@ class HistoryTab(QWidget):
         self._core_results_table.setHorizontalHeaderLabels(
             ["Core", "Phase", "Current Offset", "Best Offset", "Tests", "Last Result", "Confirm Attempts"]
         )
-        cr_header = self._core_results_table.horizontalHeader()
-        cr_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for i in range(7):
-            if i != 1:  # Phase column stretches
-                cr_header.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._core_results_table)
         self._core_results_table.setColumnWidth(0, 50)
         self._core_results_table.setColumnWidth(2, 100)
         self._core_results_table.setColumnWidth(3, 80)
@@ -1288,9 +1248,7 @@ class HistoryTab(QWidget):
 
         self._core_results_table.setColumnCount(len(col_headers))
         self._core_results_table.setHorizontalHeaderLabels(col_headers)
-        cr_header = self._core_results_table.horizontalHeader()
-        cr_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        cr_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        resizable_columns(self._core_results_table)
         self._core_results_table.setColumnWidth(0, 50)
 
         self._core_results_table.setRowCount(len(sorted_cores))

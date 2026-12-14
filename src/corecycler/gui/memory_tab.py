@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -30,6 +29,7 @@ from corecycler.engine.backends.base import KILLED_BY_US_CODES
 from corecycler.engine.backends.stressapptest import StressapptestBackend
 from corecycler.engine.memory_budget import memory_budget
 from corecycler.gui.style import theme
+from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.monitor.memory import DIMMInfo, SPD5118Reader, read_dimm_info
 from corecycler.smu.pmtable import PMTableReader, compute_fclk_uclk_ratio
 
@@ -254,9 +254,8 @@ class MemoryTab(QWidget):
                 "Width",
             ]
         )
-        header = self._dimm_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(PART_NUMBER_COL, QHeaderView.ResizeMode.Stretch)
+        resizable_columns(self._dimm_table)
+        self._dimm_columns_fitted = False
         self._dimm_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self._dimm_table)
 
@@ -399,6 +398,9 @@ class MemoryTab(QWidget):
             ]
             for col, text in enumerate(items):
                 self._dimm_table.setItem(row, col, QTableWidgetItem(text))
+        if self._dimms and not self._dimm_columns_fitted:
+            self._dimm_table.resizeColumnsToContents()
+            self._dimm_columns_fitted = True
 
     def _update_temperatures(self) -> None:
         temps = self._spd_reader.read_temperatures()

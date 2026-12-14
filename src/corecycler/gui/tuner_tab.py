@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -44,6 +43,7 @@ from corecycler.engine.backends.base import FFTPreset, StressMode
 from corecycler.engine.sequence import MIX_ROTATION, MIX_WORKLOAD_IDS, MIX_WORKLOAD_TOOL
 from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_label, theme
 from corecycler.gui.tool_prompt import ensure_tool
+from corecycler.gui.widgets.columns import resizable_columns, valid_widths
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
 from corecycler.service_install import TunerService, current_spec
@@ -300,7 +300,6 @@ class TunerTab(QWidget):
                 "Thermal Aborts",
             ]
         )
-        self._core_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self._core_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._core_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._core_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -331,8 +330,10 @@ class TunerTab(QWidget):
         log_header.addWidget(clear_log_btn)
 
         reset_layout_btn = QPushButton("Reset layout")
-        reset_layout_btn.setToolTip("Restore the default sizes of the settings, core table and log panes.")
-        reset_layout_btn.clicked.connect(self._reset_splitter)
+        reset_layout_btn.setToolTip(
+            "Restore the default sizes of the settings, core table and log panes, and the default column widths."
+        )
+        reset_layout_btn.clicked.connect(self._reset_layout)
         log_header.addWidget(reset_layout_btn)
 
         bottom_layout.addLayout(log_header)
@@ -350,7 +351,6 @@ class TunerTab(QWidget):
                 "Error",
             ]
         )
-        self._log_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self._log_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._log_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self._log_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -365,6 +365,7 @@ class TunerTab(QWidget):
         if not self._restore_splitter():
             self._reset_splitter(persist=False)
         splitter.splitterMoved.connect(lambda *_: self._save_splitter())
+        self._setup_columns()
 
     SERVICE_START_GRACE_S = 20
     SETTINGS_MIN_HEIGHT = 120
@@ -383,6 +384,68 @@ class TunerTab(QWidget):
         self._splitter.setSizes(sizes)
         if persist:
             self._save_splitter()
+
+    # Column widths: (table attribute, settings field). Drag an edge to resize,
+    # double-click it to fit; the last column fills the row.
+    _COLUMN_TABLES = (("_core_table", "tuner_core_columns"), ("_log_table", "tuner_log_columns"))
+
+    def _setup_columns(self) -> None:
+        from corecycler.config.settings import load_settings
+
+        settings = load_settings()
+        self._columns_save_timer = QTimer(self)
+        self._columns_save_timer.setSingleShot(True)
+        self._columns_save_timer.setInterval(500)
+        self._columns_save_timer.timeout.connect(self._save_columns)
+        self._restoring_columns = True
+        for attr, key in self._COLUMN_TABLES:
+            table = getattr(self, attr)
+            resizable_columns(table)
+            saved = valid_widths(getattr(settings, key), table.columnCount())
+            if saved is None:
+                self._default_columns(table)
+            else:
+                for col, width in enumerate(saved):
+                    table.setColumnWidth(col, width)
+            table.horizontalHeader().sectionResized.connect(self._on_column_resized)
+        self._restoring_columns = False
+
+    def _default_columns(self, table: QTableWidget) -> None:
+        table.resizeColumnsToContents()
+        if table is self._log_table:
+            # Wide enough for a full local timestamp.
+            sample = format_local("2026-12-31T23:59:59+00:00") or "2026-12-31 23:59:59"
+            table.setColumnWidth(0, table.fontMetrics().horizontalAdvance(sample) + 24)
+
+    def _on_column_resized(self, logical: int, _old: int, _new: int) -> None:
+        # The last column only fills the row: its width follows the window.
+        header = self.sender()
+        if self._restoring_columns or (header is not None and logical == header.count() - 1):
+            return
+        self._columns_save_timer.start()
+
+    def _save_columns(self) -> None:
+        from corecycler.config.settings import load_settings, save_settings
+
+        settings = load_settings()
+        for attr, key in self._COLUMN_TABLES:
+            table = getattr(self, attr)
+            setattr(settings, key, [table.columnWidth(c) for c in range(table.columnCount())])
+        save_settings(settings)
+
+    def _reset_layout(self) -> None:
+        from corecycler.config.settings import load_settings, save_settings
+
+        self._reset_splitter()
+        self._restoring_columns = True
+        for attr, _key in self._COLUMN_TABLES:
+            self._default_columns(getattr(self, attr))
+        self._restoring_columns = False
+        self._columns_save_timer.stop()
+        settings = load_settings()
+        for _attr, key in self._COLUMN_TABLES:
+            setattr(settings, key, [])
+        save_settings(settings)
 
     def _restore_splitter(self) -> bool:
         from corecycler.config.settings import load_settings

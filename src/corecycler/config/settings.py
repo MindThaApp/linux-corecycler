@@ -78,6 +78,9 @@ class AppSettings:
     co_reapply_minutes: int = 0
     # Auto-Tuner tab splitter layout (base64 QSplitter state; empty = default)
     tuner_splitter_state: str = ""
+    # Auto-Tuner core and log table column widths (empty = default)
+    tuner_core_columns: list[int] = field(default_factory=list)
+    tuner_log_columns: list[int] = field(default_factory=list)
     # Continue automatically after a crash: tuning runs in the background
     # service, which resumes after a reboot once the desktop has settled, and
     # stops resuming after this many automatic resumes of one session.
