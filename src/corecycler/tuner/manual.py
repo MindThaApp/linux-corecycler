@@ -48,8 +48,21 @@ def proven_value(cs: CoreState) -> int:
     if cs.phase in _BACKOFF and cs.backoff_pass_bound is not None:
         return cs.backoff_pass_bound
     if cs.phase in _SEARCH and cs.best_offset is not None:
+        if cs.phase == TunerPhase.CONFIRMING and cs.user_offset is not None and cs.best_offset == cs.user_offset:
+            # A typed value waiting for its confirm has not passed anything yet.
+            return cs.backoff_pass_bound if cs.backoff_pass_bound is not None else cs.baseline_offset
         return cs.best_offset
     return cs.baseline_offset
+
+
+def confirmed_value(cs: CoreState) -> int | None:
+    """The value a passed confirm backs (confirmed, hardening or a confirmed
+    back-off bound), else None: search passes and typed values do not count."""
+    if cs.phase in _CONFIRMED and cs.best_offset is not None:
+        return cs.best_offset
+    if cs.backoff_pass_bound is not None and cs.phase in (*_BACKOFF, TunerPhase.CONFIRMING):
+        return cs.backoff_pass_bound
+    return None
 
 
 def co_limits(smu=None) -> tuple[int, int]:

@@ -42,6 +42,41 @@ def default_shadow_path() -> Path:
     return user_home() / ".local" / "share" / "corecycler" / "co_shadow.json"
 
 
+def _mtime(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def clear_shadow_file(path: Path | None = None) -> bool:
+    """Empty the trust-mode shadow on disk without a driver instance (all
+    cores count as stock). True when there was nothing to clear or it worked."""
+    from corecycler.config.paths import atomic_write
+
+    path = path or default_shadow_path()
+    if not path.exists():
+        return True
+    try:
+        atomic_write(path, json.dumps({"boot_id": _read_boot_id(), "offsets": {}}, indent=2))
+    except OSError as exc:
+        log.warning("Could not clear CO shadow %s: %s", path, exc)
+        return False
+    return True
+
+
+def read_shadow_file(path: Path | None = None) -> dict[int, int]:
+    """The shadow's values for this boot ({} when absent, stale or unreadable)."""
+    path = path or default_shadow_path()
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or not data.get("boot_id") or data.get("boot_id") != _read_boot_id():
+            return {}
+        return {int(k): int(v) for k, v in data.get("offsets", {}).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
 def _read_boot_id(path: Path = BOOT_ID_PATH) -> str:
     try:
         return path.read_text().strip()
@@ -176,6 +211,9 @@ class RyzenSMU:
         self._shadow_path = shadow_path
         self._shadow: dict[int, int] = {}
         self._shadow_loaded = False
+        # mtime of the shadow file as this process last loaded or wrote it: a
+        # newer file was written by another process (e.g. a panic run).
+        self._shadow_mtime: int | None = None
         self._trust_writes = False
         self._backup: dict[int, int] | None = None
         # Legacy CCD map {core_id: ccd_index} from L3 topology, used only when
@@ -452,6 +490,7 @@ class RyzenSMU:
         because CO resets to 0 on every reboot."""
         self._shadow_loaded = True
         path = self._shadow_file()
+        self._shadow_mtime = _mtime(path)
         try:
             data = json.loads(path.read_text())
         except FileNotFoundError:
@@ -486,6 +525,25 @@ class RyzenSMU:
             atomic_write(path, json.dumps(data, indent=2))
         except OSError as exc:
             log.warning("Could not persist CO shadow to %s: %s", path, exc)
+        self._shadow_mtime = _mtime(path)
+
+    def clear_shadow(self) -> None:
+        """Forget every recorded value (all cores count as stock), so the
+        re-applier has nothing to put back. Writes nothing to the SMU."""
+        with self._smu_lock:
+            self._shadow = {}
+            self._shadow_loaded = True
+            self._save_shadow()
+
+    def _reload_shadow_if_changed(self) -> None:
+        """Pick up a shadow file another process wrote since this one last
+        loaded or wrote it (a panic run clears it from outside)."""
+        mtime = _mtime(self._shadow_file())
+        if mtime is not None and mtime != self._shadow_mtime:
+            log.info("CO shadow changed on disk — reloading it before re-applying")
+            with self._smu_lock:
+                self._shadow = {}
+            self._load_shadow()
 
     def shadow_offsets(self) -> dict[int, int]:
         """Copy of the CO values this app last wrote per core this boot."""
@@ -504,6 +562,7 @@ class RyzenSMU:
             return True
         ok = True
         with self._smu_lock:
+            self._reload_shadow_if_changed()
             for core_id, value in sorted(self._shadow.items()):
                 if value == 0:
                     continue

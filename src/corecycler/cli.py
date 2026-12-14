@@ -41,6 +41,13 @@ corecycler headless commands:
   corecycler profile list         list workload profiles and whether each is proven
   corecycler profile apply NAME [--allow-unproven]
                                   apply a stored workload profile (needs a clean tuner state)
+  corecycler panic                stop tuning and set every undervolt and clock cap to stock
+                                  (saves a record of what was live first)
+  corecycler panic --install-sudoers | --remove-sudoers
+                                  allow (or stop allowing) only the panic command to run
+                                  through sudo without a password, for a keyboard shortcut
+  corecycler restore-good [--yes] apply only proven values from the last panic record or
+                                  the newest session/tested setup (asks first without --yes)
 
 tune/resume/retest/service options:
   --trust-co-writes               trust SMU-accepted CO writes on CPUs whose CO
@@ -65,6 +72,10 @@ def cli_main(argv: list[str]) -> int:
         return cmd_status()
     if command == "profile":
         return _cmd_profile(argv[1:])
+    if command == "panic":
+        return cmd_panic(argv[1:])
+    if command == "restore-good":
+        return cmd_restore_good(argv[1:])
     if command in ("tune", "resume", "retest", "service"):
         parsed = _trust_options(argv[1:])
         if parsed is _INVALID:
@@ -147,6 +158,97 @@ def cmd_doctor() -> int:
     for line in doctor_lines(resolutions, unmet):
         print(line)
     return EXIT_REFUSED if unmet else EXIT_COMPLETED
+
+
+def _panic_hardware():
+    """(smu or None, db or None) for panic/restore; each part optional."""
+    from corecycler.config.settings import trust_co_writes_enabled
+    from corecycler.engine.topology import detect_topology
+    from corecycler.history.db import DEFAULT_DB_PATH, HistoryDB
+
+    smu = None
+    try:
+        topology = detect_topology()
+        if topology is not None and topology.cores:
+            smu = _build_smu(topology, trust_writes=trust_co_writes_enabled(load_settings()))
+    except Exception as e:
+        print(f"corecycler: SMU driver unavailable: {e}", file=sys.stderr)
+    db = None
+    try:
+        if Path(DEFAULT_DB_PATH).is_file():
+            db = HistoryDB()
+    except Exception as e:
+        print(f"corecycler: history database unavailable: {e}", file=sys.stderr)
+    return smu, db
+
+
+def cmd_panic(args: list[str], *, hardware=None, installer=None) -> int:
+    from corecycler import panic, panic_shortcut
+
+    if args in (["--install-sudoers"], ["--remove-sudoers"]):
+        inst = installer or panic_shortcut.PanicSudoers()
+        if args == ["--remove-sudoers"]:
+            ok, msg = inst.remove()
+            print(msg)
+            return EXIT_COMPLETED if ok else EXIT_REFUSED
+        user = panic_shortcut.invoking_user()
+        ok, msg = inst.install(user)
+        print(msg)
+        if not ok:
+            return EXIT_REFUSED
+        from corecycler.config.paths import invoking_uid
+
+        risky = panic_shortcut.writable_by_user(sys.executable, invoking_uid())
+        if risky:
+            print(
+                f"Note: {', '.join(risky)} can be changed by {user}, so code placed there runs as root "
+                "through this rule. Remove it with --remove-sudoers if that is not acceptable."
+            )
+        print(panic_shortcut.shortcut_help())
+        return EXIT_COMPLETED
+    if args:
+        print("usage: corecycler panic [--install-sudoers | --remove-sudoers]", file=sys.stderr)
+        return EXIT_REFUSED
+    smu, db = hardware if hardware is not None else _panic_hardware()
+    try:
+        report = panic.panic(smu=smu, db=db)
+    finally:
+        if db is not None and hardware is None:
+            db.close()
+    for line in report.lines():
+        print(line, flush=True)
+    return EXIT_COMPLETED if report.ok else 1
+
+
+def cmd_restore_good(args: list[str], *, hardware=None, ask=input) -> int:
+    from corecycler import panic
+
+    if set(args) - {"--yes"}:
+        print("usage: corecycler restore-good [--yes]", file=sys.stderr)
+        return EXIT_REFUSED
+    smu, db = hardware if hardware is not None else _panic_hardware()
+    try:
+        plan = panic.plan_restore(db)
+        for line in plan.lines():
+            print(line)
+        if not plan.offsets and plan.igpu_clock_mhz is None and not plan.limits:
+            print("Nothing to restore.")
+            return EXIT_COMPLETED
+        if "--yes" not in args:
+            try:
+                answer = ask("Apply these values? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                print("Nothing changed.")
+                return EXIT_COMPLETED
+        report = panic.restore_good(plan, smu=smu)
+    finally:
+        if db is not None and hardware is None:
+            db.close()
+    for line in report.lines():
+        print(line, flush=True)
+    return EXIT_COMPLETED if report.ok else 1
 
 
 def _trust_options(args: list[str]):
