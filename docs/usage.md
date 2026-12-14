@@ -220,6 +220,43 @@ re-applies only journaled-safe baselines and re-engages one core at a time. A cr
 pause during validation is recoverable: on resume the tuner restores the persisted
 validation cursor and continues at the exact stage and position it left off.
 
+### Continue automatically after a crash
+
+Tick **Continue automatically after a crash** in the Auto-Tuner settings (the app asks to
+confirm) to run tuning in a background service, `corecycler-tuner.service`, instead of in
+the window. The tuning then keeps going when the desktop crashes, and after a reboot it
+continues on its own:
+
+1. It waits until the desktop has settled (120 s after boot by default).
+2. It restores CPU clock limits an earlier run left capped, then puts the session's
+   recorded Fmax and STAPM/Slow/Fast limits back with ZenSMU (only values that were
+   recorded at session start and differ now). If they cannot be restored, the session is
+   not resumed under different conditions: it is left for you with the reason.
+3. It resumes the newest mid-run session. A reboot backs off the core that was under test,
+   exactly as a manual Resume would; without a reboot nothing is penalised.
+
+Crash loops are bounded twice: the resume-crash circuit breaker above (3 consecutive
+crash-resumes quarantine the session), and the service resumes one session at most 6
+times on its own. After that it leaves the session alone; the unfinished-session panel
+shows the reason and how many automatic resumes were used. Resume from the window resets
+the count. Paused and quarantined sessions are never resumed automatically.
+
+While the service tunes, the Auto-Tuner tab shows "Tuning runs in the background service"
+and follows the session from the database. Pause asks the service to stop after the
+current test; Abort stops the service, which reverts every core to its baseline. Start
+Tuning, Resume and Re-test hand the session to the service while the option is on.
+Only one tuner runs at a time: the window, a headless run and the service share one lock.
+
+The service runs as root with the same database, settings and logs as the app
+(`CORECYCLER_USER` names your user). It records the trust-CO-writes and re-apply settings
+and the tool paths found when it was installed or last started from the app. Its output
+goes to the journal: `journalctl -u corecycler-tuner.service`.
+
+To stop it, untick the option (while no session runs in the service), or run
+`sudo systemctl disable --now corecycler-tuner.service` (a session it is running is
+aborted, and its cores revert to their baselines). The headless equivalent of the
+service is `corecycler service`.
+
 ### State machine
 
 ```text

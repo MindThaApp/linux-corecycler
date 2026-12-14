@@ -333,3 +333,26 @@ class TestResumeEvidence:
         eng.core_states[0].best_offset = -30
         eng._reconcile_confirmed_evidence()
         assert eng.core_states[0].phase == TunerPhase.CONFIRMING
+
+
+class TestSessionRecordsLimits:
+    """The Fmax and power limits a session starts under are stored on it, so
+    the background service can put them back after a reboot."""
+
+    def _engine(self, db, topo, backend, limits):
+        eng = TunerEngine(db, topo, FakeSMU(), backend, TunerConfig(cores_to_test=sorted(topo.cores)))
+        eng._read_limits = lambda: limits
+        eng._start_worker = lambda *a, **k: None
+        return eng
+
+    def test_start_stores_fmax_and_power_limits(self, db, topo_single_ccd, mock_backend):
+        eng = self._engine(db, topo_single_ccd, mock_backend, (4800.0, dict(POWER)))
+        eng.start()
+        stored = json.loads(tp.get_session(db, eng.session_id).limits_json)
+        assert stored == {"fmax_mhz": 4800.0, **POWER}
+
+    def test_nothing_readable_stores_nothing(self, db, topo_single_ccd, mock_backend):
+        none = {"stapm_w": None, "slow_w": None, "fast_w": None}
+        eng = self._engine(db, topo_single_ccd, mock_backend, (None, none))
+        eng.start()
+        assert tp.get_session(db, eng.session_id).limits_json == ""

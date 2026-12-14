@@ -82,3 +82,48 @@ class TestFixSudoOwnership:
         f.write_text("x")
         with patch("os.geteuid", return_value=0), patch("os.chown", side_effect=OSError):
             paths.fix_sudo_ownership(f)
+
+
+class TestOwnerFromEnvironment:
+    def test_root_service_uses_the_named_users_home(self, monkeypatch):
+        from unittest.mock import patch
+
+        from corecycler.config import paths
+
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        monkeypatch.setenv(paths.OWNER_ENV, "alice")
+        entry = type("E", (), {"pw_dir": "/home/alice", "pw_uid": 1001, "pw_gid": 1002})()
+        with patch("os.geteuid", return_value=0), patch("pwd.getpwnam", return_value=entry):
+            assert paths.user_home().as_posix() == "/home/alice"
+            assert paths.invoking_uid() == 1001
+
+    def test_sudo_user_wins_over_the_service_owner(self, monkeypatch):
+        from unittest.mock import patch
+
+        from corecycler.config import paths
+
+        monkeypatch.setenv("SUDO_USER", "bob")
+        monkeypatch.setenv(paths.OWNER_ENV, "alice")
+        entry = type("E", (), {"pw_dir": "/home/bob"})()
+        with patch("os.geteuid", return_value=0), patch("pwd.getpwnam", return_value=entry) as getpw:
+            assert paths.user_home().as_posix() == "/home/bob"
+        getpw.assert_called_with("bob")
+
+    def test_ownership_repair_uses_the_service_owner(self, tmp_path, monkeypatch):
+        from unittest.mock import patch
+
+        from corecycler.config import paths
+
+        for var in ("SUDO_USER", "SUDO_UID", "SUDO_GID"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv(paths.OWNER_ENV, "alice")
+        f = tmp_path / "x"
+        f.write_text("")
+        entry = type("E", (), {"pw_dir": "/home/alice", "pw_uid": 1001, "pw_gid": 1002})()
+        with (
+            patch("os.geteuid", return_value=0),
+            patch("pwd.getpwnam", return_value=entry),
+            patch("os.chown") as chown,
+        ):
+            paths.fix_sudo_ownership(f)
+        chown.assert_called_once_with(f, 1001, 1002)

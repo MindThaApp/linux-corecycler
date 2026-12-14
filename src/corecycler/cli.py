@@ -549,6 +549,7 @@ def cmd_service(
     sleep: Callable[[float], None] | None = None,
     uptime: Callable[[], float] | None = None,
     run=None,
+    lock_wait_ms: int = 10_000,
     trust_co_writes: bool | None = None,
     co_reapply_minutes: int | None = None,
 ) -> int:
@@ -576,7 +577,7 @@ def cmd_service(
     run = run or cmd_run
     QCoreApplication.instance() or QCoreApplication(sys.argv[:1])
 
-    lock = svc.acquire_tuner_lock(wait_ms=10_000)
+    lock = svc.acquire_tuner_lock(wait_ms=lock_wait_ms)
     if lock is None:
         print("corecycler service: a tuner is already running -- not starting a second one", file=sys.stderr)
         return EXIT_LOCKED
