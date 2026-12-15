@@ -606,6 +606,10 @@ def cmd_run(
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
+    if resume_id is not None or auto_resume:
+        # A resumed session keeps its saved config, but the stop temperature
+        # is an app setting: use the current one.
+        engine.stop_temperature_c = load_settings().tuner_stop_temp_c
     if resume_id is not None:
         engine.resume(resume_id)
     elif auto_resume:

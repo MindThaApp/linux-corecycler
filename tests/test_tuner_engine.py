@@ -2850,3 +2850,25 @@ class TestEventLoopDeferral:
             eng._start_worker(99, 60)  # core 99 does not exist → start failure
         otf.assert_not_called()  # NOT re-entered synchronously
         qtimer.singleShot.assert_called_once()
+
+
+class TestResumeStopTemperature:
+    def test_resume_uses_current_stop_temperature(self, db, simple_topology, mock_smu, mock_backend):
+        cfg = TunerConfig(cores_to_test=[0, 1], search_duration_seconds=1, max_temperature_c=95.0)
+        eng = TunerEngine(db=db, topology=simple_topology, smu=mock_smu, backend=mock_backend, config=cfg)
+        sid = tp.create_session(db, cfg, "", "")
+        msgs: list[str] = []
+        eng.log_message.connect(msgs.append)
+        eng.stop_temperature_c = 100.0
+        eng.resume(sid)
+        assert eng._config.max_temperature_c == 100.0
+        assert "Test stop temperature: 100 °C" in msgs
+        eng.abort()
+
+    def test_resume_keeps_saved_value_when_not_overridden(self, db, simple_topology, mock_smu, mock_backend):
+        cfg = TunerConfig(cores_to_test=[0, 1], search_duration_seconds=1, max_temperature_c=92.0)
+        eng = TunerEngine(db=db, topology=simple_topology, smu=mock_smu, backend=mock_backend, config=cfg)
+        sid = tp.create_session(db, cfg, "", "")
+        eng.resume(sid)
+        assert eng._config.max_temperature_c == 92.0
+        eng.abort()

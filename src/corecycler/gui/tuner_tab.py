@@ -98,6 +98,16 @@ def _tool_installed(tool: str) -> bool:
         return False
 
 
+STOP_TEMP_MIN_C = 80
+STOP_TEMP_MAX_C = 105
+STOP_WARNING_TEXT = "Tests will stop when the chip starts throttling"
+
+
+def stop_below_tctl(stop_c: float, tctl_c: float | None) -> bool:
+    """True when the test-stop temperature is at or below the chip's Tctl max."""
+    return tctl_c is not None and stop_c <= tctl_c
+
+
 class TunerTab(QWidget):
     """Auto-Tuner tab for the main window."""
 
@@ -815,6 +825,33 @@ class TunerTab(QWidget):
         )
         timing_layout.addRow(self._estimate_label)
 
+        from corecycler.config.settings import load_settings
+
+        stop_row = QHBoxLayout()
+        self._stop_temp_spin = QSpinBox()
+        self._stop_temp_spin.setRange(STOP_TEMP_MIN_C, STOP_TEMP_MAX_C)
+        self._stop_temp_spin.setSingleStep(1)
+        self._stop_temp_spin.setSuffix(" \u00b0C")
+        self._stop_temp_spin.setValue(load_settings().tuner_stop_temp_c)
+        self._stop_temp_spin.setToolTip(
+            "Safety backstop. The test stops if the CPU passes this temperature. "
+            "Set it above the chip's own slow-down temperature (Tctl) so normal "
+            "throttling doesn't end tests."
+        )
+        stop_row.addWidget(self._stop_temp_spin)
+        self._tctl_label = QLabel("Tctl: unknown")
+        self._tctl_label.setToolTip("The chip's own slow-down temperature (Tctl max), read from the ZenSMU limits.")
+        stop_row.addWidget(self._tctl_label)
+        stop_row.addStretch()
+        timing_layout.addRow("Stop test above:", stop_row)
+        self._stop_warn_label = QLabel(STOP_WARNING_TEXT)
+        self._stop_warn_label.setStyleSheet("color: #e08a00;")
+        self._stop_warn_label.setVisible(False)
+        timing_layout.addRow("", self._stop_warn_label)
+        self._tctl_c: float | None = None
+        self._stop_temp_spin.valueChanged.connect(self._on_stop_temp_changed)
+        QTimer.singleShot(0, self._read_tctl)
+
         right_col.addWidget(timing_group)
 
         for w in (
@@ -848,8 +885,35 @@ class TunerTab(QWidget):
         btn_row.addStretch()
         parent_layout.addLayout(btn_row)
 
+    def _on_stop_temp_changed(self, value: int) -> None:
+        from corecycler.config.settings import load_settings, save_settings
+
+        settings = load_settings()
+        settings.tuner_stop_temp_c = int(value)
+        save_settings(settings)
+        self._refresh_stop_warning()
+
+    def _read_tctl(self) -> None:
+        """Read the chip's Tctl max once (one ZenSMU call, off the hot path)."""
+        try:
+            from corecycler.power.zensmu import ZenSmu
+
+            zen = ZenSmu()
+            pbo = zen.pbo_get() if zen.available() else None
+        except (OSError, ValueError) as e:
+            log.info("Tctl max not readable: %s", e)
+            pbo = None
+        self._tctl_c = pbo.tctl_c if pbo is not None else None
+        self._refresh_stop_warning()
+
+    def _refresh_stop_warning(self) -> None:
+        tctl = self._tctl_c
+        self._tctl_label.setText(f"Tctl: {tctl:g} \u00b0C" if tctl is not None else "Tctl: unknown")
+        self._stop_warn_label.setVisible(stop_below_tctl(self._stop_temp_spin.value(), tctl))
+
     def _get_config(self) -> TunerConfig:
         return TunerConfig(
+            max_temperature_c=float(self._stop_temp_spin.value()),
             start_offset=self._start_offset_spin.value(),
             coarse_step=self._coarse_step_spin.value(),
             fine_step=self._fine_step_spin.value(),
@@ -1357,6 +1421,9 @@ class TunerTab(QWidget):
             )
             self._wire_engine()
 
+        # The stop temperature is an app setting, not part of the saved session.
+        self._engine.stop_temperature_c = float(self._stop_temp_spin.value())
+
         # The engine runs the session's SAVED config — mirror it into the
         # config panel so the boxes show what is actually being executed.
         session = tp.get_session(self._db, session_id) if self._db else None
@@ -1415,6 +1482,7 @@ class TunerTab(QWidget):
         backend = self._get_backend()
         if backend is None:
             return
+        self._engine.stop_temperature_c = float(self._stop_temp_spin.value())
         self._engine.validate_profile(self._engine.session_id)
         if self._engine.status not in ACTIVE_STATUSES:
             QMessageBox.warning(

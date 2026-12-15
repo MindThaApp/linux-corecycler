@@ -87,6 +87,9 @@ class AppSettings:
     auto_resume_service: bool = False
     service_settle_seconds: int = 120
     service_max_auto_resumes: int = 6
+    # Auto-Tuner safety backstop: a test stops above this CPU temperature (C).
+    # Applied to every run, including resumed sessions (overrides saved config).
+    tuner_stop_temp_c: int = 95
 
     @property
     def active_profile(self) -> TestProfile:

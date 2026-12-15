@@ -456,6 +456,9 @@ class TunerEngine(QObject):
         self._smu = smu
         self._backend = backend
         self._config = config or TunerConfig()
+        # Set by the GUI/service before resume(): replaces the saved session's
+        # max_temperature_c, which would otherwise be frozen at its start value.
+        self.stop_temperature_c: float | None = None
         self._work_dir = work_dir or resolve_work_dir() / "tuner"
 
         self._msr = MSRReader()
@@ -782,6 +785,13 @@ class TunerEngine(QObject):
             f"Fast {_w(power.get('fast_w'))}{fmax_text}"
         )
 
+    def _apply_stop_temperature(self) -> None:
+        """Use the current stop temperature instead of the one saved with the session."""
+        if self.stop_temperature_c is None:
+            return
+        self._config.max_temperature_c = float(self.stop_temperature_c)
+        self.log_message.emit(f"Test stop temperature: {self._config.max_temperature_c:g} \u00b0C")
+
     def resume(self, session_id: int) -> None:
         """Resume a crashed/paused session: attribute any crash from evidence
         first, then restore baselines, then continue where the cursor points."""
@@ -810,6 +820,7 @@ class TunerEngine(QObject):
             return
 
         self._config = TunerConfig.from_json(session.config_json)
+        self._apply_stop_temperature()
         if self._smu is not None:
             self._config.clamp_max_offset(self._smu.commands.co_range)
         self._retest = rt.load_spec(session.retest_json)
@@ -1134,6 +1145,7 @@ class TunerEngine(QObject):
         session = tp.get_session(self._db, session_id)
         if session:
             self._config = TunerConfig.from_json(session.config_json)
+            self._apply_stop_temperature()
             if self._smu is not None:
                 self._config.clamp_max_offset(self._smu.commands.co_range)
             # Fail closed on a corrupted config_json, exactly as resume()/start().

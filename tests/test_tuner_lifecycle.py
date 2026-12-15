@@ -131,3 +131,25 @@ class TestSetTestRunning:
         tab._engine.status = "paused"
         tab.set_test_running(False)
         assert not tab._start_btn.isEnabled()
+
+
+class TestStopTemperatureWarning:
+    def test_warning_shown_only_when_stop_at_or_below_tctl(self):
+        from corecycler.gui.tuner_tab import stop_below_tctl
+
+        assert stop_below_tctl(95, 95.0)
+        assert stop_below_tctl(90, 95.0)
+        assert not stop_below_tctl(100, 95.0)
+        assert not stop_below_tctl(95, None)
+
+    def test_label_follows_spin_and_tctl(self):
+        tab = _tab()
+        tab._tctl_c = 95.0
+        tab._stop_temp_spin.blockSignals(True)
+        tab._stop_temp_spin.setValue(95)
+        tab._refresh_stop_warning()
+        assert not tab._stop_warn_label.isHidden()
+        assert tab._tctl_label.text() == "Tctl: 95 °C"
+        tab._stop_temp_spin.setValue(100)
+        tab._refresh_stop_warning()
+        assert tab._stop_warn_label.isHidden()
