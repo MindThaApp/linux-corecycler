@@ -193,6 +193,17 @@ def test_restore_last_known_good_asks_and_writes_the_proven_value():
     assert "Restore last known good" in igt.load_state().log[-1]
 
 
+def test_manual_igpu_co_refuses_while_tuning_and_applies_otherwise(monkeypatch):
+    tab, zen, _ = _tab()
+    monkeypatch.setattr(it.QMessageBox, "warning", lambda *a, **k: None)
+    monkeypatch.setattr(it.IgpuTab, "is_running", property(lambda self: True))
+    assert tab.apply_manual(-5) is False
+    assert zen.values == []
+    monkeypatch.setattr(it.IgpuTab, "is_running", property(lambda self: False))
+    assert tab.apply_manual(-5) is True
+    assert zen.values == [-5] and tab.last_igpu_co == -5
+
+
 def test_start_hands_over_to_the_service(monkeypatch):
     from corecycler import service_install
 

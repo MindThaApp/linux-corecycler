@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+_IGPU_WARNING = "iGPU undervolt can freeze the GPU and end your desktop session; it caused a crash on this machine."
 CAUTION_TEXT = (
     "An iGPU failure freezes the graphics chip. The screen can hang, the desktop can restart, "
     "and open apps may close without saving.\n\n"
@@ -118,6 +119,7 @@ class IgpuTab(QWidget):
         self._tuner_kw = tuner_kw or {}
         self._worker: IgpuWorker | None = None
         self._lock = None
+        self.last_igpu_co: int | None = None
         self._build()
         self._clear_leftover()
         st = igt.load_state()
@@ -193,6 +195,18 @@ class IgpuTab(QWidget):
         self.resume_btn.clicked.connect(self.resume)
         self.restore_btn.clicked.connect(self.restore_good)
         self.apply_btn.clicked.connect(self.apply_result)
+
+        manual = QGroupBox("Manual iGPU Curve Optimizer")
+        mrow = QHBoxLayout(manual)
+        mrow.addWidget(QLabel("iGPU CO"))
+        self.manual_spin = _spin(igt.HARD_FLOOR, 0, 0, _IGPU_WARNING)
+        mrow.addWidget(self.manual_spin)
+        self.manual_apply_btn = _button("Apply", _IGPU_WARNING, mrow)
+        self.manual_zero_btn = _button("Set to 0", "Set the iGPU Curve Optimizer back to 0 (stock).", mrow)
+        mrow.addStretch()
+        root.addWidget(manual)
+        self.manual_apply_btn.clicked.connect(lambda: self.apply_manual(self.manual_spin.value()))
+        self.manual_zero_btn.clicked.connect(lambda: self.apply_manual(0))
 
         status = QGroupBox("Status")
         sv = QVBoxLayout(status)
@@ -399,6 +413,30 @@ class IgpuTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "Restore last known good", text)
         self.refresh()
+
+    def apply_manual(self, value: int) -> bool:
+        """Set the iGPU Curve Optimizer by hand. Refuses while any tuner runs."""
+        if self.is_running:
+            QMessageBox.warning(self, "iGPU Curve Optimizer", "A tuner is running; stop it first.")
+            return False
+        if value != 0 and not self._ask(
+            "Apply iGPU Curve Optimizer", f"Set the iGPU Curve Optimizer to {value}?\n\n{_IGPU_WARNING}"
+        ):
+            return False
+        lock = svc.acquire_tuner_lock()
+        if lock is None:
+            QMessageBox.warning(self, "iGPU Curve Optimizer", "Another tuner is running; stop it first.")
+            return False
+        try:
+            ok, msg = self._zen_obj().run_write(igt.co_args(value))
+        finally:
+            lock.unlock()
+        self._append(f"Manual iGPU CO {value}: {'done' if ok else msg}")
+        if ok:
+            self.last_igpu_co = value
+        else:
+            QMessageBox.warning(self, "iGPU Curve Optimizer", msg)
+        return ok
 
     def apply_result(self) -> None:
         st = igt.load_state()

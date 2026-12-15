@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
-    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -42,7 +41,6 @@ from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_
 from corecycler.power.zensmu import (
     ACTIVE_PROFILE,
     APU_MODES,
-    CO_RESET,
     PBO_RESET,
     PERSIST_ACTIONS,
     RESET_BASELINE,
@@ -56,7 +54,6 @@ from corecycler.power.zensmu import (
     ZenInfo,
     ZenSmu,
     apu_set_args,
-    co_set_args,
     pbo_set_args,
     profile_fmax,
     shaper_set_args,
@@ -70,12 +67,12 @@ _ADVANCED_TITLE = "Advanced: set now (until reboot)"
 _ADVANCED_TIP = "Changes hardware immediately. Workload profiles apply the same settings and override these."
 log = logging.getLogger(__name__)
 
-_IGPU_WARNING = "iGPU undervolt can freeze the GPU and end your desktop session; it caused a crash on this machine."
 _BOOT_NOTE = (
     "This applies at every boot. If the tune crashes during boot, zensmu's boot-loop crash guard "
     "blocks auto-apply on the next boot until you clear it (zensmu profile clear-guard)."
 )
 _NOT_SUPPORTED = " (not supported on this CPU)"
+_CO_READONLY_TIP = "Read-only. Set per-core values in the Curve Optimizer tab so automatic re-apply keeps them."
 _CO_READBACK_NOTE = "Current values: unknown (read-back unsupported)"
 
 # key, label, lo, hi, suffix, tooltip
@@ -185,7 +182,6 @@ class ZenSmuTab(QWidget):
         # Asked before a clock goes above the proven one (gui.clock_raise_dialog).
         self._clock_guard = clock_guard
         # The iGPU CO this tab last applied (None = unknown), for the panic record.
-        self.last_igpu_co: int | None = None
         self._igpu_clock = igpu_clock or IgpuClock()
         self._igpu_boot = igpu_boot or IgpuBoot()
         self._boot = BootStatus(False, None, 5)
@@ -197,7 +193,6 @@ class ZenSmuTab(QWidget):
         self._prefilled = False
         self._pbo_prefilled = False
         self._caps: frozenset[str] = frozenset()
-        self._co_soft_min: int | None = None
         self._profiles: list[dict] = []
         self._setup_ui()
         self._sample.connect(self._on_sample)
@@ -420,22 +415,11 @@ class ZenSmuTab(QWidget):
     def _build_co(self) -> None:
         box, v = self._group("Curve Optimizer (via ZenSMU)")
         self._groups["co"] = box
+        box.setToolTip(_CO_READONLY_TIP)
         self._co_note = QLabel(_CO_READBACK_NOTE)
         self._co_note.setStyleSheet(f"color: {theme.COLOR_MUTED};")
         v.addWidget(self._co_note)
-        form = QFormLayout()
-        v.addLayout(form)
-        self._co_all = _Spin(-50, 50)
-        self._co_all.setToolTip("All-core offset (negative = undervolt). Per-core values override it.")
-        form.addRow("All cores", self._co_all)
-        self._co_grid = QGridLayout()
-        v.addLayout(self._co_grid)
-        self._co_cores: list[_Spin] = []
         row = QHBoxLayout()
-        self._co_btn = self._button("Apply CO", "Write the changed all-core and per-core offsets.", self._apply_co, row)
-        self._co_reset_btn = self._button(
-            "Reset CO", "Set every Curve Optimizer margin to 0 (co reset).", self._reset_co, row
-        )
         self._co_check_btn = self._button(
             "Check undervolt is applied",
             "Briefly loads one core and compares power and clock at 0 and at the test value. "
@@ -445,15 +429,6 @@ class ZenSmuTab(QWidget):
         )
         row.addStretch()
         v.addLayout(row)
-        self._igpu = _Spin(-50, 50, unset=False)
-        self._igpu.setToolTip(_IGPU_WARNING)
-        self._igpu.prefill(0)
-        igrow = QHBoxLayout()
-        igrow.addWidget(QLabel("iGPU CO"))
-        igrow.addWidget(self._igpu)
-        self._igpu_btn = self._button("Apply iGPU CO", _IGPU_WARNING, self._apply_igpu, igrow)
-        igrow.addStretch()
-        v.addLayout(igrow)
         self._build_igpu_clock()
 
     def _open_co_check(self) -> None:
@@ -789,8 +764,6 @@ class ZenSmuTab(QWidget):
         for key, sp in self._pbo.items():
             sp.setEnabled(self._pbo_cap[key] in caps)
         gate("co", "curve_optimizer_write" in caps)
-        self._igpu.setEnabled("igpu_co" in caps)
-        self._igpu_btn.setEnabled("igpu_co" in caps)
         read_ok = "curve_optimizer_read" in caps
         self._co_note.setText("" if read_ok else _CO_READBACK_NOTE)
         self._co_note.setVisible(not read_ok)
@@ -807,18 +780,7 @@ class ZenSmuTab(QWidget):
 
     def _set_co_bounds(self, info: ZenInfo) -> None:
         lo, hi = info.co_min, info.co_max
-        for sp in (self._co_all, self._igpu, self._sh_all, *self._sh_band.values()):
-            sp.set_bounds(lo, hi)
-        self._igpu.prefill(0)
-        self._co_soft_min = info.co_soft_min
-        while len(self._co_cores) < info.physical_cores:
-            i = len(self._co_cores)
-            sp = _Spin(lo, hi)
-            sp.setToolTip(f"Curve Optimizer offset for core {i} (negative = undervolt).")
-            self._co_cores.append(sp)
-            self._co_grid.addWidget(QLabel(f"C{i}"), i // 4, (i % 4) * 2)
-            self._co_grid.addWidget(sp, i // 4, (i % 4) * 2 + 1)
-        for sp in self._co_cores:
+        for sp in (self._sh_all, *self._sh_band.values()):
             sp.set_bounds(lo, hi)
 
     # --- async reads -----------------------------------------------------------
@@ -947,41 +909,6 @@ class ZenSmuTab(QWidget):
 
     def _reset_pbo(self) -> None:
         self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits.")
-
-    def _check_co(self, values: list[int]) -> str | None:
-        soft = self._co_soft_min
-        if soft is not None and not self._extreme.isChecked() and any(v < soft for v in values):
-            return f"Values below {soft} need 'Allow extreme values'"
-        return None
-
-    def _apply_co(self) -> None:
-        all_v = self._co_all.sent()
-        cores = {i: int(v) for i, sp in enumerate(self._co_cores) if (v := sp.sent()) is not None}
-        if all_v is None and not cores:
-            self._say("Nothing changed")
-            return
-        err = self._check_co(([int(all_v)] if all_v is not None else []) + list(cores.values()))
-        if err:
-            self._say(err)
-            return
-        args = co_set_args(all_core=int(all_v) if all_v is not None else None, per_core=cores or None)
-        self._run_confirmed("Apply Curve Optimizer", args, "Too aggressive an offset can crash or corrupt work.")
-
-    def _apply_igpu(self) -> None:
-        v = self._igpu.sent()
-        if v is None:
-            self._say("Nothing changed")
-            return
-        err = self._check_co([int(v)])
-        if err:
-            self._say(err)
-            return
-        if self._run_confirmed("Apply iGPU Curve Optimizer", co_set_args(igpu=int(v)), _IGPU_WARNING):
-            self.last_igpu_co = int(v)
-
-    def _reset_co(self) -> None:
-        if self._run_confirmed("Reset Curve Optimizer", CO_RESET, "Sets every Curve Optimizer margin (and iGPU) to 0."):
-            self.last_igpu_co = 0
 
     def _apply_shaper_all(self) -> None:
         v = self._sh_all.sent()

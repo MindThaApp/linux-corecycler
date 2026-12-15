@@ -350,7 +350,7 @@ class MainWindow(QMainWindow):
             report = panic.panic(
                 smu=getattr(self._smu_tab, "smu", None),
                 db=self._history_db,
-                igpu_co=self._zensmu_tab.last_igpu_co,
+                igpu_co=self._igpu_tab.last_igpu_co,
                 abort_engine=abort,
             )
         finally:
