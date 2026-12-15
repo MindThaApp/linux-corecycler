@@ -2464,12 +2464,18 @@ class TunerTab(QWidget):
             self._status_label.setText("Status: Tuning runs in the background service")
             return
         self._service_session_id = session.id
+        states = tp.load_core_states(self._db, session.id)
+        done = sum(cs.phase in (TunerPhase.CONFIRMED, TunerPhase.HARDENED) for cs in states.values())
+        testing = [c for c, cs in states.items() if cs.in_test]
+        progress = f"{done} of {len(states)} cores done" + (f", testing core {testing[0]}" if testing else "")
         self._status_label.setText(
-            f"Status: Tuning runs in the background service \u2014 session #{session.id} "
-            f"({status_label(session.status)})"
+            f"Status: {status_label(session.status)} in the background service \u2014 session #{session.id}, {progress}"
         )
-        for cs in tp.load_core_states(self._db, session.id).values():
+        for core_id, cs in states.items():
             self._fill_core_row(cs, session.id)
+            # The side panel follows the service session too, not only an in-window engine.
+            self.tuner_core_testing.emit(core_id, "testing" if cs.in_test else _PHASE_TO_GRID.get(cs.phase, "pending"))
+            self.tuner_core_info.emit(core_id, cs.current_offset, cs.phase)
         # Rebuild the log only when it grew, so scrolling and selection survive.
         count = len(tp.get_test_log(self._db, session.id))
         if count != self._service_log_count:

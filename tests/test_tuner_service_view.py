@@ -247,3 +247,32 @@ class TestViewer:
         _session(db)
         tab = _tab(db)
         assert "off" in tab._summary_service.text()
+
+
+class TestViewerSidebarAndProgress:
+    def test_side_panel_follows_the_service_session(self, db, monkeypatch):
+        sid = _session(db)
+        tp.save_core_state(
+            db, sid, CoreState(core_id=0, phase=TunerPhase.COARSE_SEARCH, current_offset=-10, in_test=True)
+        )
+        monkeypatch.setattr(svc, "service_running", lambda: True)
+        tab = _tab(db)
+        states, infos = {}, {}
+        tab.tuner_core_testing.connect(lambda c, s: states.__setitem__(c, s))
+        tab.tuner_core_info.connect(lambda c, o, p: infos.__setitem__(c, o))
+        tab._poll_service()
+        assert states[0] == "testing"  # the core under test, not "pending"
+        assert states[1] != "pending"  # confirmed
+        assert infos == {0: -10, 1: -5}
+
+    def test_status_says_how_far_the_session_is(self, db, monkeypatch):
+        sid = _session(db)
+        tp.save_core_state(
+            db, sid, CoreState(core_id=0, phase=TunerPhase.COARSE_SEARCH, current_offset=-10, in_test=True)
+        )
+        monkeypatch.setattr(svc, "service_running", lambda: True)
+        tab = _tab(db)
+        tab._poll_service()
+        text = tab._status_label.text()
+        assert "1 of 2 cores done" in text
+        assert "testing core 0" in text
