@@ -222,3 +222,22 @@ def test_default_is_tuning_reads_lock(tmp_path, monkeypatch):
     assert wl.default_is_tuning()
     (tmp_path / svc.LOCK_NAME).write_text("99999999\n")
     assert not wl.default_is_tuning()
+
+
+def test_power_step_lifts_zensmu_100w_guard_only_for_power():
+    # The app bounds watts itself (15-200 W) and the firmware clamps to the
+    # board; zensmu's generic 100 W guard would refuse a stock 132 W STAPM.
+    zen = MagicMock()
+    seen = []
+
+    def run_write(args, allow_extreme=False, preview=False):
+        seen.append((args[0], allow_extreme))
+        return True, "ok"
+
+    zen.run_write.side_effect = run_write
+    igpu = MagicMock()
+    igpu.set_max.return_value = (True, "ok")
+    igpu.reset.return_value = (True, "ok")
+    wl.apply(_p(), zen, igpu, RESULTS, is_tuning=lambda: False)
+    assert ("apu", True) in seen
+    assert all(extreme is False for group, extreme in seen if group != "apu")

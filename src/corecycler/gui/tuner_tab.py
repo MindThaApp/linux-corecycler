@@ -2436,6 +2436,17 @@ class TunerTab(QWidget):
         self._set_running_state(False)
         self._status_label.setText("Status: Idle")
         self._check_resume()
+        self._report_service_failure()
+
+    def _report_service_failure(self) -> None:
+        """Say why the background service quit, once per failed run."""
+        failure = TunerService().last_failure()
+        if failure is None or failure[0] == getattr(self, "_reported_failure_id", None):
+            return
+        self._reported_failure_id = failure[0]
+        self._status_label.setText("Status: Background service stopped with an error")
+        log.info("[tuner] Background service stopped: %s", failure[1].replace("\n", " | "))
+        QMessageBox.warning(self, "Tuning stopped", f"The background service stopped:\n\n{failure[1]}")
 
     def _refresh_service_view(self) -> None:
         if not self._db:

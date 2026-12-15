@@ -38,10 +38,17 @@ def apply_session_limits(
         lines.append(f"Session Fmax set to {cfg.session_fmax_mhz} MHz")
     if cfg.session_power_w:
         stapm, slow, fast = cfg.session_power_w
-        ok, msg = zen.set_limits(stapm, slow, fast)
-        if not ok:
+        # The app bounds watts itself; zensmu's generic 100 W guard would refuse stock limits.
+        ok, msg = zen.set_limits(stapm, slow, fast, allow_extreme=True)
+        if not ok and "firmware clamped" in msg:
+            # Not above the board ceiling: zensmu reports the cap (and may roll back); safe to run.
+            lines.append(
+                f"Session power limits {stapm}/{slow}/{fast} W capped by the board (actual limits logged next): {msg}"
+            )
+        elif not ok:
             return False, [*lines, f"Session power limits {stapm}/{slow}/{fast} W could not be set: {msg}"]
-        lines.append(f"Session power limits set to {stapm}/{slow}/{fast} W")
+        else:
+            lines.append(f"Session power limits set to {stapm}/{slow}/{fast} W")
     if cfg.session_igpu_mhz:
         ok, msg = (igpu or IgpuClock()).set_max(cfg.session_igpu_mhz)
         if not ok:

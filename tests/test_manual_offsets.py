@@ -199,7 +199,7 @@ class TestSessionLimits:
                 self.calls.append(args)
                 return True, "Done"
 
-            def set_limits(self, *w):
+            def set_limits(self, *w, **_):
                 self.calls.append(list(w))
                 return True, "ok"
 

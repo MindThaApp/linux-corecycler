@@ -43,6 +43,9 @@ class FakeService:
         self.calls.append(("enable", spec))
         return self.result
 
+    def last_failure(self):
+        return None
+
     def disable(self):
         self.calls.append(("disable",))
         return self.result

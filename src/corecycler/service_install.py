@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
 from corecycler.service import SERVICE_NAME
-from corecycler.systemd_files import MARKER, SystemdManaged
+from corecycler.systemd_files import MARKER, SYSTEMCTL_TIMEOUT, SystemdManaged
 
 log = logging.getLogger(__name__)
 
@@ -198,6 +199,47 @@ class TunerService(SystemdManaged):
             return False, "The background service is not installed"
         ok, err = self._systemctl("start", "--no-block", SERVICE_NAME)
         return (True, "") if ok else (False, f"systemctl start failed: {err}")
+
+    def last_failure(self) -> tuple[str, str] | None:
+        """(run id, reason) when the service's last run ended in failure, else None.
+
+        The reason is that one run's own messages from the journal, without the
+        log-format lines and systemd's exit lines.
+        """
+        if self._dry:
+            return None
+        try:
+            r = self._run(
+                ["systemctl", "is-failed", SERVICE_NAME], capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT
+            )
+            if r.returncode != 0:
+                return None
+            r = self._run(
+                ["systemctl", "show", "-p", "InvocationID", "--value", SERVICE_NAME],
+                capture_output=True,
+                text=True,
+                timeout=SYSTEMCTL_TIMEOUT,
+            )
+            run_id = (r.stdout or "").strip()
+            if not run_id:
+                return run_id, "The background service stopped with an error."
+            r = self._run(
+                ["journalctl", f"_SYSTEMD_INVOCATION_ID={run_id}", "-o", "cat", "--no-pager", "-q"],
+                capture_output=True,
+                text=True,
+                timeout=SYSTEMCTL_TIMEOUT,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            log.info("Service failure reason not readable: %s", e)
+            return None
+        lines = [
+            ln.strip()
+            for ln in (r.stdout or "").splitlines()
+            if ln.strip()
+            and not re.match(r"\d{4}-\d{2}-\d{2} \d", ln)  # log-format lines
+            and SERVICE_NAME not in ln  # systemd's own exit lines
+        ]
+        return run_id, "\n".join(lines[-6:]) or "The background service stopped with an error."
 
     def stop(self) -> tuple[bool, str]:
         """Abort the running session: SIGTERM reverts every core to its baseline."""

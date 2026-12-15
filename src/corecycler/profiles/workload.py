@@ -375,6 +375,12 @@ def default_is_tuning() -> bool:
     return first.isdigit() and Path("/proc", first).exists()
 
 
+def _extreme(argv, allow_extreme: bool) -> bool:
+    """Power limits pass zensmu's generic 100 W guard: the app bounds watts
+    itself (MIN_WATTS-MAX_WATTS) and the firmware clamps to the board."""
+    return allow_extreme or (len(argv) > 0 and argv[0] == "apu")
+
+
 def apply(
     profile: WorkloadProfile,
     zensmu: ZenSmu,
@@ -401,7 +407,7 @@ def apply(
         for s in plan.steps:
             if s.argv is None:
                 continue
-            ok, text = zensmu.run_write(list(s.argv), allow_extreme=allow_extreme, preview=True)
+            ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme), preview=True)
             report.previews.append(f"{s.label}: {text}")
             if not ok:
                 report.ok = False
@@ -417,7 +423,7 @@ def apply(
             report.done.append(s.label)
             continue
         if s.argv is not None:
-            ok, text = zensmu.run_write(list(s.argv), allow_extreme=allow_extreme)
+            ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme))
         elif s.igpu and s.igpu[0] == "set_max":
             ok, text = igpu.set_max(s.igpu[1])
         else:
