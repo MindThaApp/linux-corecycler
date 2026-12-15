@@ -295,3 +295,25 @@ def test_resume_from_history_resumes_an_aborted_session():
     ):
         tab.resume_from_history(8)
     assert resumed == [8]
+
+
+def test_abort_click_leaves_resume_clickable():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    tab = _tuner_tab()
+    tab._db = MagicMock()
+    tab._db.list_recoverable_tuner_sessions.return_value = [SimpleNamespace(id=8, status="aborted")]
+    tab._db.latest_session_activity.return_value = None
+    engine = MagicMock()
+    engine.core_states = {}
+    # The engine reports idle from inside abort(), as the real one does.
+    engine.abort.side_effect = lambda: tab._on_status_changed("idle")
+    tab._engine = engine
+    with (
+        patch.object(tab, "_release_tuner_lock"),
+        patch.object(tab, "_refresh_session_summary"),
+        patch.object(tab, "_refresh_retest_panel"),
+    ):
+        tab._on_abort()
+    assert tab._resume_btn.isEnabled()

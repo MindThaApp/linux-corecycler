@@ -2063,10 +2063,20 @@ class TunerTab(QWidget):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _has_recoverable_session(self) -> bool:
+        if not self._db:
+            return False
+        try:
+            return bool(self._db.list_recoverable_tuner_sessions(limit=1))
+        except Exception as e:  # an unreadable history must not break the buttons
+            log.info("Recoverable sessions not readable: %s", e)
+            return False
+
     def _set_running_state(self, running: bool) -> None:
         self._start_btn.setEnabled(not running)
         self._pause_btn.setEnabled(running)
-        self._resume_btn.setEnabled(False)
+        # Stopped: Resume stays live while any session can be picked up again.
+        self._resume_btn.setEnabled(not running and self._has_recoverable_session())
         self._abort_btn.setEnabled(running)
         self._config_container.setEnabled(not running)
         if running:
