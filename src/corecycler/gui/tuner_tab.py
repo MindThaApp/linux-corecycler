@@ -147,11 +147,17 @@ class _LeaveSpin(QSpinBox):
     def __init__(self, lo: int, hi: int, suffix: str, step: int) -> None:
         super().__init__()
         self._lo = lo
+        self._unit = suffix
         self.setRange(0, hi)
         self.setSingleStep(step)
         self.setSuffix(suffix)
         self.setSpecialValueText("Leave")
         self.editingFinished.connect(self._raise_to_min)
+
+    def show_current(self, value: float | None) -> None:
+        """Show the value in force next to Leave, so Leave is not a blank."""
+        now = "unknown" if value is None else f"{round(value)}{self._unit}"
+        self.setSpecialValueText(f"Leave (now {now})")
 
     def stepBy(self, steps: int) -> None:
         v = self.value()
@@ -168,6 +174,19 @@ class _LeaveSpin(QSpinBox):
     def _raise_to_min(self) -> None:
         if 0 < self.value() < self._lo:
             super().setValue(self._lo)
+
+
+def _read_current_limits():
+    """The clocks and limits in force now (workload CurrentState), or None."""
+    from corecycler.power.igpu_clock import IgpuClock
+    from corecycler.power.zensmu import ZenSmu
+    from corecycler.profiles import workload as wl
+
+    try:
+        return wl.current_state(ZenSmu(), IgpuClock())[0]
+    except Exception as e:  # a missing tool or unreadable sysfs leaves the labels plain
+        log.info("Current clocks and limits not readable: %s", e)
+        return None
 
 
 class TunerTab(QWidget):
@@ -1039,6 +1058,20 @@ class TunerTab(QWidget):
         for spin in (self._session_fmax_spin, *self._session_power_spins, self._session_igpu_spin):
             spin.valueChanged.connect(self._on_session_limit_edited)
         return box
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        # Read after the tab is painted: zensmu takes a moment.
+        QTimer.singleShot(0, self._refresh_session_current)
+
+    def _refresh_session_current(self) -> None:
+        """Label each Leave with the value in force now."""
+        cur = _read_current_limits()
+        self._session_fmax_spin.show_current(cur.fmax_mhz if cur else None)
+        limits = cur.limits if cur and cur.limits else (None, None, None)
+        for spin, watts in zip(self._session_power_spins, limits, strict=True):
+            spin.show_current(watts)
+        self._session_igpu_spin.show_current(cur.igpu_max_mhz if cur else None)
 
     def _reload_session_profiles(self) -> None:
         """List the workload profiles; keeps the current choice when it still exists."""

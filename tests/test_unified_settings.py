@@ -198,3 +198,32 @@ def test_use_profile_automatic_igpu_fills_leave(qapp):
     combo.setCurrentIndex(idx)
     combo.activated.emit(idx)
     assert tab._session_igpu_spin.value() == 0
+
+
+# --- Leave shows the value in force ------------------------------------------------
+
+
+def test_session_leave_shows_current_values():
+    from corecycler.gui import tuner_tab as tt
+    from corecycler.profiles.workload import CurrentState
+
+    tab = _tuner_tab()
+    state = CurrentState(fmax_mhz=5100.0, igpu_max_mhz=2800, limits=(132, 152, 154))
+    with patch.object(tt, "_read_current_limits", return_value=state):
+        tab._refresh_session_current()
+    assert tab._session_fmax_spin.specialValueText() == "Leave (now 5100 MHz)"
+    assert [s.specialValueText() for s in tab._session_power_spins] == [
+        "Leave (now 132 W)",
+        "Leave (now 152 W)",
+        "Leave (now 154 W)",
+    ]
+    assert tab._session_igpu_spin.specialValueText() == "Leave (now 2800 MHz)"
+
+
+def test_session_leave_unreadable_says_unknown():
+    from corecycler.gui import tuner_tab as tt
+
+    tab = _tuner_tab()
+    with patch.object(tt, "_read_current_limits", return_value=None):
+        tab._refresh_session_current()
+    assert tab._session_fmax_spin.specialValueText() == "Leave (now unknown)"
