@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import atomic_write
+from corecycler.power import cpu_online
 from corecycler.power.zensmu import (
     APU_MODES,
     CO_RESET,
@@ -53,6 +54,7 @@ class WorkloadProfile:
     fast_w: int = 55
     mode: str | None = None
     flat_power: bool = False
+    cores: str = "all"  # one of cpu_online.MODES
 
     def limits(self) -> tuple[int, int, int]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
@@ -97,9 +99,13 @@ def _clean_profile(raw: object) -> WorkloadProfile | None:
         return None
     known = WorkloadProfile.__dataclass_fields__
     try:
-        return WorkloadProfile(**{k: v for k, v in raw.items() if k in known})
+        prof = WorkloadProfile(**{k: v for k, v in raw.items() if k in known})
     except TypeError:
         return None
+    if prof.cores not in cpu_online.MODES:
+        log.warning("profile %r has unknown cores %r; using all", prof.name, prof.cores)
+        prof.cores = "all"
+    return prof
 
 
 def default_autoswitch() -> dict:
@@ -265,6 +271,7 @@ class Step:
     label: str
     argv: tuple[str, ...] | None = None  # a zensmu write
     igpu: tuple | None = None  # ("set_max", mhz) | ("reset",)
+    cores: str | None = None  # a cpu_online mode
 
 
 @dataclass(frozen=True)
@@ -285,6 +292,7 @@ def plan_apply(
     current: CurrentState | None = None,
     allow_unproven: bool = False,
     card_max_mhz: int | None = None,
+    cpu_base: Path | None = None,
 ) -> Plan:
     """Ordered writes. Lowering a clock: clock first, then its CO. Raising: CO
     first, then the clock, so deep CO never meets a higher clock. Limits are
@@ -300,6 +308,8 @@ def plan_apply(
     err = ZenSmu.validate_limits(*limits)
     if err:
         return Plan(refused=err, proof=proof)
+    if profile.cores not in cpu_online.MODES:
+        return Plan(refused=f"Cores must be one of {', '.join(cpu_online.MODES)}", proof=proof)
     cpu = find_result(results, profile.cpu_result)
     gpu = find_result(results, profile.gpu_result)
     if cpu is None or gpu is None:
@@ -336,6 +346,9 @@ def plan_apply(
     limits_raise = cur.limits is None or any(n > o for n, o in zip(limits, cur.limits, strict=True))
     body = [s for s in (*cpu_steps, *gpu_steps) if s is not None]
     steps = [*body, limit_step] if limits_raise else [limit_step, *body]
+    cbase = cpu_base or cpu_online.SYS_CPU
+    if profile.cores != "all" or not cpu_online.current_state(cbase).all_online:
+        steps.append(Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores))
     return Plan(tuple(steps), None, proof)
 
 
@@ -374,12 +387,13 @@ def apply(
     is_tuning: Callable[[], bool] | None = None,
     current: CurrentState | None = None,
     card_max_mhz: int | None = None,
+    cpu_base: Path | None = None,
 ) -> ApplyReport:
     """Preview (optional) then write each step; on the first failure roll back."""
     if (is_tuning or default_is_tuning)():
         return ApplyReport(False, "A tuning session is running; profiles cannot be applied now")
     results = list_results() if results is None else list(results)
-    plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz)
+    plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base)
     if plan.refused:
         return ApplyReport(False, plan.refused)
     report = ApplyReport(True, "")
@@ -394,6 +408,14 @@ def apply(
                 report.message = f"Preview failed ({s.label}): {text}; nothing was changed"
                 return report
     for s in plan.steps:
+        if s.cores is not None:
+            cr = cpu_online.apply_mode(s.cores, cpu_base or cpu_online.SYS_CPU)
+            if not cr.ok:
+                report.ok = False
+                report.message = f"{s.label} failed: {cr.message}"
+                return report
+            report.done.append(s.label)
+            continue
         if s.argv is not None:
             ok, text = zensmu.run_write(list(s.argv), allow_extreme=allow_extreme)
         elif s.igpu and s.igpu[0] == "set_max":

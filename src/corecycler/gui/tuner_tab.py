@@ -46,6 +46,7 @@ from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.gui.widgets.columns import resizable_columns, valid_widths
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
+from corecycler.power import cpu_online
 from corecycler.service_install import TunerService, current_spec
 from corecycler.tuner import persistence as tp
 from corecycler.tuner import retest as rt
@@ -1071,6 +1072,11 @@ class TunerTab(QWidget):
             QMessageBox.warning(self, "Error", "Database or topology not available")
             return False
 
+        blocked = cpu_online.cores_blocked()
+        if blocked:
+            QMessageBox.warning(self, "Cores switched off", blocked)
+            return False
+
         if self._service_view or svc.service_running():
             QMessageBox.warning(
                 self,
@@ -1380,6 +1386,10 @@ class TunerTab(QWidget):
 
     def _resume_session(self, session_id: int) -> None:
         """Resume a specific tuner session by ID."""
+        blocked = cpu_online.cores_blocked()
+        if blocked:
+            QMessageBox.warning(self, "Cores switched off", blocked)
+            return
         if self._service_view or svc.service_running():
             QMessageBox.warning(self, "Session Active", "Tuning already runs in the background service.")
             return

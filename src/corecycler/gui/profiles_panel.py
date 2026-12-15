@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from corecycler.gui.style import theme
 from corecycler.gui.zensmu_tab import ZenSmuTab
+from corecycler.power import cpu_online
 from corecycler.power.igpu_clock import IgpuClock
 from corecycler.power.zensmu import APU_MODES, MAX_WATTS, MIN_WATTS, ZenSmu
 from corecycler.profiles import results as res
@@ -160,6 +161,13 @@ class ProfilesPanel(QGroupBox):
         self._flat.toggled.connect(lambda on: (self._slow.setEnabled(not on), self._fast.setEnabled(not on)))
         self._mode = QComboBox()
         self._mode.addItems(["(unchanged)", *APU_MODES])
+        self._cores = QComboBox()
+        for mode in cpu_online.MODES:
+            self._cores.addItem(cpu_online.MODE_LABELS[mode], mode)
+        self._cores.setToolTip(
+            "Switch CPU cores off while this profile is active. Helps some games; usually slower for AI. "
+            "Undone by an all-cores profile or a reboot."
+        )
         ig = QHBoxLayout()
         ig.addWidget(self._igpu_auto)
         ig.addWidget(self._igpu_mhz)
@@ -174,6 +182,7 @@ class ProfilesPanel(QGroupBox):
             ("Fast PPT", self._fast),
             ("", self._flat),
             ("Mode", self._mode),
+            ("Cores", self._cores),
         ):
             form.addRow(label, w)
         v.addLayout(form)
@@ -324,6 +333,7 @@ class ProfilesPanel(QGroupBox):
         self._slow.setEnabled(not p.flat_power)
         self._fast.setEnabled(not p.flat_power)
         self._mode.setCurrentIndex(max(self._mode.findText(p.mode or "(unchanged)"), 0))
+        self._cores.setCurrentIndex(max(self._cores.findData(p.cores), 0))
 
     def _from_editor(self) -> wl.WorkloadProfile:
         mode = self._mode.currentText()
@@ -338,6 +348,7 @@ class ProfilesPanel(QGroupBox):
             fast_w=self._fast.value(),
             mode=None if mode == "(unchanged)" else mode,
             flat_power=self._flat.isChecked(),
+            cores=self._cores.currentData() or "all",
         )
 
     def _save(self) -> None:

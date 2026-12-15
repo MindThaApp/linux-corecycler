@@ -38,6 +38,7 @@ from corecycler.engine.parallel import ParallelStress
 from corecycler.engine.scheduler import CoreScheduler, SchedulerConfig
 from corecycler.engine.sequence import MIX_WORKLOAD_IDS, Workload, build_plan, mix_entries
 from corecycler.monitor.msr import MSRReader
+from corecycler.power import cpu_online
 from corecycler.smu.driver import core_map_blocked
 
 from . import persistence as tp
@@ -556,6 +557,10 @@ class TunerEngine(QObject):
 
     def start(self) -> None:
         """Start a new tuner session."""
+        blocked = cpu_online.cores_blocked()
+        if blocked:
+            self.log_message.emit(blocked)
+            return
         from corecycler.history.context import capture_system_context, find_or_create_context
 
         self._retest = None
@@ -670,6 +675,10 @@ class TunerEngine(QObject):
         """
         from corecycler.history.context import capture_system_context, find_or_create_context
 
+        blocked = cpu_online.cores_blocked()
+        if blocked:
+            self.log_message.emit(blocked)
+            return
         self._abort_requested = False
         self._paused = False
         self._consecutive_start_failures = 0
@@ -802,6 +811,10 @@ class TunerEngine(QObject):
             self.log_message.emit(
                 "Resume ignored: the current test is still finishing (pause takes effect after it completes)."
             )
+            return
+        blocked = cpu_online.cores_blocked()
+        if blocked:
+            self.log_message.emit(blocked)
             return
         self._abort_requested = False
         self._paused = False
