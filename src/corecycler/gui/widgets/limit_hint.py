@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import weakref
 
-from PySide6.QtWidgets import QAbstractSpinBox, QHBoxLayout, QLabel, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QHBoxLayout, QLabel, QWidget
 
 from corecycler.gui.style import theme
 from corecycler.power import board_limits
@@ -26,7 +26,14 @@ class HintRow(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
-        lay.addWidget(spin, 1)
+        # The red border sits on a frame around the box: a style sheet on the
+        # spin box itself replaces its native arrows and breaks them.
+        self.frame = QFrame()
+        self.frame.setObjectName("limitFrame")
+        inner = QHBoxLayout(self.frame)
+        inner.setContentsMargins(2, 2, 2, 2)
+        inner.addWidget(spin)
+        lay.addWidget(self.frame, 1)
         self.hint = QLabel()
         self.hint.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;")
         self.hint.setToolTip("This board caps the limit here; a higher value is clamped to it.")
@@ -39,10 +46,10 @@ class HintRow(QWidget):
     def update_hint(self, *_args) -> None:
         cap = board_limits.over(self.field, self.spin.value())
         if cap is None:
-            self.spin.setStyleSheet("")
+            self.frame.setStyleSheet("")
             self.hint.hide()
             return
-        self.spin.setStyleSheet(f"border: 2px solid {theme.COLOR_FAIL};")
+        self.frame.setStyleSheet(f"#limitFrame {{ border: 2px solid {theme.COLOR_FAIL}; border-radius: 3px; }}")
         self.hint.setText(f"max {cap} W")
         self.hint.show()
 
