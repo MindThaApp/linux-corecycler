@@ -57,6 +57,7 @@ from corecycler.gui.stop_temp import (
 from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_label, theme
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.gui.widgets.columns import resizable_columns, valid_widths
+from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
 from corecycler.power import cpu_online
@@ -396,7 +397,7 @@ class TunerTab(QWidget):
         splitter.addWidget(settings_scroll)
 
         # Core status table
-        self._core_table = QTableWidget()
+        self._core_table = FoldedTable()
         self._core_table.setColumnCount(9)
         self._core_table.setHorizontalHeaderLabels(
             [
@@ -411,10 +412,10 @@ class TunerTab(QWidget):
                 "Thermal Aborts",
             ]
         )
-        self._core_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._core_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectItems)
         self._core_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._core_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
-        self._core_table.currentCellChanged.connect(self._on_core_selected)
+        self._core_table.currentLogicalCellChanged.connect(self._on_core_selected)
         self._install_copy_shortcut(self._core_table)
         self._core_table.verticalHeader().setDefaultSectionSize(self.CORE_ROW_HEIGHT)
         self._core_table.setMinimumHeight(self.CORE_ROW_HEIGHT * self.CORE_MIN_ROWS + 40)
@@ -608,7 +609,7 @@ class TunerTab(QWidget):
         )
         search_layout.addRow("", self._per_core_start_check)
         core_ids = sorted(self._topology.cores) if self._topology else []
-        self._per_core_start_table = QTableWidget(len(core_ids), 2)
+        self._per_core_start_table = FoldedTable(len(core_ids), 2)
         self._per_core_start_table.setHorizontalHeaderLabels(["Core", "Start"])
         self._per_core_start_table.verticalHeader().setVisible(False)
         self._per_core_start_table.setMaximumHeight(160)
@@ -2016,7 +2017,10 @@ class TunerTab(QWidget):
 
     def _copy_table_selection(self, table: QTableWidget) -> None:
         """Copy selected rows (or all rows if none selected) as tab-separated text."""
-        rows = sorted({idx.row() for idx in table.selectedIndexes()})
+        if isinstance(table, FoldedTable):
+            rows = table.selectedLogicalRows()
+        else:
+            rows = sorted({idx.row() for idx in table.selectedIndexes()})
         if not rows:
             rows = list(range(table.rowCount()))
         if not rows:

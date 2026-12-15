@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 from corecycler.gui.style import duration_str, font_mono, phase_label, span_str, theme
 from corecycler.gui.widgets import table_item as _item
 from corecycler.gui.widgets.columns import resizable_columns
+from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.history.timefmt import format_local
 from corecycler.tuner import persistence as tp
 from corecycler.tuner.state import TunerPhase, TunerSession
@@ -208,7 +209,7 @@ class HistoryTab(QWidget):
         self._tuner_actions_row.setVisible(False)
         detail_layout.addWidget(self._tuner_actions_row)
 
-        self._core_results_table = QTableWidget()
+        self._core_results_table = FoldedTable()
         self._core_results_table.setColumnCount(9)
         self._core_results_table.setHorizontalHeaderLabels(
             ["Core", "CCD", "Cycle", "Result", "Duration", "Peak MHz", "Max C", "Vcore Range", "Error"]
@@ -506,6 +507,7 @@ class HistoryTab(QWidget):
         if rc == 0:
             self._core_results_table.setMaximumHeight(0)
             return
+        rc = self._core_results_table.visual_row_count()
         row_h = self._core_results_table.rowHeight(0)
         if row_h < 10:
             row_h = 30

@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -26,6 +25,7 @@ from corecycler.config.paths import user_home
 from corecycler.config.settings import trust_forced_by_env
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.columns import resizable_columns
+from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.smu.commands import SMUCommandSet, detect_generation, get_commands
 from corecycler.smu.driver import RyzenSMU, core_map_blocked
 
@@ -89,7 +89,7 @@ class SMUTab(QWidget):
         co_group = QGroupBox("Per-Core Curve Optimizer Offsets")
         co_layout = QVBoxLayout(co_group)
 
-        self._table = QTableWidget()
+        self._table = FoldedTable()
         self._table.setColumnCount(5)
         self._table.setHorizontalHeaderLabels(["Core", "CCD", "Current CO", "New CO", "Apply"])
         resizable_columns(self._table)

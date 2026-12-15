@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from corecycler.gui.style import PENDING_VALUE, duration_str, state_label, theme
 from corecycler.gui.widgets import table_item as _item
 from corecycler.gui.widgets.columns import resizable_columns
+from corecycler.gui.widgets.folded_table import FoldedTable
 
 if TYPE_CHECKING:
     from corecycler.engine.scheduler import CoreTestStatus
@@ -64,7 +65,7 @@ class ResultsTab(QWidget):
         splitter = QSplitter(Qt.Orientation.Vertical)
 
         # results table
-        self._table = QTableWidget()
+        self._table = FoldedTable()
         self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels(["Core", "CCD", "Status", "Errors", "Iterations", "Time", "Last Error"])
         resizable_columns(self._table)
