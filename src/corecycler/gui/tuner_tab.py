@@ -41,12 +41,33 @@ from PySide6.QtWidgets import (
 from corecycler import service as svc
 from corecycler.engine.backends.base import FFTPreset, StressMode
 from corecycler.engine.sequence import MIX_ROTATION, MIX_WORKLOAD_IDS, MIX_WORKLOAD_TOOL
+from corecycler.gui.stop_temp import (
+    STOP_TEMP_LABEL,
+    STOP_TEMP_MAX_C,
+    STOP_TEMP_MIN_C,
+    STOP_TEMP_TOOLTIP,
+    STOP_WARNING_TEXT,
+    TCTL_TOOLTIP,
+    read_tctl_max,
+    save_stop_temp,
+    stop_below_tctl,
+    stop_temp_bus,
+    tctl_text,
+)
 from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_label, theme
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.gui.widgets.columns import resizable_columns, valid_widths
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
 from corecycler.power import cpu_online
+from corecycler.power.limits_ranges import (
+    FMAX_MAX_MHZ,
+    FMAX_MIN_MHZ,
+    IGPU_MAX_MHZ,
+    IGPU_MIN_MHZ,
+    WATTS_MAX,
+    WATTS_MIN,
+)
 from corecycler.service_install import TunerService, current_spec
 from corecycler.tuner import persistence as tp
 from corecycler.tuner import retest as rt
@@ -56,6 +77,8 @@ from corecycler.tuner.estimate import confirm_seconds, estimate_seconds, format_
 from corecycler.tuner.state import TunerPhase
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from corecycler.engine.backends.base import StressBackend
     from corecycler.engine.topology import CPUTopology
     from corecycler.history.db import HistoryDB
@@ -99,14 +122,52 @@ def _tool_installed(tool: str) -> bool:
         return False
 
 
-STOP_TEMP_MIN_C = 80
-STOP_TEMP_MAX_C = 105
-STOP_WARNING_TEXT = "Tests will stop when the chip starts throttling"
+MANUAL_LIMITS = "(manual)"
 
 
-def stop_below_tctl(stop_c: float, tctl_c: float | None) -> bool:
-    """True when the test-stop temperature is at or below the chip's Tctl max."""
-    return tctl_c is not None and stop_c <= tctl_c
+class _PopupRefreshCombo(QComboBox):
+    """A combo box that refreshes its items each time its list opens."""
+
+    def __init__(self, refresh: Callable[[], None]) -> None:
+        super().__init__()
+        self._refresh = refresh
+
+    def showPopup(self) -> None:
+        self._refresh()
+        super().showPopup()
+
+
+class _LeaveSpin(QSpinBox):
+    """0 means Leave (keep the current value); otherwise a value in [lo, hi].
+
+    Stepping up from Leave jumps to ``lo``, stepping down from ``lo`` goes
+    back to Leave, and a typed value below ``lo`` is raised to it.
+    """
+
+    def __init__(self, lo: int, hi: int, suffix: str, step: int) -> None:
+        super().__init__()
+        self._lo = lo
+        self.setRange(0, hi)
+        self.setSingleStep(step)
+        self.setSuffix(suffix)
+        self.setSpecialValueText("Leave")
+        self.editingFinished.connect(self._raise_to_min)
+
+    def stepBy(self, steps: int) -> None:
+        v = self.value()
+        if v == 0 and steps > 0:
+            self.setValue(self._lo)
+        elif 0 < v <= self._lo and steps < 0:
+            self.setValue(0)
+        else:
+            super().stepBy(steps)
+
+    def setValue(self, value: int) -> None:
+        super().setValue(self._lo if 0 < value < self._lo else value)
+
+    def _raise_to_min(self) -> None:
+        if 0 < self.value() < self._lo:
+            super().setValue(self._lo)
 
 
 class TunerTab(QWidget):
@@ -834,23 +895,20 @@ class TunerTab(QWidget):
         self._stop_temp_spin.setSingleStep(1)
         self._stop_temp_spin.setSuffix(" \u00b0C")
         self._stop_temp_spin.setValue(load_settings().tuner_stop_temp_c)
-        self._stop_temp_spin.setToolTip(
-            "Safety backstop. The test stops if the CPU passes this temperature. "
-            "Set it above the chip's own slow-down temperature (Tctl) so normal "
-            "throttling doesn't end tests."
-        )
+        self._stop_temp_spin.setToolTip(STOP_TEMP_TOOLTIP)
         stop_row.addWidget(self._stop_temp_spin)
-        self._tctl_label = QLabel("Tctl: unknown")
-        self._tctl_label.setToolTip("The chip's own slow-down temperature (Tctl max), read from the ZenSMU limits.")
+        self._tctl_label = QLabel(tctl_text(None))
+        self._tctl_label.setToolTip(TCTL_TOOLTIP)
         stop_row.addWidget(self._tctl_label)
         stop_row.addStretch()
-        timing_layout.addRow("Stop test above:", stop_row)
+        timing_layout.addRow(STOP_TEMP_LABEL, stop_row)
         self._stop_warn_label = QLabel(STOP_WARNING_TEXT)
         self._stop_warn_label.setStyleSheet(f"color: {theme.COLOR_WARN};")
         self._stop_warn_label.setVisible(False)
         timing_layout.addRow("", self._stop_warn_label)
         self._tctl_c: float | None = None
         self._stop_temp_spin.valueChanged.connect(self._on_stop_temp_changed)
+        stop_temp_bus().changed.connect(self._on_shared_stop_temp)
         QTimer.singleShot(0, self._read_tctl)
 
         right_col.addWidget(timing_group)
@@ -887,29 +945,25 @@ class TunerTab(QWidget):
         parent_layout.addLayout(btn_row)
 
     def _on_stop_temp_changed(self, value: int) -> None:
-        from corecycler.config.settings import load_settings, save_settings
-
-        settings = load_settings()
-        settings.tuner_stop_temp_c = int(value)
-        save_settings(settings)
+        save_stop_temp(value)
         self._refresh_stop_warning()
+
+    def _on_shared_stop_temp(self, value: int) -> None:
+        """The Stress Test tab changed the shared CPU stop temperature."""
+        if self._stop_temp_spin.value() != value:
+            self._stop_temp_spin.blockSignals(True)
+            self._stop_temp_spin.setValue(value)
+            self._stop_temp_spin.blockSignals(False)
+            self._refresh_stop_warning()
 
     def _read_tctl(self) -> None:
         """Read the chip's Tctl max once (one ZenSMU call, off the hot path)."""
-        try:
-            from corecycler.power.zensmu import ZenSmu
-
-            zen = ZenSmu()
-            pbo = zen.pbo_get() if zen.available() else None
-        except (OSError, ValueError) as e:
-            log.info("Tctl max not readable: %s", e)
-            pbo = None
-        self._tctl_c = pbo.tctl_c if pbo is not None else None
+        self._tctl_c = read_tctl_max()
         self._refresh_stop_warning()
 
     def _refresh_stop_warning(self) -> None:
         tctl = self._tctl_c
-        self._tctl_label.setText(f"Tctl: {tctl:g} \u00b0C" if tctl is not None else "Tctl: unknown")
+        self._tctl_label.setText(tctl_text(tctl))
         self._stop_warn_label.setVisible(stop_below_tctl(self._stop_temp_spin.value(), tctl))
 
     def _get_config(self) -> TunerConfig:
@@ -958,32 +1012,74 @@ class TunerTab(QWidget):
         )
         form = QFormLayout(box)
         form.setSpacing(6)
-        self._session_fmax_spin = QSpinBox()
-        self._session_fmax_spin.setRange(0, 7000)
-        self._session_fmax_spin.setSingleStep(25)
-        self._session_fmax_spin.setSuffix(" MHz")
-        self._session_fmax_spin.setSpecialValueText("Leave")
+        self._session_profile_combo = _PopupRefreshCombo(self._reload_session_profiles)
+        self._session_profile_combo.setToolTip(
+            "Fill Fmax, power and iGPU clock from a workload profile. Changing a value\n"
+            "by hand switches back to (manual). An automatic iGPU cap fills Leave."
+        )
+        self._session_profile_combo.activated.connect(self._on_session_profile_chosen)
+        self._filling_session_limits = False
+        # Profiles are listed when the list opens: building the tab reads no files.
+        self._session_profile_combo.addItem(MANUAL_LIMITS, None)
+        form.addRow("Use profile:", self._session_profile_combo)
+        self._session_fmax_spin = _LeaveSpin(FMAX_MIN_MHZ, FMAX_MAX_MHZ, " MHz", 25)
         self._session_fmax_spin.setToolTip("Fmax (maximum boost clock) for this session; needs ZenSMU.")
         form.addRow("Fmax:", self._session_fmax_spin)
         power_row = QHBoxLayout()
         self._session_power_spins = []
         for label in ("STAPM", "Slow", "Fast"):
-            spin = QSpinBox()
-            spin.setRange(0, 200)
-            spin.setSuffix(" W")
-            spin.setSpecialValueText("Leave")
+            spin = _LeaveSpin(WATTS_MIN, WATTS_MAX, " W", 1)
             spin.setToolTip(f"{label} power limit for this session (all three or none); needs ZenSMU.")
             power_row.addWidget(spin)
             self._session_power_spins.append(spin)
         form.addRow("Power:", power_row)
-        self._session_igpu_spin = QSpinBox()
-        self._session_igpu_spin.setRange(0, 5000)
-        self._session_igpu_spin.setSingleStep(50)
-        self._session_igpu_spin.setSuffix(" MHz")
-        self._session_igpu_spin.setSpecialValueText("Leave")
+        self._session_igpu_spin = _LeaveSpin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz", 50)
         self._session_igpu_spin.setToolTip("iGPU maximum clock for this session.")
         form.addRow("iGPU clock:", self._session_igpu_spin)
+        for spin in (self._session_fmax_spin, *self._session_power_spins, self._session_igpu_spin):
+            spin.valueChanged.connect(self._on_session_limit_edited)
         return box
+
+    def _reload_session_profiles(self) -> None:
+        """List the workload profiles; keeps the current choice when it still exists."""
+        from corecycler.profiles import workload as wl
+
+        combo = self._session_profile_combo
+        current = combo.currentData()
+        try:
+            names = [p.name for p in wl.list_profiles()]
+        except OSError as e:
+            log.info("Workload profiles not readable: %s", e)
+            names = []
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(MANUAL_LIMITS, None)
+        for name in names:
+            combo.addItem(name, name)
+        idx = combo.findData(current) if current else 0
+        combo.setCurrentIndex(max(idx, 0))
+        combo.blockSignals(False)
+
+    def _on_session_profile_chosen(self, index: int) -> None:
+        from corecycler.profiles import workload as wl
+
+        name = self._session_profile_combo.itemData(index)
+        prof = wl.get_profile(name) if name else None
+        if prof is None:
+            self._session_profile_combo.setCurrentIndex(0)
+            return
+        self._filling_session_limits = True
+        try:
+            self._session_fmax_spin.setValue(int(prof.fmax_mhz))
+            for spin, watts in zip(self._session_power_spins, prof.limits(), strict=True):
+                spin.setValue(int(watts))
+            self._session_igpu_spin.setValue(int(prof.igpu_max_mhz or 0))
+        finally:
+            self._filling_session_limits = False
+
+    def _on_session_limit_edited(self, *_args) -> None:
+        if not self._filling_session_limits and self._session_profile_combo.currentIndex() != 0:
+            self._session_profile_combo.setCurrentIndex(0)
 
     def _refresh_config_ui(self, *_args) -> None:
         """Enable the option controls that apply and refresh the time estimate."""

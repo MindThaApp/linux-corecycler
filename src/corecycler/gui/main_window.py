@@ -210,7 +210,7 @@ class MainWindow(QMainWindow):
 
         self._config_tab = ConfigTab(self._topology)
         self._config_tab.set_profile(self._settings.active_profile)
-        self._tabs.addTab(self._config_tab, "Configuration")
+        self._tabs.addTab(self._config_tab, "Stress Test")
 
         self._results_tab = ResultsTab()
         self._tabs.addTab(self._results_tab, "Results")
@@ -1047,10 +1047,12 @@ class MainWindow(QMainWindow):
         if reapplier is not None:
             reapplier.stop()
 
-        # save window size
-        self._settings.window_width = self.width()
-        self._settings.window_height = self.height()
-        save_settings(self._settings)
+        # save window size on top of the settings as stored now: tabs save
+        # their own values (e.g. the CPU stop temperature) while the app runs.
+        current = load_settings()
+        current.window_width = self.width()
+        current.window_height = self.height()
+        save_settings(current)
 
         self._monitor_tab.stop_monitoring()
         if self._msr:

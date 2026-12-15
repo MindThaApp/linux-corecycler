@@ -156,7 +156,9 @@ class TestRoundTrip:
         assert out.seconds_per_core == 42
         assert out.cycle_count == 3
         assert out.stop_on_error is True
-        assert out.max_temperature == 88.0
+        # The stop temperature is the one shared setting, not part of the
+        # loaded test settings.
+        assert out.max_temperature == 95.0
         assert out.cores_to_test == [2, 3]
         assert out.variable_load is True
         assert int(out.idle_stability_test) == 15

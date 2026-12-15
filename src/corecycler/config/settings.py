@@ -40,7 +40,8 @@ class TestProfile:
     stop_on_error: bool = False
     test_smt: bool = False
     cores_to_test: list[int] | None = None
-    # Safety
+    # Old per-profile stop temperature: still read from old files, but the
+    # stress test uses AppSettings.tuner_stop_temp_c ("CPU stop temperature").
     max_temperature: float = 95.0
     # Test mode preset
     test_mode: str = "STANDARD"
@@ -87,8 +88,8 @@ class AppSettings:
     auto_resume_service: bool = False
     service_settle_seconds: int = 120
     service_max_auto_resumes: int = 6
-    # Auto-Tuner safety backstop: a test stops above this CPU temperature (C).
-    # Applied to every run, including resumed sessions (overrides saved config).
+    # CPU stop temperature (C): the one safety backstop for the stress test
+    # and the Auto-Tuner. Applied to every run, including resumed sessions.
     tuner_stop_temp_c: int = 95
 
     @property
@@ -118,6 +119,10 @@ def load_settings() -> AppSettings:
         data = json.loads(settings_file.read_text())
         raw_profiles = data.pop("profiles", None)
         profiles = [TestProfile(**p) for p in raw_profiles] if raw_profiles is not None else [TestProfile()]
+        if "tuner_stop_temp_c" not in data:
+            migrated = _migrated_stop_temp(raw_profiles, data.get("active_profile_idx", 0))
+            if migrated is not None:
+                data["tuner_stop_temp_c"] = migrated
         if data.get("work_dir") == "/tmp/corecycler":
             data["work_dir"] = ""
         return AppSettings(**data, profiles=profiles)
@@ -128,6 +133,28 @@ def load_settings() -> AppSettings:
         with contextlib.suppress(OSError):
             settings_file.replace(corrupt)
         return AppSettings()
+
+
+def _migrated_stop_temp(raw_profiles: object, active_idx: object) -> int | None:
+    """The CPU stop temperature from an old file's active test profile.
+
+    Older versions kept the stop temperature per test profile. When no shared
+    value was saved yet, the active profile's value becomes the shared one.
+    The old key stays in the file and is ignored from then on.
+    """
+    from corecycler.power.limits_ranges import clamp_stop_temp
+
+    if not isinstance(raw_profiles, list) or not raw_profiles:
+        return None
+    idx = active_idx if isinstance(active_idx, int) and 0 <= active_idx < len(raw_profiles) else 0
+    raw = raw_profiles[idx]
+    old = raw.get("max_temperature") if isinstance(raw, dict) else None
+    if isinstance(old, bool) or not isinstance(old, (int, float)):
+        return None
+    value = clamp_stop_temp(old)
+    if value != old:
+        log.warning("Old stop temperature %s C is outside the allowed range; using %s C", old, value)
+    return value
 
 
 def save_settings(settings: AppSettings) -> None:

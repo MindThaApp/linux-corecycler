@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -20,8 +20,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from corecycler.config.settings import TestProfile
+from corecycler.config.settings import TestProfile, load_settings
 from corecycler.engine.backends.base import FFTPreset, StressMode
+from corecycler.gui.stop_temp import (
+    STOP_TEMP_LABEL,
+    STOP_TEMP_MAX_C,
+    STOP_TEMP_MIN_C,
+    STOP_TEMP_TOOLTIP,
+    STOP_WARNING_TEXT,
+    TCTL_TOOLTIP,
+    read_tctl_max,
+    save_stop_temp,
+    stop_below_tctl,
+    stop_temp_bus,
+    tctl_text,
+)
 from corecycler.gui.style import theme
 
 if TYPE_CHECKING:
@@ -155,13 +168,26 @@ class ConfigTab(QWidget):
         safety_group = QGroupBox("Safety")
         safety_layout = QFormLayout(safety_group)
 
-        self._max_temp_spin = QDoubleSpinBox()
-        self._max_temp_spin.setRange(50.0, 115.0)
-        self._max_temp_spin.setValue(95.0)
+        stop_row = QHBoxLayout()
+        self._max_temp_spin = QSpinBox()
+        self._max_temp_spin.setRange(STOP_TEMP_MIN_C, STOP_TEMP_MAX_C)
         self._max_temp_spin.setSuffix(" °C")
-        self._max_temp_spin.setDecimals(1)
-        self._max_temp_spin.valueChanged.connect(self._on_change)
-        safety_layout.addRow("Max temperature:", self._max_temp_spin)
+        self._max_temp_spin.setValue(load_settings().tuner_stop_temp_c)
+        self._max_temp_spin.setToolTip(STOP_TEMP_TOOLTIP)
+        self._max_temp_spin.valueChanged.connect(self._on_stop_temp_changed)
+        stop_row.addWidget(self._max_temp_spin)
+        self._tctl_label = QLabel(tctl_text(None))
+        self._tctl_label.setToolTip(TCTL_TOOLTIP)
+        stop_row.addWidget(self._tctl_label)
+        stop_row.addStretch()
+        safety_layout.addRow(STOP_TEMP_LABEL, stop_row)
+        self._stop_warn_label = QLabel(STOP_WARNING_TEXT)
+        self._stop_warn_label.setStyleSheet(f"color: {theme.COLOR_WARN};")
+        self._stop_warn_label.setVisible(False)
+        safety_layout.addRow("", self._stop_warn_label)
+        self._tctl_c: float | None = None
+        stop_temp_bus().changed.connect(self._on_shared_stop_temp)
+        QTimer.singleShot(0, self._load_tctl)
 
         layout.addWidget(safety_group)
 
@@ -335,6 +361,27 @@ class ConfigTab(QWidget):
             self._mode_desc.setText(TEST_MODE_INFO["CUSTOM"])
             self._building = False
 
+    def _on_stop_temp_changed(self, value: int) -> None:
+        save_stop_temp(value)
+        self._show_stop_warning()
+
+    def _on_shared_stop_temp(self, value: int) -> None:
+        """The Auto-Tuner tab changed the shared CPU stop temperature."""
+        if self._max_temp_spin.value() == value:
+            return
+        self._max_temp_spin.blockSignals(True)
+        self._max_temp_spin.setValue(value)
+        self._max_temp_spin.blockSignals(False)
+        self._show_stop_warning()
+
+    def _load_tctl(self) -> None:
+        self._tctl_c = read_tctl_max()
+        self._show_stop_warning()
+
+    def _show_stop_warning(self) -> None:
+        self._tctl_label.setText(tctl_text(self._tctl_c))
+        self._stop_warn_label.setVisible(stop_below_tctl(self._max_temp_spin.value(), self._tctl_c))
+
     def get_profile(self) -> TestProfile:
         cores_text = self._cores_input.text().strip().rstrip(",").strip()
         cores = None
@@ -361,7 +408,7 @@ class ConfigTab(QWidget):
             stop_on_error=self._stop_on_error.isChecked(),
             test_smt=False,
             cores_to_test=cores,
-            max_temperature=self._max_temp_spin.value(),
+            max_temperature=float(self._max_temp_spin.value()),
             test_mode=self._mode_combo.currentText(),
             variable_load=self._variable_load.isChecked(),
             idle_stability_test=self._idle_stability_spin.value(),
@@ -385,8 +432,8 @@ class ConfigTab(QWidget):
             self._cores_input.setText(",".join(str(c) for c in profile.cores_to_test))
         else:
             self._cores_input.clear()
-        if hasattr(profile, "max_temperature"):
-            self._max_temp_spin.setValue(profile.max_temperature)
+        # profile.max_temperature is ignored: the CPU stop temperature is one
+        # shared setting, so loading old test settings never changes it.
         if hasattr(profile, "test_mode"):
             self._mode_combo.setCurrentText(profile.test_mode)
         if hasattr(profile, "variable_load"):
