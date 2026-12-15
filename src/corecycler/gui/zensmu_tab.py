@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -37,6 +38,7 @@ from corecycler.config.settings import load_settings
 from corecycler.gui.style import theme
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
+from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
 from corecycler.power.zensmu import (
     ACTIVE_PROFILE,
     APU_MODES,
@@ -64,6 +66,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _RESET_NOTE = "Limits reset on reboot unless saved under Persistence."
+_ADVANCED_TITLE = "Advanced: set now (until reboot)"
+_ADVANCED_TIP = "Changes hardware immediately. Workload profiles apply the same settings and override these."
 log = logging.getLogger(__name__)
 
 _IGPU_WARNING = "iGPU undervolt can freeze the GPU and end your desktop session; it caused a crash on this machine."
@@ -76,11 +80,18 @@ _CO_READBACK_NOTE = "Current values: unknown (read-back unsupported)"
 
 # key, label, lo, hi, suffix, tooltip
 _APU_FIELDS = (
-    ("stapm", "STAPM", 1, 300, " W", "Long-term sustained APU power limit averaged over the STAPM window."),
+    (
+        "stapm",
+        "STAPM",
+        WATTS_MIN,
+        WATTS_MAX,
+        " W",
+        "Long-term sustained APU power limit averaged over the STAPM window.",
+    ),
     ("stapm_time", "STAPM time", 1, 3600, " s", "Window over which APU power averages down toward the STAPM limit."),
-    ("slow", "Slow PPT", 1, 300, " W", "Medium-duration limit bridging the Fast burst and STAPM."),
+    ("slow", "Slow PPT", WATTS_MIN, WATTS_MAX, " W", "Medium-duration limit bridging the Fast burst and STAPM."),
     ("slow_time", "Slow PPT time", 1, 3600, " s", "Window governing Slow PPT averaging before it settles."),
-    ("fast", "Fast PPT", 1, 300, " W", "Short-burst power ceiling for transient CPU and iGPU boost."),
+    ("fast", "Fast PPT", WATTS_MIN, WATTS_MAX, " W", "Short-burst power ceiling for transient CPU and iGPU boost."),
     ("apu_slow", "APU Slow PPT", 1, 300, " W", "Slow PPT cap dedicated to the APU package."),
     ("tdc_soc", "SoC TDC", 1, 300, " A", "Sustained VDDCR_SoC current ceiling (memory controller and fabric)."),
     ("edc_soc", "SoC EDC", 1, 500, " A", "Peak transient VDDCR_SoC current ceiling."),
@@ -100,7 +111,7 @@ _PBO_FIELDS = (
     ("edc", "EDC", 1, 800, " A", "Peak transient VRM current ceiling.", "pbo_limits"),
     ("tctl", "Tctl max", 40, 115, " C", "Maximum junction temperature before throttling.", "pbo_limits"),
     ("scalar", "Scalar", 1, 10, "x", "Boost voltage-duration multiplier (1x is stock).", "pbo_scalar"),
-    ("fmax", "Fmax", 1000, 7000, " MHz", "Maximum boost clock ceiling.", "fmax_boost_limit"),
+    ("fmax", "Fmax", FMAX_MIN_MHZ, FMAX_MAX_MHZ, " MHz", "Maximum boost clock ceiling.", "fmax_boost_limit"),
 )
 
 
@@ -242,6 +253,7 @@ class ZenSmuTab(QWidget):
         self._build_apu()
         self._build_pbo()
         self._build_co()
+        self._build_advanced()
         self._build_shaper()
         self._build_profiles()
         self._build_persist()
@@ -320,6 +332,35 @@ class ZenSmuTab(QWidget):
             self._zen, self._igpu_clock, is_tuning=self._is_tuning, clock_guard=self._clock_guard
         )
         self._body.addWidget(self._workload_panel)
+
+    def _build_advanced(self) -> None:
+        """Move the live APU power, PBO and iGPU clock controls into one
+        collapsed group below Live power: workload profiles are their main home."""
+        box = QGroupBox(_ADVANCED_TITLE)
+        box.setToolTip(_ADVANCED_TIP)
+        v = QVBoxLayout(box)
+        self._adv_toggle = QToolButton()
+        self._adv_toggle.setCheckable(True)
+        self._adv_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._adv_toggle.setToolTip(_ADVANCED_TIP)
+        v.addWidget(self._adv_toggle)
+        self._adv_body = QWidget()
+        inner = QVBoxLayout(self._adv_body)
+        inner.setContentsMargins(0, 0, 0, 0)
+        for key in ("apu", "pbo", "igpu_clock"):
+            group = self._groups[key]
+            self._body.removeWidget(group)
+            inner.addWidget(group)
+        v.addWidget(self._adv_body)
+        self._adv_toggle.toggled.connect(self._show_advanced)
+        self._show_advanced(False)
+        self._body.insertWidget(self._body.indexOf(self._groups["live"]) + 1, box)
+        self._groups["advanced"] = box
+
+    def _show_advanced(self, shown: bool) -> None:
+        self._adv_body.setVisible(shown)
+        self._adv_toggle.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
+        self._adv_toggle.setText("Hide" if shown else "Show")
 
     def _build_live(self) -> None:
         live, v = self._group("Live power")
@@ -428,7 +469,7 @@ class ZenSmuTab(QWidget):
         row = QHBoxLayout()
         self._igpu_clk = QSpinBox()
         self._igpu_clk.setSuffix(" MHz")
-        self._igpu_clk.setRange(0, 10000)
+        self._igpu_clk.setRange(IGPU_MIN_MHZ, IGPU_MAX_MHZ)
         self._igpu_clk.setToolTip("Maximum iGPU clock. Idle down-clocking still works.")
         row.addWidget(self._igpu_clk)
         self._igpu_clk_btn = self._button(
@@ -619,7 +660,7 @@ class ZenSmuTab(QWidget):
         v.addLayout(row2)
 
     def _build_profiles(self) -> None:
-        box, v = self._group("Profiles")
+        box, v = self._group("Boot profiles (ZenSMU)")
         self._groups["profiles"] = box
         self._profile_dir = user_home() / ".config" / "corecycler" / "zensmu-profiles"
         v.addWidget(QLabel(f"Folder: {self._profile_dir}"))

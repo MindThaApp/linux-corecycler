@@ -800,4 +800,7 @@ def isolated_service_state(tmp_path, monkeypatch):
     from corecycler.profiles import results
 
     monkeypatch.setattr(results, "profiles_dir", lambda: tmp_path / "profiles")
+    from corecycler.profiles import workload
+
+    monkeypatch.setattr(workload, "profiles_dir", lambda: tmp_path / "profiles")
     yield tmp_path / "service-state"

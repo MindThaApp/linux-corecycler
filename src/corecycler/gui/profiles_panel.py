@@ -31,7 +31,8 @@ from corecycler.gui.style import theme
 from corecycler.gui.zensmu_tab import ZenSmuTab
 from corecycler.power import cpu_online
 from corecycler.power.igpu_clock import IgpuClock
-from corecycler.power.zensmu import APU_MODES, MAX_WATTS, MIN_WATTS, ZenSmu
+from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
+from corecycler.power.zensmu import APU_MODES, ZenSmu
 from corecycler.profiles import results as res
 from corecycler.profiles import workload as wl
 from corecycler.profiles.autoswitch import POLL_SECONDS, AutoSwitcher
@@ -148,14 +149,14 @@ class ProfilesPanel(QGroupBox):
         self._name = QLineEdit()
         self._cpu = QComboBox()
         self._gpu = QComboBox()
-        self._fmax = _spin(400, 7000, " MHz")
+        self._fmax = _spin(FMAX_MIN_MHZ, FMAX_MAX_MHZ, " MHz")
         self._igpu_auto = QCheckBox("Automatic")
         self._igpu_auto.setToolTip("Let the driver choose; counts as the card maximum when checking proof.")
-        self._igpu_mhz = _spin(200, 4000, " MHz")
+        self._igpu_mhz = _spin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz")
         self._igpu_auto.toggled.connect(lambda on: self._igpu_mhz.setEnabled(not on))
-        self._stapm = _spin(MIN_WATTS, MAX_WATTS, " W")
-        self._slow = _spin(MIN_WATTS, MAX_WATTS, " W")
-        self._fast = _spin(MIN_WATTS, MAX_WATTS, " W")
+        self._stapm = _spin(WATTS_MIN, WATTS_MAX, " W")
+        self._slow = _spin(WATTS_MIN, WATTS_MAX, " W")
+        self._fast = _spin(WATTS_MIN, WATTS_MAX, " W")
         self._flat = QCheckBox("Flat power")
         self._flat.setToolTip("Use the STAPM value for STAPM, slow and fast limits.")
         self._flat.toggled.connect(lambda on: (self._slow.setEnabled(not on), self._fast.setEnabled(not on)))
