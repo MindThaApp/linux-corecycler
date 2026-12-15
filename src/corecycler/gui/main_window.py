@@ -242,6 +242,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_bios_changed", False):
             self._history_tab.set_bios_warning(self._bios_old, self._bios_current)
         self._history_tab.load_profile_requested.connect(self._on_load_co_profile)
+        self._history_tab.resume_session_requested.connect(self._on_resume_from_history)
         self._tabs.addTab(self._history_tab, "History")
 
         self._memory_tab = MemoryTab()
@@ -790,8 +791,13 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_load_co_profile(self, profile) -> None:
         """Load CO profile from history into Curve Optimizer tab."""
-        self._smu_tab.set_co_profile(profile)
+        # Switch first: opening the tab re-reads the live values into the same boxes.
         self._tabs.setCurrentWidget(self._smu_tab)
+        self._smu_tab.set_co_profile(profile)
+
+    def _on_resume_from_history(self, session_id: int) -> None:
+        self._tabs.setCurrentWidget(self._tuner_tab)
+        self._tuner_tab.resume_from_history(session_id)
 
     @Slot(int)
     def _on_tab_changed(self, index: int) -> None:

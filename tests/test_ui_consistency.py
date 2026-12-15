@@ -347,6 +347,7 @@ class TestLoadToCOEnabledForHardened:
         ns._selected_tuner_session = None
         ns._tuner_actions_row = MagicMock()
         ns._load_co_btn = MagicMock()
+        ns._resume_session_btn = MagicMock()
         ns._expand_detail = MagicMock()
         ns._detail_info = MagicMock()
         ns._core_results_table = MagicMock()
@@ -361,6 +362,7 @@ class TestLoadToCOEnabledForHardened:
         ns = self._detail_ns()
         sess = types.SimpleNamespace(
             id=1,
+            status="aborted",
             config_json="{}",
             cpu_model="cpu",
             bios_version=None,
@@ -478,6 +480,7 @@ class TestEngineInitiatedStops:
         ns._retest_btn = MagicMock()
         ns._update_retest_estimate = MagicMock()
         ns._release_tuner_lock = MagicMock()
+        ns._check_resume = MagicMock()
         return ns
 
     def test_engine_self_abort_reenables_ui(self):

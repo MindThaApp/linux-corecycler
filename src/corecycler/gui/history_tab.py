@@ -32,6 +32,7 @@ from corecycler.gui.style import duration_str, font_mono, phase_label, span_str,
 from corecycler.gui.widgets import table_item as _item
 from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.gui.widgets.folded_table import FoldedTable
+from corecycler.history.db import RECOVERABLE_STATUSES
 from corecycler.history.timefmt import format_local
 from corecycler.tuner import persistence as tp
 from corecycler.tuner.state import TunerPhase, TunerSession
@@ -44,6 +45,7 @@ class HistoryTab(QWidget):
     """Tab showing historical test runs grouped by tuning context."""
 
     load_profile_requested = Signal(object)  # dict[int, int]
+    resume_session_requested = Signal(int)  # tuner session id
 
     # View modes
     VIEW_GROUPED = "grouped"
@@ -205,6 +207,13 @@ class HistoryTab(QWidget):
         self._load_co_btn.setToolTip("Load confirmed CO offsets into the Curve Optimizer tab")
         self._load_co_btn.clicked.connect(self._on_load_co_profile)
         tuner_actions_layout.addWidget(self._load_co_btn)
+        self._resume_session_btn = QPushButton("Resume session")
+        self._resume_session_btn.setToolTip(
+            "Continue this tuner session in the Auto-Tuner tab from where it stopped,\n"
+            "keeping every core it has already proven (aborted sessions too)."
+        )
+        self._resume_session_btn.clicked.connect(self._on_resume_session)
+        tuner_actions_layout.addWidget(self._resume_session_btn)
         tuner_actions_layout.addStretch()
         self._tuner_actions_row.setVisible(False)
         detail_layout.addWidget(self._tuner_actions_row)
@@ -870,6 +879,7 @@ class HistoryTab(QWidget):
         has_offsets = any(cs.best_offset is not None for cs in core_states.values())
         self._tuner_actions_row.setVisible(True)
         self._load_co_btn.setEnabled(has_offsets)
+        self._resume_session_btn.setEnabled(sess.status in RECOVERABLE_STATUSES)
         self._expand_detail()
 
         # Info line
@@ -988,6 +998,11 @@ class HistoryTab(QWidget):
             QMessageBox.information(self, "No Profile", "This tuner session has no CO offsets to load.")
             return
         self.load_profile_requested.emit(profile)
+
+    @Slot()
+    def _on_resume_session(self) -> None:
+        if self._selected_tuner_session is not None and self._selected_tuner_session.id is not None:
+            self.resume_session_requested.emit(self._selected_tuner_session.id)
 
     def _expand_detail(self) -> None:
         """Show the detail section and split space evenly with the top.

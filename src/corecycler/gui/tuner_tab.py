@@ -1516,6 +1516,18 @@ class TunerTab(QWidget):
             == QMessageBox.StandardButton.Yes
         )
 
+    def resume_from_history(self, session_id: int) -> None:
+        """Resume a session picked in the History tab (aborted ones included)."""
+        if self.is_running:
+            QMessageBox.information(self, "Resume", "Tuning is running. Pause or abort it first.")
+            return
+        session = tp.get_session(self._db, session_id) if self._db else None
+        if session is None:
+            return
+        if session.status == "quarantined" and not self._confirm_quarantined(session):
+            return
+        self._resume_session(session_id)
+
     def _resume_session(self, session_id: int) -> None:
         """Resume a specific tuner session by ID."""
         blocked = cpu_online.cores_blocked()
@@ -1805,6 +1817,8 @@ class TunerTab(QWidget):
             self._tuner_timer.stop()
             self._release_tuner_lock()
             self._set_running_state(False)
+            # An aborted or stopped session can still be picked up: keep Resume live.
+            self._check_resume()
             if self._engine is not None:
                 for core_id, cs in self._engine.core_states.items():
                     self.tuner_core_testing.emit(core_id, _PHASE_TO_GRID[cs.phase])

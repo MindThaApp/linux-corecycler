@@ -247,3 +247,51 @@ def test_side_panel_shows_saved_core_states():
     tab._sync_core_sidebar()
     assert (7, "testing") in seen
     assert seen[0][0] == 0 and seen[0][1] != "pending"
+
+
+# --- history: load and resume --------------------------------------------------
+
+
+def test_load_to_co_survives_the_tab_reread():
+    # Opening the CO tab re-reads live values into the same boxes; the loaded
+    # profile must land after that, not be overwritten by it.
+    from types import SimpleNamespace
+
+    from corecycler.gui.main_window import MainWindow
+
+    calls = []
+    fake = SimpleNamespace(
+        _tabs=SimpleNamespace(setCurrentWidget=lambda w: calls.append("switch")),
+        _smu_tab=SimpleNamespace(set_co_profile=lambda p: calls.append(("load", p))),
+    )
+    MainWindow._on_load_co_profile(fake, {0: -50})
+    assert calls == ["switch", ("load", {0: -50})]
+
+
+def test_history_resume_button_emits_the_session(monkeypatch):
+    from types import SimpleNamespace
+
+    from corecycler.gui.history_tab import HistoryTab
+
+    tab = HistoryTab(None)
+    seen = []
+    tab.resume_session_requested.connect(seen.append)
+    tab._selected_tuner_session = SimpleNamespace(id=8, status="aborted")
+    tab._on_resume_session()
+    assert seen == [8]
+
+
+def test_resume_from_history_resumes_an_aborted_session():
+    from types import SimpleNamespace
+
+    from corecycler.gui import tuner_tab as tt
+
+    tab = _tuner_tab()
+    tab._db = object()
+    resumed = []
+    with (
+        patch.object(tt.tp, "get_session", return_value=SimpleNamespace(id=8, status="aborted")),
+        patch.object(tab, "_resume_session", side_effect=resumed.append),
+    ):
+        tab.resume_from_history(8)
+    assert resumed == [8]
