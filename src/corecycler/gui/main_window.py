@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QFont
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -43,7 +43,7 @@ from corecycler.gui.memory_tab import MemoryTab
 from corecycler.gui.monitor_tab import MonitorTab
 from corecycler.gui.results_tab import ResultsTab
 from corecycler.gui.smu_tab import SMUTab
-from corecycler.gui.style import theme
+from corecycler.gui.style import button_qss, theme
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.gui.tuner_tab import TunerTab
 from corecycler.gui.widgets.core_grid import CoreGridWidget
@@ -211,6 +211,12 @@ class MainWindow(QMainWindow):
         self._config_tab = ConfigTab(self._topology)
         self._config_tab.set_profile(self._settings.active_profile)
         self._tabs.addTab(self._config_tab, "Stress Test")
+        self._start_btn = self._config_tab.start_btn
+        self._stop_btn = self._config_tab.stop_btn
+        self._start_btn.clicked.connect(self._start_test)
+        self._stop_btn.clicked.connect(self._stop_test)
+        self._config_tab.save_btn.clicked.connect(self._save_profile)
+        self._config_tab.load_btn.clicked.connect(self._load_profile)
 
         self._results_tab = ResultsTab()
         self._tabs.addTab(self._results_tab, "Results")
@@ -267,50 +273,16 @@ class MainWindow(QMainWindow):
         return self._tuner_tab.is_running or self._igpu_tab.is_running or service_running()
 
     def _setup_toolbar(self) -> None:
-        toolbar = QToolBar("Test Control")
+        toolbar = QToolBar("Safety")
         toolbar.setMovable(False)
+        toolbar.setContentsMargins(0, 0, 0, 0)
         self.addToolBar(toolbar)
-
-        self._start_btn = QPushButton("▶ Start Test")
-        self._start_btn.setFixedHeight(36)
-        self._start_btn.setStyleSheet(
-            f"QPushButton {{ background: {theme.BTN_GREEN}; color: white; padding: 0 16px; "
-            "border-radius: 4px; font-weight: bold; font-size: 13px; } "
-            f"QPushButton:hover {{ background: {theme.COLOR_PASS_DARK}; }} "
-            f"QPushButton:disabled {{ background: {theme.BORDER_DIM}; color: {theme.COLOR_MUTED}; }}"
-        )
-        self._start_btn.clicked.connect(self._start_test)
-        toolbar.addWidget(self._start_btn)
-
-        self._stop_btn = QPushButton("⏹ Stop")
-        self._stop_btn.setFixedHeight(36)
-        self._stop_btn.setEnabled(False)
-        self._stop_btn.setStyleSheet(
-            f"QPushButton {{ background: {theme.BTN_RED}; color: white; padding: 0 16px; "
-            "border-radius: 4px; font-weight: bold; font-size: 13px; } "
-            f"QPushButton:hover {{ background: {theme.COLOR_FAIL_DARK}; }} "
-            f"QPushButton:disabled {{ background: {theme.BORDER_DIM}; color: {theme.COLOR_MUTED}; }}"
-        )
-        self._stop_btn.clicked.connect(self._stop_test)
-        toolbar.addWidget(self._stop_btn)
-
-        toolbar.addSeparator()
-
-        # profile management
-        save_action = QAction("Save Profile", self)
-        save_action.triggered.connect(self._save_profile)
-        toolbar.addAction(save_action)
-
-        load_action = QAction("Load Profile", self)
-        load_action.triggered.connect(self._load_profile)
-        toolbar.addAction(load_action)
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
 
         self._restore_good_btn = QPushButton("Restore good")
-        self._restore_good_btn.setFixedHeight(36)
         self._restore_good_btn.setToolTip(
             "Apply only proven Curve Optimizer values (from the last panic record or the newest\n"
             "session and tested setup) and the recorded iGPU clock cap; shows them first."
@@ -319,13 +291,8 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._restore_good_btn)
 
         self._panic_btn = QPushButton("Panic")
-        self._panic_btn.setFixedHeight(36)
         self._panic_btn.setToolTip("Stop tuning and set all undervolts and clock caps to stock")
-        self._panic_btn.setStyleSheet(
-            f"QPushButton {{ background: {theme.BTN_RED}; color: white; padding: 0 16px; "
-            "border-radius: 4px; font-weight: bold; font-size: 13px; } "
-            f"QPushButton:hover {{ background: {theme.COLOR_FAIL_DARK}; }}"
-        )
+        self._panic_btn.setStyleSheet(button_qss(theme.BTN_RED))
         self._panic_btn.clicked.connect(self._panic)
         toolbar.addWidget(self._panic_btn)
 

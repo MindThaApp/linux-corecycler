@@ -35,7 +35,7 @@ from corecycler.gui.stop_temp import (
     stop_temp_bus,
     tctl_text,
 )
-from corecycler.gui.style import theme
+from corecycler.gui.style import button_qss, theme
 
 if TYPE_CHECKING:
     from corecycler.engine.topology import CPUTopology
@@ -266,7 +266,31 @@ class ConfigTab(QWidget):
         scroll.setWidget(content)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.addLayout(self._build_control_row())
         outer.addWidget(scroll)
+
+    def _build_control_row(self) -> QHBoxLayout:
+        """Start/Stop of the stress test and save/load of its settings. The main
+        window connects the clicked signals."""
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 8, 8, 0)
+        self.start_btn = QPushButton("▶ Start")
+        self.start_btn.setToolTip("Start the stress test with the settings below.")
+        self.start_btn.setStyleSheet(button_qss(theme.BTN_GREEN))
+        self.stop_btn = QPushButton("■ Stop")
+        self.stop_btn.setToolTip("Stop the running stress test.")
+        self.stop_btn.setStyleSheet(button_qss(theme.BTN_RED))
+        self.stop_btn.setEnabled(False)
+        self.save_btn = QPushButton("Save test settings")
+        self.save_btn.setToolTip("Save these stress test settings to a file.")
+        self.load_btn = QPushButton("Load test settings")
+        self.load_btn.setToolTip("Load stress test settings from a file.")
+        row.addWidget(self.start_btn)
+        row.addWidget(self.stop_btn)
+        row.addStretch()
+        row.addWidget(self.save_btn)
+        row.addWidget(self.load_btn)
+        return row
 
     def _on_mode_change(self, mode_name: str) -> None:
         """Apply a test mode preset."""

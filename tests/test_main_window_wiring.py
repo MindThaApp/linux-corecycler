@@ -608,3 +608,10 @@ class TestTrustCoWrites:
             mw.save_settings.assert_called()
         finally:
             win._history_db = None
+
+
+def test_start_stop_live_in_the_stress_test_tab(window):
+    tab = window._config_tab
+    assert window._start_btn is tab.start_btn and window._stop_btn is tab.stop_btn
+    assert tab.isAncestorOf(window._start_btn)
+    assert window._panic_btn.sizeHint().height() < 40
