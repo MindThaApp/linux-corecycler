@@ -244,6 +244,7 @@ class TestXauthority:
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setenv("SUDO_UID", "1000")
         monkeypatch.delenv("XAUTHORITY", raising=False)
+        monkeypatch.delenv("DISPLAY", raising=False)
         monkeypatch.setenv("WAYLAND_DISPLAY", "/nonexistent/wayland-0")
         monkeypatch.setattr(m, "_session_env", lambda uid, root: session)
         monkeypatch.setattr(m, "_session_appearance", lambda *a: {})
@@ -264,3 +265,8 @@ class TestXauthority:
 
     def test_no_cookie_sets_nothing(self, monkeypatch, tmp_path):
         assert self._boot(monkeypatch, tmp_path, {}) is None
+
+    def test_restores_the_sessions_display(self, monkeypatch, tmp_path):
+        # sudo strips DISPLAY too; without it the X11 platform cannot start.
+        self._boot(monkeypatch, tmp_path, {"DISPLAY": ":0"})
+        assert os.environ.get("DISPLAY") == ":0"

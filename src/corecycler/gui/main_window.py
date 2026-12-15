@@ -21,10 +21,8 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QStatusBar,
     QTabWidget,
-    QToolBar,
     QVBoxLayout,
     QWidget,
 )
@@ -273,14 +271,11 @@ class MainWindow(QMainWindow):
         return self._tuner_tab.is_running or self._igpu_tab.is_running or service_running()
 
     def _setup_toolbar(self) -> None:
-        toolbar = QToolBar("Safety")
-        toolbar.setMovable(False)
-        toolbar.setContentsMargins(0, 0, 0, 0)
-        self.addToolBar(toolbar)
-
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        toolbar.addWidget(spacer)
+        """Restore good and Panic sit in the tab bar's right corner: no strip of its own."""
+        corner = QWidget()
+        row = QHBoxLayout(corner)
+        row.setContentsMargins(0, 0, 4, 0)
+        row.setSpacing(4)
 
         self._restore_good_btn = QPushButton("Restore good")
         self._restore_good_btn.setToolTip(
@@ -288,13 +283,15 @@ class MainWindow(QMainWindow):
             "session and tested setup) and the recorded iGPU clock cap; shows them first."
         )
         self._restore_good_btn.clicked.connect(self._restore_good)
-        toolbar.addWidget(self._restore_good_btn)
+        row.addWidget(self._restore_good_btn)
 
         self._panic_btn = QPushButton("Panic")
         self._panic_btn.setToolTip("Stop tuning and set all undervolts and clock caps to stock")
         self._panic_btn.setStyleSheet(button_qss(theme.BTN_RED))
         self._panic_btn.clicked.connect(self._panic)
-        toolbar.addWidget(self._panic_btn)
+        row.addWidget(self._panic_btn)
+
+        self._tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
 
     def _panic(self) -> None:
         """Emergency: no confirmation. Stops tuning, then every undervolt and

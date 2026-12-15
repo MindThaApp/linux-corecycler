@@ -808,6 +808,13 @@ class TunerEngine(QObject):
         # worker would rewrite SMU baselines beneath the running stress test
         # (false PASS at an untested offset) and orphan the worker thread.
         if self._worker is not None and self._worker.isRunning():
+            if self._paused and session_id == self._session_id:
+                # The pause has not taken effect yet: cancel it, the running test carries on.
+                self._paused = False
+                self._set_status("running")
+                tp.update_session_status(self._db, session_id, "running")
+                self.log_message.emit("Pause cancelled: tuning continues.")
+                return
             self.log_message.emit(
                 "Resume ignored: the current test is still finishing (pause takes effect after it completes)."
             )

@@ -1268,13 +1268,26 @@ class TestFinalizeAndBackoffExhaustion:
 
 
 class TestResumeGuards:
-    def test_a_live_worker_blocks_the_resume(self, engine):
+    def test_a_live_worker_blocks_the_resume_but_cancels_the_pending_pause(self, engine):
+        # Under a live worker a resume must not rewrite baselines or start a
+        # second test; it only cancels the pause that has not taken effect yet.
         worker = MagicMock()
         worker.isRunning.return_value = True
         engine._worker = worker
         sid = engine._session_id
         engine._paused = True
+        engine._smu.set_co_offset.reset_mock()
         engine.resume(sid)
+        assert engine._paused is False
+        assert engine._worker is worker
+        engine._smu.set_co_offset.assert_not_called()
+
+    def test_a_live_worker_blocks_a_resume_of_another_session(self, engine):
+        worker = MagicMock()
+        worker.isRunning.return_value = True
+        engine._worker = worker
+        engine._paused = True
+        engine.resume(engine._session_id + 1)
         assert engine._paused is True
 
     def test_an_unknown_session_is_refused(self, engine):

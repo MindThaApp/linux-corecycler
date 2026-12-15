@@ -227,3 +227,23 @@ def test_session_leave_unreadable_says_unknown():
     with patch.object(tt, "_read_current_limits", return_value=None):
         tab._refresh_session_current()
     assert tab._session_fmax_spin.specialValueText() == "Leave (now unknown)"
+
+
+def test_side_panel_shows_saved_core_states():
+    from types import SimpleNamespace
+
+    from corecycler.tuner.state import TunerPhase
+
+    tab = _tuner_tab()
+    tab._engine = SimpleNamespace(
+        core_states={
+            0: SimpleNamespace(phase=TunerPhase.CONFIRMED, current_offset=-30),
+            7: SimpleNamespace(phase=TunerPhase.COARSE_SEARCH, current_offset=-48),
+        }
+    )
+    tab._active_test_core = 7
+    seen = []
+    tab.tuner_core_testing.connect(lambda c, s: seen.append((c, s)))
+    tab._sync_core_sidebar()
+    assert (7, "testing") in seen
+    assert seen[0][0] == 0 and seen[0][1] != "pending"

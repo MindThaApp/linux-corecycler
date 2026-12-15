@@ -185,6 +185,9 @@ def _bootstrap_sudo_session() -> None:
 
     home = user_home()
     session = _session_env(int(sudo_uid), Path("/proc"))
+    if not os.environ.get("DISPLAY") and session.get("DISPLAY"):
+        # sudo strips DISPLAY as well; the X11 platform (and its title bar) needs it.
+        os.environ["DISPLAY"] = session["DISPLAY"]
     if "XAUTHORITY" not in os.environ:
         # GNOME on Wayland keeps the Xwayland cookie in the runtime dir, not
         # ~/.Xauthority; without it the X11 platform cannot connect.

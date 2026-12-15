@@ -1298,6 +1298,8 @@ class TunerTab(QWidget):
         # Initialize table with all cores
         for core_id in self._engine.core_states:
             self._update_core_row(core_id)
+        # The side panel only hears about changes: show what the session already holds.
+        self._sync_core_sidebar()
         return True
 
     def start_clock_retest(self, spec: dict) -> bool:
@@ -1590,6 +1592,17 @@ class TunerTab(QWidget):
         # Initialize table with all cores
         for core_id in self._engine.core_states:
             self._update_core_row(core_id)
+        # The side panel only hears about changes: show what the session already holds.
+        self._sync_core_sidebar()
+
+    def _sync_core_sidebar(self) -> None:
+        """Show every core's saved phase and offset in the side panel."""
+        if self._engine is None:
+            return
+        for core_id, cs in self._engine.core_states.items():
+            state = "testing" if core_id == self._active_test_core else _PHASE_TO_GRID.get(cs.phase, "pending")
+            self.tuner_core_testing.emit(core_id, state)
+            self.tuner_core_info.emit(core_id, cs.current_offset, cs.phase)
 
     def _on_abort(self) -> None:
         if self._service_view:
@@ -1608,11 +1621,9 @@ class TunerTab(QWidget):
             # Reset core sidebar states to each core's actual phase — abort
             # doesn't emit core_state_changed, and a blanket "pending" lied
             # about confirmed/hardened cores.
-            for core_id, cs in self._engine.core_states.items():
-                self.tuner_core_testing.emit(core_id, _PHASE_TO_GRID[cs.phase])
-                self.tuner_core_info.emit(core_id, cs.current_offset, cs.phase)
             # Stop elapsed timer
             self._active_test_core = None
+            self._sync_core_sidebar()
             self._tuner_timer.stop()
 
     def _on_validate(self) -> None:

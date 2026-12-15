@@ -300,6 +300,22 @@ class TestResumeFromCrash:
             eng.resume(sid)
         assert eng._core_states[0].thermal_aborts == 0
 
+    def test_resume_while_pause_pending_cancels_pause(self, db, simple_topology, mock_smu, mock_backend):
+        # Pausing waits for the running test; pressing Resume in that window
+        # must keep tuning going, not be silently dropped.
+        cfg = TunerConfig(cores_to_test=[0], search_duration_seconds=1)
+        eng = TunerEngine(db=db, topology=simple_topology, smu=mock_smu, backend=mock_backend, config=cfg)
+        sid = tp.create_session(db, cfg, "", "")
+        eng._session_id = sid
+        eng._worker = MagicMock()
+        eng._worker.isRunning.return_value = True
+        eng.pause()
+        with patch.object(eng, "_run_next") as run_next:
+            eng.resume(sid)
+        assert eng._paused is False
+        assert tp.get_session(db, sid).status == "running"
+        run_next.assert_not_called()  # the running test carries on
+
     def test_resume_reapplies_baseline_offsets(self, db, simple_topology, mock_smu, mock_backend):
         cfg = TunerConfig(cores_to_test=[0], search_duration_seconds=1)
         eng = TunerEngine(
