@@ -152,6 +152,19 @@ class TestTrustOptions:
         tab._reapply_spin.setValue(3)
         assert seen == [(True, 0), (True, 3)]
 
+    def test_env_forced_trust_is_checked_and_locked(self, monkeypatch):
+        monkeypatch.setenv("CORECYCLER_TRUST_CO_WRITES", "1")
+        tab = _tab()
+        assert tab._trust_cb.isChecked() and not tab._trust_cb.isEnabled()
+        assert "Forced on by the launcher" in tab._trust_cb.toolTip()
+        tab.set_trust_options(False, 0)
+        assert tab._trust_cb.isChecked()
+
+    def test_trust_unforced_stays_editable(self, monkeypatch):
+        monkeypatch.delenv("CORECYCLER_TRUST_CO_WRITES", raising=False)
+        tab = _tab()
+        assert tab._trust_cb.isEnabled() and not tab._trust_cb.isChecked()
+
     def test_set_trust_options_applies_without_emitting(self):
         tab = _tab()
         tab._smu = MagicMock()

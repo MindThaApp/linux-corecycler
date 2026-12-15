@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from corecycler.config.paths import user_home
+from corecycler.config.settings import trust_forced_by_env
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.smu.commands import SMUCommandSet, detect_generation, get_commands
@@ -143,6 +144,8 @@ class SMUTab(QWidget):
             "are the last ones this app wrote this boot — assumed, not verified."
         )
         self._trust_cb.toggled.connect(self._on_trust_toggled)
+        self._trust_tip = self._trust_cb.toolTip()
+        self._show_forced_trust()
         trust_layout.addWidget(self._trust_cb)
 
         trust_layout.addWidget(QLabel("Re-apply every:"))
@@ -300,9 +303,20 @@ class SMUTab(QWidget):
         self._reapply_spin.blockSignals(True)
         self._trust_cb.setChecked(enabled)
         self._reapply_spin.setValue(max(0, minutes))
+        self._show_forced_trust()
         self._trust_cb.blockSignals(False)
         self._reapply_spin.blockSignals(False)
-        self._apply_trust(enabled)
+        self._apply_trust(self._trust_cb.isChecked())
+
+    def _show_forced_trust(self) -> None:
+        """The launcher forces trust mode: show it on and locked."""
+        forced = trust_forced_by_env()
+        if forced:
+            self._trust_cb.setChecked(True)
+        self._trust_cb.setEnabled(not forced)
+        self._trust_cb.setToolTip(
+            "Forced on by the launcher (CORECYCLER_TRUST_CO_WRITES)" if forced else self._trust_tip
+        )
 
     def _apply_trust(self, enabled: bool) -> None:
         if self._smu:

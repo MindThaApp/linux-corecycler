@@ -99,6 +99,11 @@ class AppSettings:
         return self.profiles[0] if self.profiles else TestProfile()
 
 
+def trust_forced_by_env() -> bool:
+    """The launcher forces trust-writes mode via CORECYCLER_TRUST_CO_WRITES."""
+    return os.environ.get(TRUST_CO_WRITES_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def trust_co_writes_enabled(settings: AppSettings, flag: bool | None = None) -> bool:
     """Trust-writes mode: an explicit flag wins, else the setting, else the
     CORECYCLER_TRUST_CO_WRITES=1 environment fallback."""
@@ -106,7 +111,7 @@ def trust_co_writes_enabled(settings: AppSettings, flag: bool | None = None) -> 
         return flag
     if settings.trust_co_writes:
         return True
-    return os.environ.get(TRUST_CO_WRITES_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return trust_forced_by_env()
 
 
 def load_settings() -> AppSettings:
