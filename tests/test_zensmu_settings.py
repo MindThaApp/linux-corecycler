@@ -356,3 +356,24 @@ def test_zensmu_co_group_has_no_per_core_write_action(app):
         assert not hasattr(tab, name), name
     assert "Read-only" in tab._groups["co"].toolTip()
     zen.run_write.assert_not_called()
+
+
+def test_a_clamp_report_is_remembered(tmp_path, monkeypatch):
+    from corecycler.power import board_limits as bl
+
+    f = tmp_path / "board-limits.json"
+    monkeypatch.setattr(bl, "default_path", lambda: f)
+    clamp = "error: motherboard/BIOS firmware clamped apu.stapm_w (req 140W cap 132)"
+    with patch(RUN, return_value=MagicMock(returncode=1, stdout="", stderr=clamp)):
+        _zen().run_write(["apu", "set", "--stapm", "140"])
+    assert bl.load(f) == {"stapm": 132}
+
+
+def test_a_preview_records_nothing(tmp_path, monkeypatch):
+    from corecycler.power import board_limits as bl
+
+    f = tmp_path / "board-limits.json"
+    monkeypatch.setattr(bl, "default_path", lambda: f)
+    with patch(RUN, return_value=_ok("clamped apu.stapm_w (req 140W cap 132)")):
+        _zen().run_write(["apu", "set", "--stapm", "140"], preview=True)
+    assert not f.exists()

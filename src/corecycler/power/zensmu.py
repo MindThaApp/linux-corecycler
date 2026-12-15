@@ -163,6 +163,11 @@ class ZenSmu:
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"zensmu failed: {exc}"
         msg = (proc.stderr or proc.stdout or "").strip()
+        if not preview and "clamped" in msg:
+            # The only way to learn this board's power ceilings: keep them.
+            from corecycler.power import board_limits
+
+            board_limits.record(msg)
         if proc.returncode != 0:
             return False, msg or f"zensmu exited with code {proc.returncode}"
         return True, msg or ("Planned operations shown" if preview else "Done")

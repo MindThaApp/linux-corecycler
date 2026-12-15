@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from corecycler.gui.style import theme
+from corecycler.gui.widgets import limit_hint
 from corecycler.gui.zensmu_tab import ZenSmuTab
 from corecycler.power import cpu_online
 from corecycler.power.igpu_clock import IgpuClock
@@ -178,9 +179,9 @@ class ProfilesPanel(QGroupBox):
             ("GPU result", self._gpu),
             ("Fmax", self._fmax),
             ("iGPU cap", ig),
-            ("STAPM", self._stapm),
-            ("Slow PPT", self._slow),
-            ("Fast PPT", self._fast),
+            ("STAPM", limit_hint.with_hint(self._stapm, "stapm")),
+            ("Slow PPT", limit_hint.with_hint(self._slow, "slow")),
+            ("Fast PPT", limit_hint.with_hint(self._fast, "fast")),
             ("", self._flat),
             ("Mode", self._mode),
             ("Cores", self._cores),

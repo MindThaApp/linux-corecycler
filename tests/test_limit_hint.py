@@ -1,0 +1,49 @@
+"""A power box above the board's known ceiling turns red and shows the maximum."""
+
+from PySide6.QtWidgets import QApplication, QSpinBox
+
+from corecycler.gui.widgets import limit_hint
+from corecycler.power import board_limits as bl
+
+QApplication.instance() or QApplication([])
+
+
+def _box(tmp_path, monkeypatch, field="stapm"):
+    f = tmp_path / "board-limits.json"
+    monkeypatch.setattr(bl, "default_path", lambda: f)
+    bl.record("firmware clamped apu.stapm_w (req 140W cap 132)", f)
+    spin = QSpinBox()
+    spin.setRange(0, 300)
+    row = limit_hint.with_hint(spin, field)
+    return spin, row
+
+
+def test_above_the_ceiling_is_red_with_the_max(tmp_path, monkeypatch):
+    spin, row = _box(tmp_path, monkeypatch)
+    spin.setValue(140)
+    assert "max 132 W" in row.hint.text()
+    assert not row.hint.isHidden()
+    assert "border" in spin.styleSheet()
+
+
+def test_at_or_below_the_ceiling_is_plain(tmp_path, monkeypatch):
+    spin, row = _box(tmp_path, monkeypatch)
+    spin.setValue(140)
+    spin.setValue(132)
+    assert row.hint.isHidden()
+    assert spin.styleSheet() == ""
+
+
+def test_no_known_ceiling_is_plain(tmp_path, monkeypatch):
+    spin, row = _box(tmp_path, monkeypatch, field="slow")
+    spin.setValue(250)
+    assert row.hint.isHidden()
+
+
+def test_a_newly_learned_ceiling_shows_after_refresh(tmp_path, monkeypatch):
+    spin, row = _box(tmp_path, monkeypatch, field="fast")
+    spin.setValue(160)
+    assert row.hint.isHidden()
+    bl.record("firmware clamped apu.fast_w (req 160W cap 154)")
+    limit_hint.refresh_all()
+    assert "max 154 W" in row.hint.text()

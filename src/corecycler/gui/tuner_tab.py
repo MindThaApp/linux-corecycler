@@ -56,6 +56,7 @@ from corecycler.gui.stop_temp import (
 )
 from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_label, theme
 from corecycler.gui.tool_prompt import ensure_tool
+from corecycler.gui.widgets import limit_hint
 from corecycler.gui.widgets.columns import resizable_columns, valid_widths
 from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.history.db import RESUMABLE_STATUSES
@@ -1070,10 +1071,10 @@ class TunerTab(QWidget):
         form.addRow("Fmax:", self._session_fmax_spin)
         power_row = QHBoxLayout()
         self._session_power_spins = []
-        for label in ("STAPM", "Slow", "Fast"):
+        for label, key in (("STAPM", "stapm"), ("Slow", "slow"), ("Fast", "fast")):
             spin = _LeaveSpin(WATTS_MIN, WATTS_MAX, " W", 1)
             spin.setToolTip(f"{label} power limit for this session (all three or none); needs ZenSMU.")
-            power_row.addWidget(spin)
+            power_row.addWidget(limit_hint.with_hint(spin, key))
             self._session_power_spins.append(spin)
         form.addRow("Power:", power_row)
         self._session_igpu_spin = _LeaveSpin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz", 50)
@@ -1106,6 +1107,7 @@ class TunerTab(QWidget):
                 self._session_igpu_spin.show_current(cap)
         finally:
             self._filling_session_limits = False
+        limit_hint.refresh_all()  # a session start may have taught a new ceiling
 
     def _reload_session_profiles(self) -> None:
         """List the workload profiles; keeps the current choice when it still exists."""

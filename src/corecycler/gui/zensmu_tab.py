@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from corecycler.config.paths import user_home
 from corecycler.config.settings import load_settings
 from corecycler.gui.style import theme
+from corecycler.gui.widgets import limit_hint
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
@@ -118,6 +119,9 @@ def _fmt_pair(now: float | None, limit: float | None) -> str:
     n = f"{now:.1f}" if now is not None else "?"
     lim = f"{limit:.0f}" if limit is not None else "?"
     return f"{n} / {lim} W"
+
+
+_POWER_KEYS = ("stapm", "slow", "fast", "apu_slow")
 
 
 class _Spin(QDoubleSpinBox):
@@ -384,13 +388,17 @@ class ZenSmuTab(QWidget):
         v.addLayout(form)
         self._apu_form = form
         self._apu: dict[str, _Spin] = {}
+        self._apu_row: dict[str, QWidget] = {}
         for key, label, lo, hi, suffix, tip in _APU_FIELDS:
             sp = _Spin(lo, hi, suffix)
             sp.setToolTip(f"{tip} {_RESET_NOTE}")
             self._apu[key] = sp
-            form.addRow(label, sp)
+            # Power boxes turn red above this board's known ceiling.
+            row_w = limit_hint.with_hint(sp, key) if key in _POWER_KEYS else sp
+            self._apu_row[key] = row_w
+            form.addRow(label, row_w)
             # Shown once its value in force has been read: a box never says "unchanged".
-            form.setRowVisible(sp, False)
+            form.setRowVisible(row_w, False)
         self._apu_mode = QComboBox()
         self._apu_mode.addItems(["unchanged", *APU_MODES])
         self._apu_mode.setToolTip("Firmware policy bias: max performance or power saving.")
@@ -855,7 +863,7 @@ class ZenSmuTab(QWidget):
             if lim is not None and not sp.editing:
                 sp.prefill(round(lim))
             if lim is not None:
-                self._apu_form.setRowVisible(sp, True)
+                self._apu_form.setRowVisible(self._apu_row[key], True)
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
@@ -923,6 +931,7 @@ class ZenSmuTab(QWidget):
         if self._run_confirmed("Apply APU power", apu_set_args(values), _RESET_NOTE):
             for sp in self._apu.values():
                 sp.settle()
+        limit_hint.refresh_all()  # the write may have taught a new ceiling
 
     def _apply_pbo(self) -> None:
         values = {k: sp.sent() for k, sp in self._pbo.items() if sp.isEnabled()}
