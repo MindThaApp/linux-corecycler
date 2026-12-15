@@ -139,16 +139,19 @@ class _PopupRefreshCombo(QComboBox):
 
 
 class _LeaveSpin(QSpinBox):
-    """0 means Leave (keep the current value); otherwise a value in [lo, hi].
+    """0 means "keep the value in force"; otherwise a value in [lo, hi].
 
-    Stepping up from Leave jumps to ``lo``, stepping down from ``lo`` goes
-    back to Leave, and a typed value below ``lo`` is raised to it.
+    Untouched, the box shows the value in force (e.g. "4800 MHz"), or "Leave"
+    when it cannot be read. Arrows step from that value; without one, stepping
+    up starts at ``lo``. Stepping down from ``lo`` goes back to untouched, and a
+    typed value below ``lo`` is raised to it.
     """
 
     def __init__(self, lo: int, hi: int, suffix: str, step: int) -> None:
         super().__init__()
         self._lo = lo
         self._unit = suffix
+        self._current: int | None = None
         self.setRange(0, hi)
         self.setSingleStep(step)
         self.setSuffix(suffix)
@@ -156,13 +159,15 @@ class _LeaveSpin(QSpinBox):
         self.editingFinished.connect(self._raise_to_min)
 
     def show_current(self, value: float | None) -> None:
-        """Show the value in force next to Leave, so Leave is not a blank."""
-        now = "unknown" if value is None else f"{round(value)}{self._unit}"
-        self.setSpecialValueText(f"Leave (now {now})")
+        """Untouched, show the value in force rather than a placeholder."""
+        self._current = None if value is None else round(value)
+        self.setSpecialValueText("Leave" if self._current is None else f"{self._current}{self._unit}")
 
     def stepBy(self, steps: int) -> None:
         v = self.value()
-        if v == 0 and steps > 0:
+        if v == 0 and self._current is not None:
+            self.setValue(max(self._lo, min(self.maximum(), self._current + steps * self.singleStep())))
+        elif v == 0 and steps > 0:
             self.setValue(self._lo)
         elif 0 < v <= self._lo and steps < 0:
             self.setValue(0)
@@ -1028,7 +1033,8 @@ class TunerTab(QWidget):
         box = QGroupBox("Session clocks and limits")
         box.setToolTip(
             "Applied before the session starts and recorded with it: the tuned values\n"
-            "are proven at these settings. Left at Leave, the current value is kept."
+            "are proven at these settings. A box you have not changed shows the value\n"
+            "in force now, and that value is kept."
         )
         form = QFormLayout(box)
         form.setSpacing(6)

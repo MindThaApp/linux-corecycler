@@ -211,13 +211,13 @@ def test_session_leave_shows_current_values():
     state = CurrentState(fmax_mhz=5100.0, igpu_max_mhz=2800, limits=(132, 152, 154))
     with patch.object(tt, "_read_current_limits", return_value=state):
         tab._refresh_session_current()
-    assert tab._session_fmax_spin.specialValueText() == "Leave (now 5100 MHz)"
+    assert tab._session_fmax_spin.specialValueText() == "5100 MHz"
     assert [s.specialValueText() for s in tab._session_power_spins] == [
-        "Leave (now 132 W)",
-        "Leave (now 152 W)",
-        "Leave (now 154 W)",
+        "132 W",
+        "152 W",
+        "154 W",
     ]
-    assert tab._session_igpu_spin.specialValueText() == "Leave (now 2800 MHz)"
+    assert tab._session_igpu_spin.specialValueText() == "2800 MHz"
 
 
 def test_session_leave_unreadable_says_unknown():
@@ -226,7 +226,7 @@ def test_session_leave_unreadable_says_unknown():
     tab = _tuner_tab()
     with patch.object(tt, "_read_current_limits", return_value=None):
         tab._refresh_session_current()
-    assert tab._session_fmax_spin.specialValueText() == "Leave (now unknown)"
+    assert tab._session_fmax_spin.specialValueText() == "Leave"
 
 
 def test_side_panel_shows_saved_core_states():
@@ -317,3 +317,15 @@ def test_abort_click_leaves_resume_clickable():
     ):
         tab._on_abort()
     assert tab._resume_btn.isEnabled()
+
+
+def test_untouched_session_box_steps_from_the_current_value():
+    from corecycler.gui.tuner_tab import _LeaveSpin
+
+    spin = _LeaveSpin(400, 7000, " MHz", 25)
+    spin.show_current(4800)
+    spin.stepBy(1)
+    assert spin.value() == 4825
+    spin.setValue(0)
+    spin.stepBy(-1)
+    assert spin.value() == 4775
