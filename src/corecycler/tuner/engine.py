@@ -831,6 +831,10 @@ class TunerEngine(QObject):
             return
 
         self._core_states = tp.load_core_states(self._db, session_id)
+        # A reload follows a cool-down (or a fan/limit change), so the thermal
+        # retry streak starts over. A stale count would abort on the first hit.
+        for _cs in self._core_states.values():
+            _cs.thermal_aborts = 0
 
         # Rebuild the proven-safe envelope from the CO journal: a value the machine
         # survived in a prior boot of this session is still safe (silicon stability
@@ -1140,6 +1144,10 @@ class TunerEngine(QObject):
 
         # Reset confirmed cores to "confirming" for re-validation
         self._core_states = tp.load_core_states(self._db, session_id)
+        # A reload follows a cool-down (or a fan/limit change), so the thermal
+        # retry streak starts over. A stale count would abort on the first hit.
+        for _cs in self._core_states.values():
+            _cs.thermal_aborts = 0
         # Reset CO tracking — SMU state is unknown, force fresh writes
         self._co_applied = {core_id: None for core_id in self._core_states}
         for core_id, offset in profile.items():

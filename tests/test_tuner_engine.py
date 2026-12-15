@@ -285,6 +285,21 @@ class TestResumeFromCrash:
         # Core 1 was actively testing (in_test=True) — treated as failure
         assert eng._core_states[1].phase != TunerPhase.COARSE_SEARCH
 
+    def test_resume_resets_thermal_retry_streak(self, db, simple_topology, mock_smu, mock_backend):
+        # A session aborted on the thermal cap must not abort again on the
+        # first hot moment after a resume.
+        cfg = TunerConfig(cores_to_test=[0], search_duration_seconds=1)
+        eng = TunerEngine(db=db, topology=simple_topology, smu=mock_smu, backend=mock_backend, config=cfg)
+        sid = tp.create_session(db, cfg, "", "")
+        tp.save_core_state(
+            db,
+            sid,
+            CoreState(core_id=0, phase=TunerPhase.COARSE_SEARCH, current_offset=-10, thermal_aborts=4),
+        )
+        with patch.object(eng, "_run_next"):
+            eng.resume(sid)
+        assert eng._core_states[0].thermal_aborts == 0
+
     def test_resume_reapplies_baseline_offsets(self, db, simple_topology, mock_smu, mock_backend):
         cfg = TunerConfig(cores_to_test=[0], search_duration_seconds=1)
         eng = TunerEngine(
