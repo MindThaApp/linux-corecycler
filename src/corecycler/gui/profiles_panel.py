@@ -161,7 +161,7 @@ class ProfilesPanel(QGroupBox):
         self._flat.setToolTip("Use the STAPM value for STAPM, slow and fast limits.")
         self._flat.toggled.connect(lambda on: (self._slow.setEnabled(not on), self._fast.setEnabled(not on)))
         self._mode = QComboBox()
-        self._mode.addItems(["(unchanged)", *APU_MODES])
+        self._mode.addItems(["Not set by this profile", *APU_MODES])
         self._cores = QComboBox()
         for mode in cpu_online.MODES:
             self._cores.addItem(cpu_online.MODE_LABELS[mode], mode)
@@ -333,7 +333,7 @@ class ProfilesPanel(QGroupBox):
         self._flat.setChecked(p.flat_power)
         self._slow.setEnabled(not p.flat_power)
         self._fast.setEnabled(not p.flat_power)
-        self._mode.setCurrentIndex(max(self._mode.findText(p.mode or "(unchanged)"), 0))
+        self._mode.setCurrentIndex(max(self._mode.findText(p.mode or "Not set by this profile"), 0))
         self._cores.setCurrentIndex(max(self._cores.findData(p.cores), 0))
 
     def _from_editor(self) -> wl.WorkloadProfile:
@@ -347,7 +347,7 @@ class ProfilesPanel(QGroupBox):
             stapm_w=self._stapm.value(),
             slow_w=self._slow.value(),
             fast_w=self._fast.value(),
-            mode=None if mode == "(unchanged)" else mode,
+            mode=None if mode == "Not set by this profile" else mode,
             flat_power=self._flat.isChecked(),
             cores=self._cores.currentData() or "all",
         )

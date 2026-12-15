@@ -161,6 +161,15 @@ class _Spin(QDoubleSpinBox):
             return None
         return self.value()
 
+    @property
+    def editing(self) -> bool:
+        """The user changed it and has not applied it yet."""
+        return self._dirty
+
+    def settle(self) -> None:
+        """Applied: follow the live value again."""
+        self._dirty = False
+
 
 class ZenSmuTab(QWidget):
     _sample = Signal(object)
@@ -373,16 +382,20 @@ class ZenSmuTab(QWidget):
         self._groups["apu"] = box
         form = QFormLayout()
         v.addLayout(form)
+        self._apu_form = form
         self._apu: dict[str, _Spin] = {}
         for key, label, lo, hi, suffix, tip in _APU_FIELDS:
             sp = _Spin(lo, hi, suffix)
             sp.setToolTip(f"{tip} {_RESET_NOTE}")
             self._apu[key] = sp
             form.addRow(label, sp)
+            # Shown once its value in force has been read: a box never says "unchanged".
+            form.setRowVisible(sp, False)
         self._apu_mode = QComboBox()
         self._apu_mode.addItems(["unchanged", *APU_MODES])
         self._apu_mode.setToolTip("Firmware policy bias: max performance or power saving.")
         form.addRow("Mode", self._apu_mode)
+        form.setRowVisible(self._apu_mode, False)  # the mode in force cannot be read
         row = QHBoxLayout()
         self._apu_btn = self._button("Apply", "Write the changed APU limits. " + _RESET_NOTE, self._apply_apu, row)
         row.addStretch()
@@ -396,6 +409,7 @@ class ZenSmuTab(QWidget):
         v.addWidget(self._pbo_view)
         form = QFormLayout()
         v.addLayout(form)
+        self._pbo_form = form
         self._pbo: dict[str, _Spin] = {}
         self._pbo_cap: dict[str, str] = {}
         for key, label, lo, hi, suffix, tip, cap in _PBO_FIELDS:
@@ -404,6 +418,7 @@ class ZenSmuTab(QWidget):
             self._pbo[key] = sp
             self._pbo_cap[key] = cap
             form.addRow(label, sp)
+            form.setRowVisible(sp, False)  # shown once read
         row = QHBoxLayout()
         self._pbo_btn = self._button("Apply", "Write the changed PBO values.", self._apply_pbo, row)
         self._pbo_reset_btn = self._button(
@@ -757,6 +772,8 @@ class ZenSmuTab(QWidget):
             box.setEnabled(ok and supported)
             base = box._base_title  # type: ignore[attr-defined]
             box.setTitle(base if (supported or not ok) else base + _NOT_SUPPORTED)
+            # A feature this CPU lacks is hidden rather than shown greyed out.
+            box.setVisible(supported or not ok)
 
         gate("live", True)
         gate("apu", "apu_dptc" in caps)
@@ -826,16 +843,19 @@ class ZenSmuTab(QWidget):
         self._lbl["fast"].setText(_fmt_pair(reading.fast_w, reading.fast_limit_w))
         self._lbl["slow"].setText(_fmt_pair(reading.slow_w, reading.slow_limit_w))
         self._lbl["tctl"].setText(f"{reading.tctl_c:.1f} C" if reading.tctl_c is not None else "N/A")
-        if not self._prefilled:
-            self._prefilled = True
-            for key, lim in (
-                ("stapm", reading.stapm_limit_w),
-                ("slow", reading.slow_limit_w),
-                ("fast", reading.fast_limit_w),
-                ("apu_slow", reading.apu_slow_limit_w),
-            ):
-                if lim is not None:
-                    self._apu[key].prefill(round(lim))
+        # Every reading: untouched boxes follow the limits in force.
+        self._prefilled = True
+        for key, lim in (
+            ("stapm", reading.stapm_limit_w),
+            ("slow", reading.slow_limit_w),
+            ("fast", reading.fast_limit_w),
+            ("apu_slow", reading.apu_slow_limit_w),
+        ):
+            sp = self._apu[key]
+            if lim is not None and not sp.editing:
+                sp.prefill(round(lim))
+            if lim is not None:
+                self._apu_form.setRowVisible(sp, True)
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
@@ -843,7 +863,7 @@ class ZenSmuTab(QWidget):
         self._show_igpu_clock(data.get("igpu_clock"), heal=True)
         pbo: PboInfo | None = data.get("pbo")
         self._pbo_view.setText(_describe_pbo(pbo))
-        if pbo is not None and not self._pbo_prefilled:
+        if pbo is not None:
             self._pbo_prefilled = True
             for key, val in (
                 ("ppt", pbo.ppt_w),
@@ -853,8 +873,11 @@ class ZenSmuTab(QWidget):
                 ("scalar", pbo.scalar),
                 ("fmax", pbo.fmax_mhz),
             ):
+                sp = self._pbo[key]
+                if val is not None and not sp.editing:
+                    sp.prefill(round(val))
                 if val is not None:
-                    self._pbo[key].prefill(round(val))
+                    self._pbo_form.setRowVisible(sp, True)
         self._persist_view.setText(_describe_persist(data.get("persist")))
         self._profiles = data.get("profiles") or []
         current = self._profile_combo.currentData()
@@ -897,7 +920,9 @@ class ZenSmuTab(QWidget):
         if all(v is None for v in values.values()):
             self._say("Nothing changed")
             return
-        self._run_confirmed("Apply APU power", apu_set_args(values), _RESET_NOTE)
+        if self._run_confirmed("Apply APU power", apu_set_args(values), _RESET_NOTE):
+            for sp in self._apu.values():
+                sp.settle()
 
     def _apply_pbo(self) -> None:
         values = {k: sp.sent() for k, sp in self._pbo.items() if sp.isEnabled()}
@@ -905,7 +930,15 @@ class ZenSmuTab(QWidget):
             self._say("Nothing changed")
             return
         args = pbo_set_args(values)
-        self._guarded(lambda: self._run_confirmed("Apply PBO", args), new_fmax=values.get("fmax"))
+
+        def write() -> bool:
+            ok = self._run_confirmed("Apply PBO", args)
+            if ok:
+                for sp in self._pbo.values():
+                    sp.settle()
+            return ok
+
+        self._guarded(write, new_fmax=values.get("fmax"))
 
     def _reset_pbo(self) -> None:
         self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits.")
