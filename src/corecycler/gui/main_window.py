@@ -115,6 +115,7 @@ class MainWindow(QMainWindow):
         self._core_status_cache: dict[int, CoreTestStatus] = {}
         self._cached_cycle: int = 0
         self._active_test_core: int | None = None
+        self._tuner_test_core: int | None = None
         self._logger: TestRunLogger | None = None
 
         # History database
@@ -195,7 +196,8 @@ class MainWindow(QMainWindow):
             info_label.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM}; padding: 0 6px;")
             left.addWidget(info_label)
 
-        self._core_grid = CoreGridWidget(self._topology)
+        self._core_grid = CoreGridWidget(self._topology, tested_only=self._settings.core_panel_tested_only)
+        self._core_grid.tested_only_changed.connect(self._on_core_panel_mode_changed)
         self._core_grid.setMaximumWidth(200)
         left.addWidget(self._core_grid)
 
@@ -390,6 +392,16 @@ class MainWindow(QMainWindow):
     def _setup_timer(self) -> None:
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.timeout.connect(self._update_elapsed)
+        # Live readings for the core the Auto-Tuner is testing (the manual
+        # test feeds the grid from _update_elapsed instead).
+        self._tuner_telemetry_timer = QTimer(self)
+        self._tuner_telemetry_timer.timeout.connect(self._feed_core_grid_telemetry)
+
+    def _on_core_panel_mode_changed(self, tested_only: bool) -> None:
+        self._settings.core_panel_tested_only = tested_only
+        current = load_settings()
+        current.core_panel_tested_only = tested_only
+        save_settings(current)
 
     def _start_test(self) -> None:
         if not self._topology:
@@ -724,6 +736,9 @@ class MainWindow(QMainWindow):
     def _on_tuner_running_changed(self, running: bool) -> None:
         """Mutual exclusion: disable manual test Start and CO writes when tuner is active."""
         self._start_btn.setEnabled(not running)
+        if not running:
+            self._tuner_test_core = None
+            self._tuner_telemetry_timer.stop()
         self._smu_tab.set_tuner_running(running)
         self._memory_tab.set_test_running(running)
 
@@ -732,6 +747,13 @@ class MainWindow(QMainWindow):
         """Update core grid when auto-tuner changes core state."""
         status = CoreTestStatus(core_id=core_id, state=state)
         self._core_grid.update_core_status(core_id, status)
+        if state == "testing":
+            self._tuner_test_core = core_id
+            if not self._tuner_telemetry_timer.isActive():
+                self._tuner_telemetry_timer.start(1000)
+        elif self._tuner_test_core == core_id:
+            self._tuner_test_core = None
+            self._tuner_telemetry_timer.stop()
 
     @Slot(int, float)
     def _on_tuner_core_elapsed(self, core_id: int, elapsed: float) -> None:
@@ -814,7 +836,8 @@ class MainWindow(QMainWindow):
         in the GUI thread) instead of reading scheduler state directly
         across threads.
         """
-        current_core = self._active_test_core
+        manual = self._active_test_core is not None
+        current_core = self._active_test_core if manual else self._tuner_test_core
         if current_core is None:
             return
 
@@ -857,7 +880,11 @@ class MainWindow(QMainWindow):
             temp,
             vcore,
             stretch_pct=stretch_pct,
+            watts=core_watts,
         )
+
+        if not manual:
+            return
 
         # Record telemetry sample in history
         if self._logger and self._settings.record_telemetry:

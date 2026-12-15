@@ -91,6 +91,8 @@ class AppSettings:
     # CPU stop temperature (C): the one safety backstop for the stress test
     # and the Auto-Tuner. Applied to every run, including resumed sessions.
     tuner_stop_temp_c: int = 95
+    # Left core list: show only the core being tested (all cores when idle)
+    core_panel_tested_only: bool = False
 
     @property
     def active_profile(self) -> TestProfile:

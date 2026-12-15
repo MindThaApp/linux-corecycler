@@ -27,6 +27,7 @@ def _make_mock_mainwindow(**overrides):
     """
 
     ns = types.SimpleNamespace()
+    ns._tuner_test_core = overrides.get("_tuner_test_core")
     ns._worker = overrides.get("_worker", MagicMock(isRunning=MagicMock(return_value=True)))
     ns._core_status_cache = overrides.get("_core_status_cache", {})
     ns._cached_cycle = overrides.get("_cached_cycle", 0)

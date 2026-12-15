@@ -4,8 +4,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
 
 from corecycler.gui.style import duration_str, font_mono, phase_label, scheduler_phase_label, state_label, theme
 
@@ -126,9 +135,13 @@ class CoreCell(QWidget):
         stretch_pct: float | None = None,
         co_offset: int | None = None,
         tuner_phase: str | None = None,
+        watts: float | None = None,
     ) -> None:
-        self._co_offset = co_offset
-        self._tuner_phase = tuner_phase
+        # Live readings must not wipe the tuner's CO/phase shown in the cell.
+        if co_offset is not None:
+            self._co_offset = co_offset
+        if tuner_phase is not None:
+            self._tuner_phase = tuner_phase
         self._refresh_labels()
 
         if self._state in ("testing", "queued", "backoff"):
@@ -139,6 +152,8 @@ class CoreCell(QWidget):
                 parts.append(f"S:{stretch_pct:.1f}%")
             if temp_c > 0:
                 parts.append(f"{temp_c:.0f}C")
+            if watts is not None and watts > 0:
+                parts.append(f"{watts:.1f}W")
             if vcore_v is not None:
                 parts.append(f"{vcore_v:.4f}V")
             self._telemetry_label.setText("  ".join(parts))
@@ -146,31 +161,94 @@ class CoreCell(QWidget):
     def _apply_state_style(self) -> None:
         bg, fg, border = theme.STATE_COLORS.get(self._state, theme.STATE_COLORS["pending"])
         border_width = "2px" if self._state in ("testing", "failed", "warned") else "1px"
+        testing = self._state == "testing"
+        left_bar = f" border-left: 5px solid {theme.COLOR_ACTIVE};" if testing else ""
+        weight = "bold" if testing else "normal"
         self.setStyleSheet(
-            f"CoreCell {{ background-color: {bg}; border: {border_width} solid {border}; "
+            f"CoreCell {{ background-color: {bg}; border: {border_width} solid {border};{left_bar} "
             f"border-radius: 3px; }}"
-            f" QLabel {{ color: {fg}; background: transparent; }}"
+            f" QLabel {{ color: {fg}; background: transparent; font-weight: {weight}; }}"
         )
 
 
 class CoreGridWidget(QWidget):
     """Vertical list of CoreCells grouped by CCD."""
 
-    def __init__(self, topology: CPUTopology | None = None) -> None:
+    tested_only_changed = Signal(bool)
+
+    def __init__(self, topology: CPUTopology | None = None, tested_only: bool = False) -> None:
         super().__init__()
         self._cells: dict[int, CoreCell] = {}
-        self._layout = QVBoxLayout(self)
+        self._ccd_headers: dict[int, QLabel] = {}
+        self._tested_only = tested_only
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(2)
+        self._all_btn = self._mode_button(
+            "All cores", QStyle.StandardPixmap.SP_FileDialogListView, "Show every core in the list"
+        )
+        self._tested_btn = self._mode_button(
+            "Tested core", QStyle.StandardPixmap.SP_ArrowRight, "Show only the core being tested (all cores when idle)"
+        )
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        for btn in (self._all_btn, self._tested_btn):
+            group.addButton(btn)
+            bar.addWidget(btn)
+        (self._tested_btn if tested_only else self._all_btn).setChecked(True)
+        self._tested_btn.toggled.connect(self.set_tested_only)
+        outer.addLayout(bar)
+
+        body = QWidget()
+        outer.addWidget(body)
+        self._layout = QVBoxLayout(body)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(1)
 
         if topology:
             self.set_topology(topology)
 
+    def _mode_button(self, text: str, icon: QStyle.StandardPixmap, tip: str) -> QPushButton:
+        btn = QPushButton(self.style().standardIcon(icon), text)
+        btn.setCheckable(True)
+        btn.setToolTip(tip)
+        btn.setAccessibleDescription(tip)
+        btn.setFont(font_mono(7))
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        return btn
+
+    @property
+    def tested_only(self) -> bool:
+        return self._tested_only
+
+    def set_tested_only(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        (self._tested_btn if enabled else self._all_btn).setChecked(True)
+        if enabled == self._tested_only:
+            return
+        self._tested_only = enabled
+        self._apply_filter()
+        self.tested_only_changed.emit(enabled)
+
+    def _apply_filter(self) -> None:
+        """In tested-only mode show just the testing core and its CCD header."""
+        testing = next((c for c in self._cells.values() if c._state == "testing"), None)
+        focus = self._tested_only and testing is not None
+        for cell in self._cells.values():
+            cell.setVisible(not focus or cell is testing)
+        for ccd, header in self._ccd_headers.items():
+            header.setVisible(not focus or ccd == testing.ccd)
+
     def set_topology(self, topology: CPUTopology) -> None:
         """Rebuild the vertical list from CPU topology."""
         for cell in self._cells.values():
             cell.deleteLater()
         self._cells.clear()
+        self._ccd_headers.clear()
 
         while self._layout.count():
             item = self._layout.takeAt(0)
@@ -193,6 +271,7 @@ class CoreGridWidget(QWidget):
             ccd_label.setFont(font_mono(8, bold=True))
             ccd_label.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM}; padding: 1px 4px;")
             ccd_label.setFixedHeight(18)
+            self._ccd_headers[ccd_idx] = ccd_label
             self._layout.addWidget(ccd_label)
 
             for core_id in core_ids:
@@ -206,11 +285,13 @@ class CoreGridWidget(QWidget):
                 self._layout.addWidget(cell)
 
         self._layout.addStretch()
+        self._apply_filter()
 
     def update_core_status(self, core_id: int, status: CoreTestStatus) -> None:
         cell = self._cells.get(core_id)
         if cell:
             cell.update_status(status)
+            self._apply_filter()
 
     def update_core_telemetry(
         self,
@@ -221,10 +302,11 @@ class CoreGridWidget(QWidget):
         stretch_pct: float | None = None,
         co_offset: int | None = None,
         tuner_phase: str | None = None,
+        watts: float | None = None,
     ) -> None:
         cell = self._cells.get(core_id)
         if cell:
-            cell.update_telemetry(freq_mhz, temp_c, vcore_v, stretch_pct, co_offset, tuner_phase)
+            cell.update_telemetry(freq_mhz, temp_c, vcore_v, stretch_pct, co_offset, tuner_phase, watts)
 
     def _clear_layout(self, layout) -> None:
         while layout.count():

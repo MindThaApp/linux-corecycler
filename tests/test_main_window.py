@@ -39,6 +39,8 @@ def _mw(**over):
     ns._core_grid = MagicMock()
     ns._core_grid._cells = {0: None, 1: None}
     ns._elapsed_timer = MagicMock()
+    ns._tuner_telemetry_timer = MagicMock()
+    ns._tuner_test_core = None
     ns._core_status_cache = {0: MagicMock(state="passed")}
     ns._cached_cycle = 3
     ns._active_test_core = 1
