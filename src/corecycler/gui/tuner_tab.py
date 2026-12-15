@@ -845,7 +845,7 @@ class TunerTab(QWidget):
         stop_row.addStretch()
         timing_layout.addRow("Stop test above:", stop_row)
         self._stop_warn_label = QLabel(STOP_WARNING_TEXT)
-        self._stop_warn_label.setStyleSheet("color: #e08a00;")
+        self._stop_warn_label.setStyleSheet(f"color: {theme.COLOR_WARN};")
         self._stop_warn_label.setVisible(False)
         timing_layout.addRow("", self._stop_warn_label)
         self._tctl_c: float | None = None
