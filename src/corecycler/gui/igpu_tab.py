@@ -41,11 +41,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_IGPU_WARNING = "iGPU undervolt can freeze the GPU and end your desktop session; it caused a crash on this machine."
+_IGPU_WARNING = "An iGPU undervolt can freeze the GPU and end your desktop session."
 CAUTION_TEXT = (
     "An iGPU failure freezes the graphics chip. The screen can hang, the desktop can restart, "
     "and open apps may close without saving.\n\n"
-    "-17 already crashed the GPU on this PC, so the search stops at -15 and moves in steps of 2. "
+    "The search stops at -15 by default (-17 hung the GPU on the developer's machine) and moves in steps of 2. "
     "Each value is tested under GPU load; the best one is then confirmed for longer. Outside a "
     "test the iGPU is always back at 0.\n\n"
     "The expected gain is small: about -5 to -10.\n\n"
@@ -140,6 +140,13 @@ class IgpuTab(QWidget):
         self.start_spin = _spin(igt.HARD_FLOOR, 0, 0, "Value tested first (0 = stock).")
         self.step_spin = _spin(1, 5, 2, "How far each step moves toward the floor.")
         self.floor_spin = _spin(igt.HARD_FLOOR, -1, igt.HARD_FLOOR, "The search never goes below this (-15 at most).")
+        self.allow_below_check = QCheckBox(f"Allow below {igt.HARD_FLOOR} (risky)")
+        self.allow_below_check.setToolTip(
+            f"Lets the start, floor, manual and resume values go down to {igt.ABSOLUTE_FLOOR}.\n"
+            "Every chip differs; values below -15 can hang the GPU and the desktop.\n"
+            "Outside a test the iGPU still goes back to 0."
+        )
+        self.allow_below_check.toggled.connect(self._on_allow_below_toggled)
         self.soak_spin = _dspin(0.5, 240, 5, " min", "GPU load time for each value in the search.")
         self.confirm_spin = _dspin(
             1, 600, 20, " min", "Mixed-load time for the final value (heavy bursts and idle gaps)."
@@ -161,6 +168,7 @@ class IgpuTab(QWidget):
             ("Start", self.start_spin),
             ("Step", self.step_spin),
             ("Floor", self.floor_spin),
+            ("", self.allow_below_check),
             ("Soak per value", self.soak_spin),
             ("Confirm", self.confirm_spin),
             ("Temperature limit", self.temp_spin),
@@ -253,7 +261,23 @@ class IgpuTab(QWidget):
             temp_limit_c=self.temp_spin.value(),
             load=self.load_combo.currentData(),
             llama_model=self.model_edit.text().strip(),
+            allow_below_hard_floor=self.allow_below_check.isChecked(),
         )
+
+    def _on_allow_below_toggled(self, on: bool) -> None:
+        if on and not self._ask(
+            "Allow below -15",
+            f"Let the iGPU values go down to {igt.ABSOLUTE_FLOOR}?\n\n{_IGPU_WARNING} "
+            "Values below -15 are more likely to hang it. Save your work first.",
+        ):
+            self.allow_below_check.blockSignals(True)
+            self.allow_below_check.setChecked(False)
+            self.allow_below_check.blockSignals(False)
+            return
+        lowest = igt.ABSOLUTE_FLOOR if on else igt.HARD_FLOOR
+        for spin in (self.start_spin, self.floor_spin, self.manual_spin, self.resume_from_spin):
+            spin.setMinimum(lowest)  # Qt raises a value below the new minimum to it
+        self.floor_spin.setToolTip(f"The search never goes below this ({lowest} at most).")
 
     @property
     def runs_here(self) -> bool:

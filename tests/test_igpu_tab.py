@@ -237,3 +237,45 @@ def test_a_leftover_from_an_earlier_boot_needs_nothing():
     igt.save_state(st)
     _, zen, _ = _tab()
     assert zen.values == []
+
+
+# --- advanced: below -15 ---------------------------------------------------------
+
+
+def test_below_floor_is_off_by_default():
+    tab, _, _ = _tab()
+    assert not tab.allow_below_check.isChecked()
+    assert tab.floor_spin.minimum() == igt.HARD_FLOOR
+    assert tab.config().allow_below_hard_floor is False
+
+
+def test_ticking_below_floor_asks_and_widens_every_box():
+    tab, _, _ = _tab(answers=True)
+    tab.allow_below_check.setChecked(True)
+    for spin in (tab.start_spin, tab.floor_spin, tab.manual_spin, tab.resume_from_spin):
+        assert spin.minimum() == igt.ABSOLUTE_FLOOR
+    tab.floor_spin.setValue(-25)
+    cfg = tab.config()
+    assert cfg.allow_below_hard_floor is True and cfg.floor == -25
+    assert cfg.validate() == []
+
+
+def test_declining_the_question_leaves_it_off():
+    tab, _, _ = _tab(answers=False)
+    tab.allow_below_check.setChecked(True)
+    assert not tab.allow_below_check.isChecked()
+    assert tab.floor_spin.minimum() == igt.HARD_FLOOR
+
+
+def test_unticking_brings_values_back_inside_minus_15():
+    tab, _, _ = _tab(answers=True)
+    tab.allow_below_check.setChecked(True)
+    tab.floor_spin.setValue(-25)
+    tab.allow_below_check.setChecked(False)
+    assert tab.floor_spin.value() == igt.HARD_FLOOR
+    assert tab.config().validate() == []
+
+
+def test_caution_text_names_no_single_machine():
+    assert "this PC" not in it.CAUTION_TEXT
+    assert "this machine" not in it._IGPU_WARNING
