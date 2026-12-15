@@ -139,12 +139,13 @@ class _PopupRefreshCombo(QComboBox):
 
 
 class _LeaveSpin(QSpinBox):
-    """0 means "keep the value in force"; otherwise a value in [lo, hi].
+    """0 means "keep what is in force"; otherwise a value in [lo, hi].
 
-    Untouched, the box shows the value in force (e.g. "4800 MHz"), or "Leave"
-    when it cannot be read. Arrows step from that value; without one, stepping
-    up starts at ``lo``. Stepping down from ``lo`` goes back to untouched, and a
-    typed value below ``lo`` is raised to it.
+    ``fill`` puts the value in force into the box as a real value; a refresh
+    replaces it only while the user has not changed it. With nothing readable
+    the box shows "Leave" (or another word such as "Automatic"). Stepping up
+    from that starts at ``lo``, stepping down from ``lo`` goes back to it, and
+    a typed value below ``lo`` is raised to it.
     """
 
     def __init__(self, lo: int, hi: int, suffix: str, step: int) -> None:
@@ -152,16 +153,30 @@ class _LeaveSpin(QSpinBox):
         self._lo = lo
         self._unit = suffix
         self._current: int | None = None
+        self._auto = False  # the shown value was filled in, not chosen
+        self._filling = False
         self.setRange(0, hi)
         self.setSingleStep(step)
         self.setSuffix(suffix)
         self.setSpecialValueText("Leave")
         self.editingFinished.connect(self._raise_to_min)
 
-    def show_current(self, value: float | None) -> None:
-        """Untouched, show the value in force rather than a placeholder."""
+    def show_current(self, value: float | None, none_text: str = "Leave") -> None:
+        """Fill in the value in force, unless the user has chosen one."""
         self._current = None if value is None else round(value)
-        self.setSpecialValueText("Leave" if self._current is None else f"{self._current}{self._unit}")
+        self.setSpecialValueText(none_text)
+        if self.value() != 0 and not self._auto:
+            return  # the user's own choice stays
+        self._filling = True
+        try:
+            self.setValue(0 if self._current is None else max(self._lo, min(self.maximum(), self._current)))
+        finally:
+            self._filling = False
+        self._auto = self.value() != 0
+
+    @property
+    def filled_in(self) -> bool:
+        return self._auto
 
     def stepBy(self, steps: int) -> None:
         v = self.value()
@@ -175,6 +190,8 @@ class _LeaveSpin(QSpinBox):
             super().stepBy(steps)
 
     def setValue(self, value: int) -> None:
+        if not self._filling:
+            self._auto = False
         super().setValue(self._lo if 0 < value < self._lo else value)
 
     def _raise_to_min(self) -> None:
@@ -183,14 +200,14 @@ class _LeaveSpin(QSpinBox):
 
 
 def _read_current_limits():
-    """The clocks and limits in force now (workload CurrentState), or None."""
+    """(clocks and limits in force now, iGPU card maximum), or None."""
     from corecycler.power.igpu_clock import IgpuClock
     from corecycler.power.zensmu import ZenSmu
     from corecycler.profiles import workload as wl
 
     try:
-        return wl.current_state(ZenSmu(), IgpuClock())[0]
-    except Exception as e:  # a missing tool or unreadable sysfs leaves the labels plain
+        return wl.current_state(ZenSmu(), IgpuClock())
+    except Exception as e:  # a missing tool or unreadable sysfs leaves the boxes at Leave
         log.info("Current clocks and limits not readable: %s", e)
         return None
 
@@ -1072,13 +1089,23 @@ class TunerTab(QWidget):
         QTimer.singleShot(0, self._refresh_session_current)
 
     def _refresh_session_current(self) -> None:
-        """Label each Leave with the value in force now."""
-        cur = _read_current_limits()
-        self._session_fmax_spin.show_current(cur.fmax_mhz if cur else None)
-        limits = cur.limits if cur and cur.limits else (None, None, None)
-        for spin, watts in zip(self._session_power_spins, limits, strict=True):
-            spin.show_current(watts)
-        self._session_igpu_spin.show_current(cur.igpu_max_mhz if cur else None)
+        """Fill each box the user has not changed with the value in force now."""
+        read = _read_current_limits()
+        cur, card_max = read if read else (None, None)
+        self._filling_session_limits = True  # not a hand edit: keep the profile choice
+        try:
+            self._session_fmax_spin.show_current(cur.fmax_mhz if cur else None)
+            limits = cur.limits if cur and cur.limits else (None, None, None)
+            for spin, watts in zip(self._session_power_spins, limits, strict=True):
+                spin.show_current(watts)
+            cap = cur.igpu_max_mhz if cur else None
+            if cap is not None and card_max is not None and cap >= card_max:
+                # No cap set: filling in the card maximum would turn automatic into a fixed cap.
+                self._session_igpu_spin.show_current(None, "Automatic")
+            else:
+                self._session_igpu_spin.show_current(cap)
+        finally:
+            self._filling_session_limits = False
 
     def _reload_session_profiles(self) -> None:
         """List the workload profiles; keeps the current choice when it still exists."""

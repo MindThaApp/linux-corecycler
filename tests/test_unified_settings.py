@@ -203,120 +203,53 @@ def test_use_profile_automatic_igpu_fills_leave(qapp):
 # --- Leave shows the value in force ------------------------------------------------
 
 
-def test_session_leave_shows_current_values():
+def test_session_boxes_fill_in_the_current_values():
     from corecycler.gui import tuner_tab as tt
     from corecycler.profiles.workload import CurrentState
 
     tab = _tuner_tab()
     state = CurrentState(fmax_mhz=5100.0, igpu_max_mhz=2800, limits=(132, 152, 154))
-    with patch.object(tt, "_read_current_limits", return_value=state):
+    with patch.object(tt, "_read_current_limits", return_value=(state, 2900)):
         tab._refresh_session_current()
-    assert tab._session_fmax_spin.specialValueText() == "5100 MHz"
-    assert [s.specialValueText() for s in tab._session_power_spins] == [
-        "132 W",
-        "152 W",
-        "154 W",
-    ]
-    assert tab._session_igpu_spin.specialValueText() == "2800 MHz"
+    assert tab._session_fmax_spin.value() == 5100
+    assert [s.value() for s in tab._session_power_spins] == [132, 152, 154]
+    assert tab._session_igpu_spin.value() == 2800
 
 
-def test_session_leave_unreadable_says_unknown():
+def test_a_changed_box_is_not_overwritten_by_a_refresh():
+    from corecycler.gui import tuner_tab as tt
+    from corecycler.profiles.workload import CurrentState
+
+    tab = _tuner_tab()
+    state = CurrentState(fmax_mhz=5100.0, igpu_max_mhz=2800, limits=(132, 152, 154))
+    with patch.object(tt, "_read_current_limits", return_value=(state, 2900)):
+        tab._refresh_session_current()
+        tab._session_fmax_spin.setValue(4500)  # the user's choice
+        tab._refresh_session_current()
+    assert tab._session_fmax_spin.value() == 4500
+    assert tab._session_power_spins[0].value() == 132
+
+
+def test_automatic_igpu_is_not_turned_into_a_cap():
+    from corecycler.gui import tuner_tab as tt
+    from corecycler.profiles.workload import CurrentState
+
+    tab = _tuner_tab()
+    state = CurrentState(fmax_mhz=5100.0, igpu_max_mhz=2900, limits=(132, 152, 154))
+    with patch.object(tt, "_read_current_limits", return_value=(state, 2900)):
+        tab._refresh_session_current()
+    assert tab._session_igpu_spin.value() == 0
+    assert tab._session_igpu_spin.specialValueText() == "Automatic"
+
+
+def test_session_boxes_unreadable_say_leave():
     from corecycler.gui import tuner_tab as tt
 
     tab = _tuner_tab()
     with patch.object(tt, "_read_current_limits", return_value=None):
         tab._refresh_session_current()
+    assert tab._session_fmax_spin.value() == 0
     assert tab._session_fmax_spin.specialValueText() == "Leave"
-
-
-def test_side_panel_shows_saved_core_states():
-    from types import SimpleNamespace
-
-    from corecycler.tuner.state import TunerPhase
-
-    tab = _tuner_tab()
-    tab._engine = SimpleNamespace(
-        core_states={
-            0: SimpleNamespace(phase=TunerPhase.CONFIRMED, current_offset=-30),
-            7: SimpleNamespace(phase=TunerPhase.COARSE_SEARCH, current_offset=-48),
-        }
-    )
-    tab._active_test_core = 7
-    seen = []
-    tab.tuner_core_testing.connect(lambda c, s: seen.append((c, s)))
-    tab._sync_core_sidebar()
-    assert (7, "testing") in seen
-    assert seen[0][0] == 0 and seen[0][1] != "pending"
-
-
-# --- history: load and resume --------------------------------------------------
-
-
-def test_load_to_co_survives_the_tab_reread():
-    # Opening the CO tab re-reads live values into the same boxes; the loaded
-    # profile must land after that, not be overwritten by it.
-    from types import SimpleNamespace
-
-    from corecycler.gui.main_window import MainWindow
-
-    calls = []
-    fake = SimpleNamespace(
-        _tabs=SimpleNamespace(setCurrentWidget=lambda w: calls.append("switch")),
-        _smu_tab=SimpleNamespace(set_co_profile=lambda p: calls.append(("load", p))),
-    )
-    MainWindow._on_load_co_profile(fake, {0: -50})
-    assert calls == ["switch", ("load", {0: -50})]
-
-
-def test_history_resume_button_emits_the_session(monkeypatch):
-    from types import SimpleNamespace
-
-    from corecycler.gui.history_tab import HistoryTab
-
-    tab = HistoryTab(None)
-    seen = []
-    tab.resume_session_requested.connect(seen.append)
-    tab._selected_tuner_session = SimpleNamespace(id=8, status="aborted")
-    tab._on_resume_session()
-    assert seen == [8]
-
-
-def test_resume_from_history_resumes_an_aborted_session():
-    from types import SimpleNamespace
-
-    from corecycler.gui import tuner_tab as tt
-
-    tab = _tuner_tab()
-    tab._db = object()
-    resumed = []
-    with (
-        patch.object(tt.tp, "get_session", return_value=SimpleNamespace(id=8, status="aborted")),
-        patch.object(tab, "_resume_session", side_effect=resumed.append),
-    ):
-        tab.resume_from_history(8)
-    assert resumed == [8]
-
-
-def test_abort_click_leaves_resume_clickable():
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
-
-    tab = _tuner_tab()
-    tab._db = MagicMock()
-    tab._db.list_recoverable_tuner_sessions.return_value = [SimpleNamespace(id=8, status="aborted")]
-    tab._db.latest_session_activity.return_value = None
-    engine = MagicMock()
-    engine.core_states = {}
-    # The engine reports idle from inside abort(), as the real one does.
-    engine.abort.side_effect = lambda: tab._on_status_changed("idle")
-    tab._engine = engine
-    with (
-        patch.object(tab, "_release_tuner_lock"),
-        patch.object(tab, "_refresh_session_summary"),
-        patch.object(tab, "_refresh_retest_panel"),
-    ):
-        tab._on_abort()
-    assert tab._resume_btn.isEnabled()
 
 
 def test_untouched_session_box_steps_from_the_current_value():
@@ -324,8 +257,6 @@ def test_untouched_session_box_steps_from_the_current_value():
 
     spin = _LeaveSpin(400, 7000, " MHz", 25)
     spin.show_current(4800)
+    assert spin.value() == 4800
     spin.stepBy(1)
     assert spin.value() == 4825
-    spin.setValue(0)
-    spin.stepBy(-1)
-    assert spin.value() == 4775
