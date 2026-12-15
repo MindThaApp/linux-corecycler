@@ -231,3 +231,36 @@ class TestSessionBusProbe:
 
     def test_an_empty_address_is_not_usable(self):
         assert _bus_is_usable("", os.getuid()) is False
+
+
+class TestXauthority:
+    """GNOME on Wayland keeps the Xwayland cookie in the runtime dir; without it
+    the X11 platform cannot connect and the window loses its title bar."""
+
+    def _boot(self, monkeypatch, tmp_path, session):
+        import corecycler.config.paths as paths
+        import corecycler.main as m
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setenv("SUDO_UID", "1000")
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        monkeypatch.setenv("WAYLAND_DISPLAY", "/nonexistent/wayland-0")
+        monkeypatch.setattr(m, "_session_env", lambda uid, root: session)
+        monkeypatch.setattr(m, "_session_appearance", lambda *a: {})
+        monkeypatch.setattr(m, "_private_runtime_dir", lambda: None)
+        monkeypatch.setattr(paths, "user_home", lambda: tmp_path)
+        m._bootstrap_sudo_session()
+        return os.environ.get("XAUTHORITY")
+
+    def test_takes_the_sessions_xwayland_cookie(self, monkeypatch, tmp_path):
+        cookie = tmp_path / ".mutter-Xwaylandauth.ABC"
+        cookie.write_text("x")
+        assert self._boot(monkeypatch, tmp_path, {"XAUTHORITY": str(cookie)}) == str(cookie)
+
+    def test_falls_back_to_the_home_xauthority(self, monkeypatch, tmp_path):
+        (tmp_path / ".Xauthority").write_text("x")
+        got = self._boot(monkeypatch, tmp_path, {"XAUTHORITY": str(tmp_path / "missing")})
+        assert got == str(tmp_path / ".Xauthority")
+
+    def test_no_cookie_sets_nothing(self, monkeypatch, tmp_path):
+        assert self._boot(monkeypatch, tmp_path, {}) is None

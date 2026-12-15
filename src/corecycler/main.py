@@ -184,11 +184,14 @@ def _bootstrap_sudo_session() -> None:
     from corecycler.config.paths import user_home
 
     home = user_home()
-    if "XAUTHORITY" not in os.environ:
-        xauth = home / ".Xauthority"
-        if xauth.exists():
-            os.environ["XAUTHORITY"] = str(xauth)
     session = _session_env(int(sudo_uid), Path("/proc"))
+    if "XAUTHORITY" not in os.environ:
+        # GNOME on Wayland keeps the Xwayland cookie in the runtime dir, not
+        # ~/.Xauthority; without it the X11 platform cannot connect.
+        for candidate in (session.get("XAUTHORITY", ""), str(home / ".Xauthority")):
+            if candidate and Path(candidate).is_file():
+                os.environ["XAUTHORITY"] = candidate
+                break
     appearance = _session_appearance(session, home, dict(os.environ))
     os.environ.update(appearance)
     if appearance:
