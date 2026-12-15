@@ -7,7 +7,7 @@ around them, so scrolling a page past a box never changes a value by accident.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QAbstractSlider,
@@ -22,7 +22,15 @@ _GUARDED = (QAbstractSpinBox, QComboBox, QAbstractSlider)
 
 class WheelGuard(QObject):
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt override)
-        if event.type() != QEvent.Type.Wheel or not isinstance(obj, _GUARDED) or isinstance(obj, QScrollBar):
+        if not isinstance(obj, _GUARDED) or isinstance(obj, QScrollBar):
+            return False
+        if event.type() == QEvent.Type.Polish:
+            # Qt focuses wheel-focus widgets on the first wheel tick, before any
+            # filter runs; a click or Tab must be the only way in.
+            if obj.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+                obj.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            return False
+        if event.type() != QEvent.Type.Wheel:
             return False
         if obj.hasFocus():
             return False

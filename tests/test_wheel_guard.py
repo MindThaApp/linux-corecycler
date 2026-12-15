@@ -70,3 +70,19 @@ def test_a_clicked_box_takes_the_wheel(qapp):
     if spin.hasFocus():
         _wheel(spin, dy=120)
         assert spin.value() == 51
+
+
+def test_boxes_do_not_take_focus_from_the_wheel(qapp):
+    # Qt gives wheel-focus widgets focus before any filter sees the wheel, so
+    # the guard must take that focus route away: only a click or Tab focuses.
+    from PySide6.QtWidgets import QDoubleSpinBox
+
+    w = QWidget()
+    lay = QVBoxLayout(w)
+    boxes = [QSpinBox(), QDoubleSpinBox(), QComboBox()]
+    for b in boxes:
+        lay.addWidget(b)
+    w.show()
+    qapp.processEvents()
+    for b in boxes:
+        assert b.focusPolicy() == Qt.FocusPolicy.StrongFocus, type(b).__name__
