@@ -1224,6 +1224,10 @@ class TunerTab(QWidget):
         for spin, w in zip(self._session_power_spins, cfg.session_power_w or [0, 0, 0], strict=False):
             spin.setValue(w)
         self._session_igpu_spin.setValue(cfg.session_igpu_mhz)
+        # A saved "keep what is in force" is 0: show the real value again. Hidden,
+        # the next showEvent does it (building the tab reads nothing).
+        if self.isVisible():
+            QTimer.singleShot(0, self._refresh_session_current)
 
     # ------------------------------------------------------------------
     # Actions

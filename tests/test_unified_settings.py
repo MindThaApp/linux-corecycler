@@ -260,3 +260,23 @@ def test_untouched_session_box_steps_from_the_current_value():
     assert spin.value() == 4800
     spin.stepBy(1)
     assert spin.value() == 4825
+
+
+def test_resumed_leave_boxes_show_the_values_in_force():
+    # A session saved with "keep what is in force" loads zeros; the boxes must
+    # still show the real values, not the placeholder.
+    from corecycler.gui import tuner_tab as tt
+    from corecycler.profiles.workload import CurrentState
+    from corecycler.tuner.config import TunerConfig
+
+    tab = _tuner_tab()
+    state = CurrentState(fmax_mhz=4800.0, igpu_max_mhz=2800, limits=(132, 152, 154))
+    with patch.object(tt, "_read_current_limits", return_value=(state, 2900)):
+        tab.show()
+        QApplication.processEvents()
+        tab._apply_config_to_ui(TunerConfig())
+        assert tab._session_fmax_spin.value() == 0  # the saved session said "keep"
+        QApplication.processEvents()
+        tab.hide()
+    assert tab._session_fmax_spin.value() == 4800
+    assert [s.value() for s in tab._session_power_spins] == [132, 152, 154]
