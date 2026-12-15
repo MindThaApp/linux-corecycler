@@ -369,6 +369,10 @@ def main() -> int:
     app.setOrganizationName("corecycler")
     # Wayland matches the window to corecycler.desktop by this id (dock icon).
     app.setDesktopFileName("corecycler")
+    # The wheel scrolls the page; boxes change only after a click.
+    from corecycler.gui.widgets import wheel_guard
+
+    app._wheel_guard = wheel_guard.install(app)
 
     # One instance only — two engines would fight over the SMU.
     from PySide6.QtCore import QLockFile
