@@ -12,6 +12,19 @@ Per-core CPU stability testing and AMD PBO Curve Optimizer tuning for Linux -- a
 
 > **Status:** actively developed and tested on an **AMD Ryzen 9 9950X3D** (Zen 5, dual-CCD X3D, AM5). Other AMD Ryzen processors (Zen 2-5) should work but are less thoroughly tested; Intel CPUs are supported for stress testing only (no Curve Optimizer). Found a problem on other hardware? [Open an issue](https://github.com/Daaboulex/linux-corecycler/issues) with your CPU model.
 
+## What's different in this fork
+
+This fork of [Daaboulex/linux-corecycler](https://github.com/Daaboulex/linux-corecycler) adds support for AMD Strix Halo mobile APUs (Ryzen AI Max, e.g. the Ryzen AI Max+ 395) and a number of tuning and usability features. It is developed on a Ryzen AI Max+ 395 mini PC.
+
+> **Pre-release:** these additions have been exercised on one Strix Halo machine but have not yet completed a full end-to-end tuning run there. Use the Panic button (everything back to stock) if anything looks wrong, and remember every CO write resets on reboot.
+
+- **Trust CO writes:** Strix Halo firmware does not read Curve Optimizer values back, so an opt-in mode keeps a per-boot record of what was written and re-applies it periodically.
+- **ZenSMU tab:** APU power (STAPM, Slow/Fast PPT), PBO limits, Fmax, iGPU clock, boot profiles and persistence through [ZenSMU](https://github.com/brauliobo/zensmu), with live values in every box. Power boxes above the board's ceiling turn red and show the maximum, learned from ZenSMU clamp reports.
+- **Workload profiles:** saved power, clock and core settings with an auto-switch per running program.
+- **Auto-Tuner additions:** mixed workloads, clock-speed steps with per-step time and a run-time estimate, per-session power and clock limits, re-test only what changed, resume after abort or crash (also from the History tab), a background service that keeps tuning across a desktop crash, and Panic / Restore last known good buttons.
+- **iGPU tuning tab:** searches the iGPU Curve Optimizer offset with a GPU load and kernel-log monitor (floor -15 by default; lower only behind an explicit opt-in).
+- **Usability:** live clock, temperature and power on the core under test, per-core tables in two columns, mouse wheel never changes a value unless the box was clicked, and the app gets a normal window title bar under sudo.
+
 <!-- BEGIN generated:upstream -->
 ## Project
 
