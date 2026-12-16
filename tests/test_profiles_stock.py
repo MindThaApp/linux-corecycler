@@ -9,14 +9,24 @@ import pytest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from corecycler.gui.profiles_panel import ProfilesPanel
-from corecycler.power import core_limits, fmax_floor, stock_values
+from corecycler.power import core_limits, fmax_floor, stock_values, zenwatt_profile
 from corecycler.profiles import builtin, store
 from corecycler.profiles import workload as wl
 from corecycler.profiles.results import STOCK_CPU, STOCK_GPU, list_results
 
 Q = "corecycler.gui.profiles_panel.QMessageBox.question"
 YES = QMessageBox.StandardButton.Yes
-FUSED = {"tdp_w": 120, "slow_w": 140, "fast_w": 160}
+FUSED = {
+    "tdp_w": 120,
+    "slow_w": 140,
+    "fast_w": 160,
+    "ppt_w": 160,
+    "apu_slow_w": 80,
+    "vdd_tdc_a": 200,
+    "soc_tdc_a": 30,
+    "tjmax_c": 100,
+    "edc_a": 300,
+}
 
 
 def _mk(tmp_path):
@@ -36,7 +46,16 @@ def _mk(tmp_path):
 
 @pytest.fixture
 def panel(tmp_path, monkeypatch):
-    monkeypatch.setattr(stock_values, "maximum", lambda key, path=None: 5100 if key == "fmax" else None)
+    monkeypatch.setattr(fmax_floor, "hardware_max_mhz", lambda base=None: 5100)
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 4150)
+    p = _mk(tmp_path)
+    p.refresh_stock(fused=FUSED)
+    return p
+
+
+@pytest.fixture
+def unfed(tmp_path, monkeypatch):
+    monkeypatch.setattr(fmax_floor, "hardware_max_mhz", lambda base=None: 5100)
     monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 4150)
     return _mk(tmp_path)
 
@@ -59,19 +78,19 @@ def _plan(prof, results):
 
 
 def test_stock_is_first_proven_and_not_on_disk(panel, tmp_path):
-    assert _names(panel)[0] == builtin.STOCK_ID
+    assert _names(panel)[0] == builtin.STOCK_KEY
     assert _texts(panel)[0] == "[Proven] Stock"
     assert not any(p.stem.startswith("Stock") for p in (tmp_path / "profiles").glob("*"))
-    assert panel._current_name() != builtin.STOCK_ID  # a user profile is still the default selection
+    assert panel._current_name() != builtin.STOCK_KEY  # a user profile is still the default selection
 
 
 def test_user_profile_named_stock_coexists(tmp_path, monkeypatch):
-    monkeypatch.setattr(stock_values, "maximum", lambda key, path=None: None)
+    monkeypatch.setattr(fmax_floor, "hardware_max_mhz", lambda base=None: None)
     p = _mk(tmp_path)
     store.create(tmp_path / "profiles", wl.WorkloadProfile(name="Stock", fmax_mhz=3000))
     p.reload()
     assert _texts(p)[0] == "[Proven] Stock (built-in)"
-    assert "Stock" in _names(p) and builtin.STOCK_ID in _names(p)
+    assert "Stock" in _names(p) and builtin.STOCK_KEY in _names(p)
     assert store.find("Stock", tmp_path / "profiles").profile.fmax_mhz == 3000  # untouched
 
 
@@ -96,23 +115,143 @@ def test_stock_plan_lifts_everything(panel, monkeypatch, tmp_path):
     assert any("120/140/160" in t for t in labels)
 
 
-def test_stock_with_unknown_fused_leaves_power_not_set(panel):
-    prof = builtin.stock_profile(None)
-    assert (prof.stapm_w, prof.slow_w, prof.fast_w) == (None, None, None)
-    assert "Not set" in builtin.unknown_note(prof)
-    _select(panel, builtin.STOCK_ID)
-    assert "Not set" in panel._status.text()
-    assert panel._stapm.opt() is None
+def test_stock_resets_every_field_with_a_known_stock_value():
+    prof = builtin.stock_profile(FUSED)
+    assert (prof.ppt_w, prof.tdc_a, prof.edc_a, prof.tctl_c) == (160, 200, 300, 100)
+    assert (prof.apu_slow_w, prof.tdc_soc_a, prof.scalar) == (80, 30, 1)
+    assert builtin.refusal(prof, FUSED) is None
+    # No stock value exists for these: they stay Not set, and the note names them.
+    for attr in ("stapm_time_s", "slow_time_s", "edc_soc_a", "apu_skin_c", "dgpu_skin_c", "mode"):
+        assert getattr(prof, attr) is None
+    assert "SoC EDC" in builtin.unknown_note(prof, FUSED)
+    labels = [s.label for s in _plan(prof, list_results(rows=[])).steps]
+    assert any("Set PBO" in t and "ppt 160" in t and "scalar 1" in t for t in labels)
+    assert any("Set APU" in t and "apu_slow 80" in t for t in labels)
+
+
+def test_unknown_fused_refuses_apply_try_and_says_why(unfed):
+    assert builtin.stock_profile(None).stapm_w is None
+    _select(unfed, builtin.STOCK_KEY)
+    assert "Factory values not read yet" in unfed._status.text()
+    with patch(Q) as q:
+        for action in (unfed._apply, unfed._try_now):
+            action()
+            assert "Factory values not read yet" in unfed._status.text()
+    q.assert_not_called()
+    unfed._zen.run_write.assert_not_called()
+
+
+def test_a_missing_core_field_after_the_read_refuses(unfed):
+    partial = {k: v for k, v in FUSED.items() if k != "edc_a"}
+    unfed.refresh_stock(fused=partial)
+    _select(unfed, builtin.STOCK_KEY)
+    with patch(Q) as q:
+        unfed._apply()
+    q.assert_not_called()
+    assert "EDC" in unfed._status.text() and "can't apply Stock" in unfed._status.text()
+
+
+def test_unreadable_hardware_max_refuses(tmp_path, monkeypatch):
+    monkeypatch.setattr(fmax_floor, "hardware_max_mhz", lambda base=None: None)
+    p = _mk(tmp_path)
+    p.refresh_stock(fused=FUSED)
+    _select(p, builtin.STOCK_KEY)
+    with patch(Q) as q:
+        p._apply()
+    q.assert_not_called()
+    assert "hardware maximum clock" in p._status.text()
+
+
+def test_fmax_uses_the_same_hardware_max_as_the_clock_limit(panel):
+    prof = builtin.stock_profile(FUSED)
+    assert prof.fmax_mhz == fmax_floor.hardware_max_mhz() and prof.clock_limit_mhz is None
+
+
+def test_auto_switch_skips_stock_until_ready_then_applies(unfed):
+    unfed._rules.setRowCount(0)
+    unfed._add_rule_row("game", builtin.STOCK_ID)
+    unfed._save_rules()
+    sw = unfed._make_switcher()
+    sw._lister = lambda: ["game"]
+    sw._need = 1
+    assert sw.poll() is None and sw.current is None
+    unfed._zen.run_write.assert_not_called()
+    assert sw.poll() is None  # still waiting, and retried each poll
+    unfed.refresh_stock(fused=FUSED)
+    applied = []
+    ok = wl.ApplyReport(True, "ok") if hasattr(wl, "ApplyReport") else None
+    with patch("corecycler.gui.profiles_panel.wl.apply", lambda prof, *a, **k: applied.append(prof.name) or ok):
+        assert sw.poll() == builtin.STOCK_ID
+    assert applied == ["Stock"]
+
+
+def test_user_file_named_at_stock_is_not_hijacked(panel, tmp_path):
+    d = tmp_path / "profiles"
+    toml = d / "@stock.toml"
+    d.mkdir(exist_ok=True)
+    toml.write_text(store.to_files(wl.WorkloadProfile(name="@stock", fmax_mhz=3000), None, None, [], None)[0])
+    zenwatt_profile.sidecar_path(toml).write_text(
+        store.to_files(wl.WorkloadProfile(name="@stock", fmax_mhz=3000), None, None, [], None)[1]
+    )
+    panel.reload()
+    assert builtin.STOCK_KEY in _names(panel) and "@stock" in _names(panel)
+    _select(panel, "@stock")
+    assert not panel._is_stock() and panel._fields.isEnabled() and panel._rename_btn.isEnabled()
+    assert panel._entry().path == toml and panel._entry().profile.fmax_mhz == 3000
+    _select(panel, builtin.STOCK_KEY)
+    assert panel._is_stock() and panel._entry().path != toml
+    assert "named @stock" in panel._status.text() or panel._at_note_shown
+    # A rule value "@stock" still means the built-in; the file is not offered in rule choices.
+    assert [v for v, _t in panel._choices()].count("@stock") == 1
+    assert panel._make_switcher()  # builds
+    # Renaming the file never rewrites rules that mean the built-in.
+    panel._add_rule_row("game", builtin.STOCK_ID)
+    panel._save_rules()
+    assert store.rename_references(d, "@stock", "other") is None
+    assert [r["profile"] for r in store.load_autoswitch(d)["rules"]][-1] == "@stock"
+
+
+def test_stock_files_are_written_only_on_confirm_and_once(panel, tmp_path):
+    path = builtin.builtin_path(tmp_path / "profiles")
+    _select(panel, builtin.STOCK_KEY)
+    assert panel.selected_path() == path and not path.exists()
+    with patch("corecycler.gui.profiles_panel.QFileDialog.getSaveFileName", return_value=("", "")):
+        panel._export()
+    assert not path.exists()  # export cancelled: nothing written
+    calls = []
+    real = builtin.materialize
+    with patch("corecycler.gui.profiles_panel.builtin.materialize", lambda *a, **k: calls.append(1) or real(*a, **k)):
+        dest = tmp_path / "out.zenwatt-profile.zip"
+        with patch("corecycler.gui.profiles_panel.QFileDialog.getSaveFileName", return_value=(str(dest), "")):
+            panel._export()
+    assert calls == [1] and path.exists() and dest.exists()
+
+
+def test_stock_at_boot_shows_out_of_date_when_values_change(panel, tmp_path):
+    path = panel.stock_files()
+    panel._boot_source = lambda: str(path)
+    panel._fill_profiles()
+    assert panel._list.item(0).text() == "[Proven] Stock (at boot)"
+    panel.refresh_stock(fused={**FUSED, "tdp_w": 110})
+    panel._fill_profiles()
+    assert "at boot, out of date: press Use at boot again" in panel._list.item(0).text()
+
+
+def test_rename_references_leaves_the_stock_rule_alone(tmp_path):
+    d = tmp_path / "p"
+    store.save_autoswitch({"enabled": False, "rules": [{"pattern": "x", "profile": "@stock"}], "default": None}, d)
+    assert store.rename_references(d, "@stock", "y") is None
+    assert store.load_autoswitch(d)["rules"][0]["profile"] == "@stock"
 
 
 def test_fused_values_reach_the_editor(panel):
-    _select(panel, builtin.STOCK_ID)
+    _select(panel, builtin.STOCK_KEY)
     panel.refresh_stock(fused=FUSED)
     assert panel._stapm.opt() == 120 and panel._fast.opt() == 160 and panel._fmax.opt() == 5100
 
 
 def test_read_only_editor_and_disabled_buttons(panel):
-    _select(panel, builtin.STOCK_ID)
+    _select(panel, builtin.STOCK_KEY)
     assert not panel._fields.isEnabled()
     for b in (panel._save_btn, panel._rename_btn, panel._delete_btn):
         assert not b.isEnabled() and "read-only" in b.toolTip()
@@ -123,7 +262,7 @@ def test_read_only_editor_and_disabled_buttons(panel):
 
 
 def test_rename_delete_save_do_nothing_for_stock(panel, tmp_path):
-    _select(panel, builtin.STOCK_ID)
+    _select(panel, builtin.STOCK_KEY)
     before = sorted(p.name for p in (tmp_path / "profiles").glob("*"))
     with patch("corecycler.gui.profiles_panel.QInputDialog.getText") as ask, patch(Q) as q:
         panel._rename()
@@ -135,9 +274,9 @@ def test_rename_delete_save_do_nothing_for_stock(panel, tmp_path):
 
 
 def test_duplicate_makes_unique_editable_copies(panel, tmp_path):
-    _select(panel, builtin.STOCK_ID)
+    _select(panel, builtin.STOCK_KEY)
     panel._duplicate()
-    _select(panel, builtin.STOCK_ID)
+    _select(panel, builtin.STOCK_KEY)
     panel._duplicate()
     names = {e.name for e in store.list_entries(tmp_path / "profiles")}
     assert {"Stock copy", "Stock copy (2)"} <= names
@@ -148,7 +287,7 @@ def test_duplicate_makes_unique_editable_copies(panel, tmp_path):
 
 
 def test_apply_and_try_now_use_stock_values(panel):
-    _select(panel, builtin.STOCK_ID)
+    _select(panel, builtin.STOCK_KEY)
     for action in (panel._apply, panel._try_now):
         with patch(Q, return_value=YES) as q:
             action()
@@ -157,7 +296,7 @@ def test_apply_and_try_now_use_stock_values(panel):
 
 
 def test_try_now_writes_no_profile_file(panel, tmp_path):
-    _select(panel, builtin.STOCK_ID)
+    _select(panel, builtin.STOCK_KEY)
     before = sorted(p.name for p in (tmp_path / "profiles").glob("*"))
     with patch(Q, return_value=YES):
         panel._try_now()
@@ -191,8 +330,9 @@ def test_old_autoswitch_file_still_reads(panel, tmp_path):
 
 
 def test_selected_path_for_boot_is_beside_the_folder(panel, tmp_path):
-    _select(panel, builtin.STOCK_ID)
-    path = panel.selected_path()
+    _select(panel, builtin.STOCK_KEY)
+    assert panel.selected_path() == builtin.builtin_path(tmp_path / "profiles")
+    path = panel.stock_files()
     assert path == builtin.builtin_path(tmp_path / "profiles")
     assert path.parent != tmp_path / "profiles" and path.exists()
     assert store.load(path).os_power_mode == "balanced"

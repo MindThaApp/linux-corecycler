@@ -7,6 +7,8 @@ written beside the folder (see ``materialize``), never into it.
 
 from __future__ import annotations
 
+import json
+import tomllib
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import mkdir_for_user
@@ -21,10 +23,35 @@ if TYPE_CHECKING:
 
     from corecycler.profiles.results import TuningResult
 
-STOCK_ID = "@stock"  # what auto-switch rules store; a user profile named "Stock" stays "Stock"
+STOCK_ID = store.BUILTIN_STOCK_RULE  # what auto-switch rules store for the built-in
+STOCK_KEY = "/builtin/stock"  # the list key: holds a '/', so it can never be a file stem
 STOCK_NAME = "Stock"
 BUILTIN_DIR_NAME = "zensmu-builtin"
 READ_ONLY_TIP = "Stock is built in and read-only. Use Duplicate to make a copy you can edit."
+NOT_READ = "Factory values not read yet; can't apply Stock"
+
+# Profile field -> stock_values key, with the name shown to the user.
+_STOCK_FIELDS = (
+    ("stapm_w", "stapm", "STAPM"),
+    ("slow_w", "slow", "Slow"),
+    ("fast_w", "fast", "Fast"),
+    ("ppt_w", "ppt", "PPT"),
+    ("tdc_a", "tdc", "TDC"),
+    ("edc_a", "edc", "EDC"),
+    ("tctl_c", "tctl", "Tctl"),
+    ("apu_slow_w", "apu_slow", "APU slow"),
+    ("tdc_soc_a", "tdc_soc", "SoC TDC"),
+    ("scalar", "scalar", "scalar"),
+)
+# Settings with no known stock value anywhere: Stock leaves them Not set (the chip keeps what it has).
+_NO_STOCK = (
+    ("stapm_time_s", "STAPM time"),
+    ("slow_time_s", "Slow time"),
+    ("edc_soc_a", "SoC EDC"),
+    ("apu_skin_c", "APU skin temperature"),
+    ("dgpu_skin_c", "dGPU skin temperature"),
+    ("mode", "APU mode"),
+)
 
 
 def label(user_names: Iterable[str]) -> str:
@@ -34,47 +61,57 @@ def label(user_names: Iterable[str]) -> str:
 
 
 def stock_profile(fused: dict | None = None) -> wl.WorkloadProfile:
-    """Factory settings: fused power limits (Not set when unknown), no Curve Optimizer
+    """Factory settings: every power value with a known stock value, no Curve Optimizer
     offsets, iGPU at its stock cap, Fmax at the hardware maximum, Balanced."""
-    stapm, slow, fast = (stock_values.stock(k, fused) for k in ("stapm", "slow", "fast"))
-    fmax = stock_values.maximum("fmax")
+    fmax = fmax_floor.hardware_max_mhz()
     igpu = stock_values.stock("igpu_clk", fused)
     prof = wl.WorkloadProfile(
         name=STOCK_NAME,
         cpu_result=STOCK_CPU,
         gpu_result=STOCK_GPU,
-        fmax_mhz=round(fmax) if fmax is not None else None,
+        fmax_mhz=fmax,
         igpu_max_mhz=round(igpu) if igpu is not None else None,
         igpu_set=igpu is not None,
-        stapm_w=_watts(stapm),
-        slow_w=_watts(slow),
-        fast_w=_watts(fast),
         os_power_mode="balanced",
     )
+    for attr, key, _label in _STOCK_FIELDS:
+        v = stock_values.stock(key, fused)
+        setattr(prof, attr, round(v) if v is not None else None)
     if prof.fmax_mhz is not None:
         prof.clock_limit_mhz = fmax_floor.stored_split(prof.fmax_mhz)[1]
     return prof
 
 
-def _watts(v: float | None) -> int | None:
-    return round(v) if v is not None else None
-
-
-def unknown_note(prof: wl.WorkloadProfile) -> str | None:
-    """Why some Stock fields are Not set, or None when all are known."""
-    missing = []
-    if prof.stapm_w is None or prof.slow_w is None or prof.fast_w is None:
-        missing.append("the factory power limits (STAPM, Slow, Fast)")
+def refusal(prof: wl.WorkloadProfile, fused: dict | None) -> str | None:
+    """Why Stock must not be applied now, or None. Stock is never claimed on guesses."""
+    if fused is None:
+        return NOT_READ
+    missing = [name for attr, _k, name in _STOCK_FIELDS if getattr(prof, attr) is None]
     if prof.fmax_mhz is None:
-        missing.append("the hardware maximum clock")
-    if not missing:
-        return None
-    return "Stock leaves " + " and ".join(missing) + " Not set: the chip has not reported them (shown as Stock ?)."
+        missing.append("hardware maximum clock")
+    if missing:
+        return f"No factory value for {', '.join(missing)}; can't apply Stock"
+    return None
+
+
+def default_fields(prof: wl.WorkloadProfile) -> list[str]:
+    """Names of the settings Stock leaves Not set (the firmware default stays in force)."""
+    names = [name for attr, _k, name in _STOCK_FIELDS if getattr(prof, attr) is None]
+    return [*names, *(name for attr, name in _NO_STOCK if getattr(prof, attr) is None)]
+
+
+def unknown_note(prof: wl.WorkloadProfile, fused: dict | None) -> str | None:
+    """The editor's note: why Stock cannot be applied, or what it leaves alone."""
+    why = refusal(prof, fused)
+    if why:
+        return why
+    left = default_fields(prof)
+    return "Stock leaves these at the chip's value (no stock value is known): " + ", ".join(left) if left else None
 
 
 def entry(prof: wl.WorkloadProfile, directory: Path | None = None) -> store.Entry:
     """The list entry; its path is where Use at boot and Export write the files (not yet created)."""
-    return store.Entry(STOCK_ID, builtin_path(directory), prof)
+    return store.Entry(STOCK_KEY, builtin_path(directory), prof)
 
 
 def builtin_path(directory: Path | None = None) -> Path:
@@ -86,15 +123,33 @@ def materialize(
     directory: Path | None,
     results: Iterable[TuningResult] = (),
     target: dict | None = None,
+    into: Path | None = None,
 ) -> Path:
-    """Write Stock's TOML and settings file beside the profiles folder (our own generated
-    files, replaced atomically) so the file-based boot and export paths can use them.
+    """Write Stock's TOML and settings file (our own generated files, replaced atomically)
+    beside the profiles folder, or into ``into`` (a scratch folder for a preview).
     Raises ValueError or OSError."""
     from corecycler.power import zenwatt_profile
 
-    path = builtin_path(directory)
+    path = into / f"{STOCK_NAME}.toml" if into is not None else builtin_path(directory)
     toml_text, side_text = store.to_files(prof, None, None, results, target)
     mkdir_for_user(path.parent)
     store._replace(zenwatt_profile.sidecar_path(path), side_text)
     store._replace(path, toml_text)  # the TOML last
     return path
+
+
+def is_current(prof: wl.WorkloadProfile, directory: Path | None, results: Iterable[TuningResult] = ()) -> bool:
+    """True when the files at the built-in path hold what Stock is now (the target CPU aside)."""
+    from corecycler.power import zenwatt_profile
+
+    path = builtin_path(directory)
+    try:
+        toml_text, side_text = store.to_files(prof, None, None, results, None)
+        have = tomllib.loads(store._read_text(path))
+        have_side = json.loads(store._read_text(zenwatt_profile.sidecar_path(path)))
+        want = tomllib.loads(toml_text)
+    except (OSError, ValueError):
+        return False
+    have.pop("target", None)
+    want.pop("target", None)
+    return have == want and have_side == json.loads(side_text)

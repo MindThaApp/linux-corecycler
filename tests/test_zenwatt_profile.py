@@ -565,7 +565,7 @@ def test_tab_use_at_boot_with_built_in_stock(tab, tmp_path):
     panel._async = False
     panel.reload()
     panel._list.setCurrentRow(0)
-    assert panel._current_name() == builtin.STOCK_ID
+    assert panel._current_name() == builtin.STOCK_KEY
     with (
         patch(YES, return_value=QMessageBox.StandardButton.Yes),
         patch("corecycler.service_install.current_spec", return_value=SPEC),
@@ -579,3 +579,21 @@ def test_tab_use_at_boot_with_built_in_stock(tab, tmp_path):
     tab._boot_prof = tab._boot_profile.status()
     panel.reload()
     assert "(at boot)" in panel._list.item(0).text()
+
+
+def test_tab_use_at_boot_with_stock_writes_files_only_after_confirm(tab, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    from corecycler.profiles import builtin
+
+    panel = tab._workload_panel
+    panel._async = False
+    panel.reload()
+    panel._list.setCurrentRow(0)
+    path = builtin.builtin_path(tmp_path / "profiles")
+    with patch(YES, return_value=QMessageBox.StandardButton.No) as ask:
+        tab._use_at_boot()
+    text = ask.call_args.args[2]
+    assert "Left at the firmware default:" in text and "SoC EDC" in text and "STAPM" in text  # fused not read
+    assert not path.exists()
+    assert not [c for c in tab._zen.run_write.call_args_list if "--enable" in c.args[0] and not c.kwargs.get("preview")]

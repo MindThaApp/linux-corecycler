@@ -242,6 +242,7 @@ class ProfilesPanel(QGroupBox):
         self._entries: list[store.Entry] = []
         self._fused: dict | None = None  # the chip's factory values, once read
         self._builtin = builtin.entry(builtin.stock_profile(None), self._dir)
+        self._at_note_shown = False
         self._tips: dict[str, str] = {}  # button tooltips, restored when Stock is not selected
         self._card_max: int | None = None
         self._editing: Path | None = None
@@ -769,13 +770,16 @@ class ProfilesPanel(QGroupBox):
         self._list.blockSignals(True)
         self._list.clear()
         stock = self._builtin
-        at_boot = " (at boot)" if zenwatt_profile.same_file(boot, stock.path) else ""
+        at_boot = ""
+        if zenwatt_profile.same_file(boot, stock.path):
+            current = builtin.is_current(stock.profile, self._dir, self._results)
+            at_boot = " (at boot)" if current else " (at boot, out of date: press Use at boot again)"
         it = QListWidgetItem(f"[Proven] {builtin.label(e.name for e in self._entries)}{at_boot}")
         it.setToolTip("Factory settings, built in and read-only. Stock settings need no proof.")
         it.setForeground(Qt.GlobalColor.darkGreen)
-        it.setData(Qt.ItemDataRole.UserRole, builtin.STOCK_ID)
+        it.setData(Qt.ItemDataRole.UserRole, builtin.STOCK_KEY)
         self._list.addItem(it)
-        if keep == builtin.STOCK_ID:
+        if keep == builtin.STOCK_KEY:
             self._list.setCurrentItem(it)
         for e in self._entries:
             at_boot = " (at boot)" if zenwatt_profile.same_file(boot, e.path) else ""
@@ -803,7 +807,7 @@ class ProfilesPanel(QGroupBox):
 
     def _entry(self, name: str | None = None) -> store.Entry | None:
         name = name if name is not None else self._current_name()
-        if name == builtin.STOCK_ID:
+        if name == builtin.STOCK_KEY:
             return self._builtin
         return next((e for e in self._entries if e.name == name), None)
 
@@ -813,13 +817,22 @@ class ProfilesPanel(QGroupBox):
         if e is None:
             self._say("No profile selected")
             return None
-        if e.name == builtin.STOCK_ID:  # Use at boot and Export need files; made beside the folder
-            try:
-                return builtin.materialize(e.profile, self._dir, self._results, self._target())
-            except (OSError, ValueError) as err:
-                self._say(f"Stock could not be prepared: {err}")
-                return None
-        return e.path
+        return e.path  # for Stock: where its files go once Use at boot or Export writes them
+
+    def is_stock(self) -> bool:
+        return self._is_stock()
+
+    def stock_files(self, into: Path | None = None) -> Path | None:
+        """Write the built-in Stock's files: beside the profiles folder, or into a scratch
+        folder for a preview. None (and a status line) when they cannot be written."""
+        try:
+            return builtin.materialize(self._builtin.profile, self._dir, self._results, self._target(), into)
+        except (OSError, ValueError) as err:
+            self._say(f"Stock could not be prepared: {err}")
+            return None
+
+    def stock_refusal(self) -> str | None:
+        return builtin.refusal(self._builtin.profile, self._fused)
 
     def select_path(self, path: str | Path | None) -> None:
         for i in range(self._list.count()):
@@ -866,7 +879,7 @@ class ProfilesPanel(QGroupBox):
         self._sync_read_only()
 
     def _is_stock(self) -> bool:
-        return self._current_name() == builtin.STOCK_ID
+        return self._current_name() == builtin.STOCK_KEY
 
     def _sync_read_only(self) -> None:
         """The built-in Stock cannot be edited, saved, renamed or deleted."""
@@ -890,12 +903,12 @@ class ProfilesPanel(QGroupBox):
             self._say(f"{e.name} cannot be read: {e.error}")
             return
         p = e.profile
-        stock = e.name == builtin.STOCK_ID
+        stock = e.name == builtin.STOCK_KEY
         self._editing = None if stock else e.path
         self._show_core_limits(p.core_max_mhz, p.fmax_mhz)
         if p.core_max_error:
             self._say(p.core_max_error)
-        if stock and (note := builtin.unknown_note(p)):
+        if stock and (note := builtin.unknown_note(p, self._fused)):
             self._say(note)
         self._name.setText(p.name)
         for combo, rid in ((self._cpu, p.cpu_result), (self._gpu, p.gpu_result)):
@@ -1117,12 +1130,15 @@ class ProfilesPanel(QGroupBox):
         path = self.selected_path()
         if path is None:
             return
+        stock = self._is_stock()
         suggested = str(user_home() / zenwatt_profile.bundle_name(path))
         # The dialog asks before replacing an existing file.
         dest, _ = QFileDialog.getSaveFileName(
             self, "Export profile", suggested, "ZenWatt profile (*.zenwatt-profile.zip)"
         )
         if dest:
+            if stock and self.stock_files() is None:  # written only now the user has chosen a file
+                return
             self._say(zenwatt_profile.export_bundle(path, Path(dest), overwrite=True)[1])
 
     def _import(self) -> None:
@@ -1151,11 +1167,17 @@ class ProfilesPanel(QGroupBox):
         if e is not None and e.profile is None:
             self._say(f"{e.name} cannot be read: {e.error}")
             return
+        if self._is_stock() and (why := self.stock_refusal()):
+            self._say(why)
+            return
         self._apply_profile(e.profile if e else None)
 
     def _try_now(self) -> None:
         """Apply the editor values as they are, saved or not; nothing is written to the profile file."""
         if self._is_stock():  # the editor is read-only: these are Stock's own values
+            if why := self.stock_refusal():
+                self._say(why)
+                return
             self._apply_profile(copy.deepcopy(self._builtin.profile), "try these values")
             return
         prof = self._from_editor()
@@ -1275,10 +1297,17 @@ class ProfilesPanel(QGroupBox):
 
     def _choices(self) -> list[tuple[str, str]]:
         """(stored value, shown text) for each readable profile; Stock is stored as its internal id."""
-        user = [(e.name, e.name) for e in self._entries if e.profile is not None]
+        # A user file literally named like the stored Stock value cannot be chosen: the value means Stock.
+        user = [(e.name, e.name) for e in self._entries if e.profile is not None and e.name != builtin.STOCK_ID]
         return [(builtin.STOCK_ID, builtin.label(n for n, _ in user)), *user]
 
     def _fill_auto(self) -> None:
+        if not self._at_note_shown and any(e.name == builtin.STOCK_ID for e in self._entries):
+            self._at_note_shown = True
+            self._say(
+                f"A profile file is named {builtin.STOCK_ID}. In auto-switch rules that value means the built-in "
+                "Stock; rename your file to use it in rules."
+            )
         auto = store.load_autoswitch(self._dir)
         if auto.get("broken") and auto["broken"] not in self._status.text():
             self._say(f"Auto-switch is off: {auto['broken']}. Fix or remove the file; ZenWatt leaves it as it is.")
@@ -1405,7 +1434,17 @@ class ProfilesPanel(QGroupBox):
             self._call.emit(lambda: self._say(f"Auto-switch: {rep.message}"))
             return rep.ok
 
-        return AutoSwitcher(auto.get("rules", []), auto.get("default"), apply_fn, is_proven, self._is_tuning)
+        def ready(name: str) -> bool:
+            if name != builtin.STOCK_ID:
+                return True
+            why = builtin.refusal(self._builtin.profile, self._fused)
+            if why:
+                self._call.emit(lambda: self._say(f"Auto-switch: {why}"))
+            return why is None
+
+        return AutoSwitcher(
+            auto.get("rules", []), auto.get("default"), apply_fn, is_proven, self._is_tuning, ready=ready
+        )
 
     def _poll_switch(self) -> None:
         if self._poll_busy or self._busy:

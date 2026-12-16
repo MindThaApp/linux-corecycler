@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import tempfile
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -59,7 +60,7 @@ from corecycler.power.zensmu import (
     profile_fmax,
     shaper_set_args,
 )
-from corecycler.profiles import store
+from corecycler.profiles import builtin, store
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -966,8 +967,8 @@ class ZenSmuTab(QWidget):
 
     # --- profiles --------------------------------------------------------------
 
-    def _validate_profile(self) -> bool:
-        path = self._workload_panel.selected_path()
+    def _validate_profile(self, path: Path | None = None) -> bool:
+        path = path or self._workload_panel.selected_path()
         if path is None:
             return False
         ok, msg = self._zen.profile_check("validate", path, self._extreme.isChecked())
@@ -979,8 +980,19 @@ class ZenSmuTab(QWidget):
     # --- boot profile ----------------------------------------------------------
 
     def _use_at_boot(self) -> None:
-        path = self._workload_panel.selected_path()
-        if path is None or not self._validate_profile():
+        panel = self._workload_panel
+        if not panel.is_stock():
+            self._use_at_boot_from(panel.selected_path(), None)
+            return
+        # The built-in Stock has no file: check it from a scratch copy, and write its real
+        # files only once the user has confirmed.
+        with tempfile.TemporaryDirectory(prefix="zenwatt-stock-") as tmp:
+            scratch = panel.stock_files(Path(tmp))
+            if scratch is not None:
+                self._use_at_boot_from(scratch, panel)
+
+    def _use_at_boot_from(self, path: Path | None, stock_panel) -> None:
+        if path is None or not self._validate_profile(path):
             return
         extras, err = zenwatt_profile.load_sidecar(path)
         if err:
@@ -1000,6 +1012,13 @@ class ZenSmuTab(QWidget):
             )
         else:
             text += f"From its ZenWatt settings: {_extras_text(extras)}, kept at boot and after sleep.\n\n"
+        if stock_panel is not None:
+            left = builtin.default_fields(stock_panel._builtin.profile)
+            text += (
+                "Stock sets the factory values. Left at the firmware default: "
+                + (", ".join(left) if left else "nothing")
+                + ".\n\n"
+            )
         if self._boot_prof.name and self._boot_prof.name != path.stem:
             text += f"Replaces the boot profile {self._boot_prof.name}.\n\n"
         igpu_conf = " /etc/corecycler/igpu-clock.conf," if extras is not None and extras.igpu_set else ""
@@ -1012,8 +1031,15 @@ class ZenSmuTab(QWidget):
             new_fmax = extras.cpu_clock_limit_mhz
 
         def write() -> bool:
+            nonlocal path, args
             if QMessageBox.question(self, "Use at boot", text) != QMessageBox.StandardButton.Yes:
                 return False
+            if stock_panel is not None:  # confirmed: now the real files, once
+                real = stock_panel.stock_files()
+                if real is None:
+                    return False
+                path = real
+                args = ["persist", "save", "--from", str(path), "--enable"]
             try:
                 from corecycler.service_install import current_spec
 

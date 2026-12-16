@@ -67,6 +67,7 @@ class AutoSwitcher:
         lister: Callable[[], list[str]] = default_process_lister,
         clock: Callable[[], float] = time.monotonic,
         hysteresis: int = HYSTERESIS_POLLS,
+        ready: Callable[[str], bool] | None = None,
     ) -> None:
         self.rules = rules
         self.default = default
@@ -76,6 +77,7 @@ class AutoSwitcher:
         self._lister = lister
         self._clock = clock
         self._need = hysteresis
+        self._ready = ready  # False: skip this poll without giving up on the profile
         self.current: str | None = None
         self._cand: str | None = None
         self._count = 0
@@ -100,6 +102,9 @@ class AutoSwitcher:
         else:
             self._count += 1
         if want is None or want == self.current or self._count < self._need or want == self._tried:
+            return None
+        if self._ready is not None and not self._ready(want):
+            log.warning("auto-switch: %r is not ready, trying again at the next poll", want)
             return None
         self._tried = want
         if not self._proven(want):

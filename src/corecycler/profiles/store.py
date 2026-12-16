@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 AUTOSWITCH_NAME = "autoswitch.json"
+BUILTIN_STOCK_RULE = "@stock"  # the rule value for the built-in Stock, whatever files exist
 MARKER_NAME = "workloads.migrated.json"
 MAX_FILE_BYTES = 64 << 10
 
@@ -509,6 +510,8 @@ def rename_references(directory: Path | None, old: str, new: str) -> str | None:
     auto = load_autoswitch(directory)
     if auto.get("broken"):
         return f"Auto-switch rules not updated: {auto['broken']}"
+    if old == BUILTIN_STOCK_RULE:  # that value means the built-in Stock, never a renamed file
+        return None
     changed = False
     for r in auto["rules"]:
         if r.get("profile") == old:
