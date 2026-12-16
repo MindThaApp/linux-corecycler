@@ -32,6 +32,7 @@ from corecycler.engine.backends import get_backend, load_all
 from corecycler.engine.backends.base import StressConfig, StressResult
 from corecycler.engine.scheduler import CoreScheduler, CoreTestStatus, SchedulerConfig
 from corecycler.engine.topology import CPUTopology, detect_topology
+from corecycler.gui import core_limits_prompt
 from corecycler.gui.clock_raise_dialog import ClockGuard
 from corecycler.gui.config_tab import ConfigTab
 from corecycler.gui.history_tab import HistoryTab
@@ -464,6 +465,9 @@ class MainWindow(QMainWindow):
                 )
                 if reply != QMessageBox.StandardButton.Yes:
                     return
+
+        if not core_limits_prompt.clear_for_run(self):
+            return
 
         profile = self._config_tab.get_profile()
 

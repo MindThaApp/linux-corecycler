@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 from corecycler import service as svc
 from corecycler.engine.backends.base import FFTPreset, StressMode
 from corecycler.engine.sequence import MIX_ROTATION, MIX_WORKLOAD_IDS, MIX_WORKLOAD_TOOL
-from corecycler.gui import access_dialog
+from corecycler.gui import access_dialog, core_limits_prompt
 from corecycler.gui.stop_temp import (
     STOP_TEMP_LABEL,
     STOP_TEMP_MAX_C,
@@ -1298,6 +1298,8 @@ class TunerTab(QWidget):
 
     def _run_engine(self, backend, config: TunerConfig, spec: dict | None = None) -> bool:
         """Start a session (or a re-test from ``spec``) here or in the service."""
+        if not core_limits_prompt.clear_for_run(self):
+            return False
         if self._auto_resume_check.isChecked():
             fields = {"config": config.to_json()}
             if spec is not None:
@@ -1569,6 +1571,8 @@ class TunerTab(QWidget):
             return
         if self._service_view or svc.service_running():
             QMessageBox.warning(self, "Session Active", "Tuning already runs in the background service.")
+            return
+        if not core_limits_prompt.clear_for_run(self):
             return
         if self._auto_resume_check.isChecked():
             if self._engine is not None:
