@@ -137,11 +137,11 @@ class TestContent:
         src = Path(h.__file__).read_text()
         assert ".match(" not in src and ".search(" not in src
 
-    def test_helper_refuses_without_root(self):
+    def test_uninstalled_copy_has_no_role(self):
         r = subprocess.run(
             [sys.executable, "-I", "-S", h.__file__, "perms"], capture_output=True, text=True, timeout=30
         )
-        assert r.returncode != 0 and "root" in r.stderr
+        assert r.returncode != 0 and "no role" in r.stderr
 
     def test_launcher_has_no_sudo_and_uses_sg_once(self):
         text = setup.launcher_script("$HOME/app", "$HOME/app/.venv/bin/python", {"CORECYCLER_TRUST_CO_WRITES": "1"})
@@ -155,9 +155,43 @@ class TestContent:
 
 
 class TestRoles:
-    def test_role_comes_from_the_program_name(self):
-        assert h.program_role(HW) == "hw" and h.program_role(ADMIN) == "admin"
-        assert h.program_role("/home/x/src/corecycler/access/zenwatt_helper.py") is None
+    def test_role_is_baked_in_and_undone_for_the_checksum(self):
+        data = Path(h.__file__).read_bytes()
+        baked = h.bake_role(data, "hw")
+        assert h.role_line("hw") in baked and h.role_line(None) not in baked
+        assert h.unbake_role(baked) == data
+        with pytest.raises(h.HelperError):
+            h.bake_role(baked, "admin")
+
+    def test_bootstrap_bakes_the_same_role_line(self):
+        import re
+
+        none = re.search(r'none = (b".*")', setup.BOOTSTRAP).group(1)
+        assert ast.literal_eval(none) == h.role_line(None)
+        assert "sys.argv[0]" not in Path(h.__file__).read_text().split("def main(")[0]
+
+    def test_symlink_named_admin_to_the_hw_copy_gets_hw_only(self, tmp_path, monkeypatch, capsys):
+        real = tmp_path / "zenwatt-hw"
+        real.write_bytes(h.bake_role(Path(h.__file__).read_bytes(), "hw"))
+        link = tmp_path / "x" / "zenwatt-admin"
+        link.parent.mkdir()
+        link.symlink_to(real)
+        monkeypatch.setattr(h.os, "geteuid", lambda: 0)
+        paths = {"hw": str(real), "extreme": "/nope/e", "admin": "/nope/a"}
+        assert h.main(["install"], str(link), role="hw", paths=paths, file=str(link)) == 1
+        assert "not allowed for hw" in capsys.readouterr().err
+        # a copy claiming another role is refused unless it runs from that role's own path
+        assert h.main(["install"], str(link), role="admin", paths=paths, file=str(link)) == 1
+        assert "runs only as /nope/a" in capsys.readouterr().err
+
+    def test_symlinked_copy_refuses_end_to_end(self, tmp_path):
+        real = tmp_path / "zenwatt-hw"
+        real.write_bytes(h.bake_role(Path(h.__file__).read_bytes(), "hw"))
+        link = tmp_path / "zenwatt-admin"
+        link.symlink_to(real)
+        argv = [sys.executable, "-I", "-S", str(link), "install"]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 1 and f"runs only as {HW}" in r.stderr
 
     @pytest.mark.parametrize(
         ("role", "cmd"),
@@ -521,8 +555,8 @@ def _install_fake_helper(root: Path, data: bytes) -> None:
     lib = root / h.LIB_DIR
     lib.mkdir(parents=True)
     lib.chmod(0o755)
-    for name in h.PROGRAMS:
-        (lib / name).write_bytes(data)
+    for name, role in h.PROGRAMS.items():
+        (lib / name).write_bytes(data + h.role_line(role))
         (lib / name).chmod(0o755)
 
 
@@ -544,7 +578,7 @@ class TestDetect:
 
     def test_setup_done_needs_restart_until_the_group_is_active(self, tmp_path, monkeypatch):
         _install_fake_helper(tmp_path, b"helper")
-        sha = hashlib.sha256(b"helper").hexdigest()
+        sha = hashlib.sha256(b"helper" + h.role_line(None)).hexdigest()
         assert self._detect(tmp_path, monkeypatch, sha=sha).needs_restart
         assert self._detect(tmp_path, monkeypatch, sha=sha, in_process=True).ready
 
@@ -559,6 +593,8 @@ class TestDetect:
         assert access.installed_helper(tmp_path, owner=ME) is None
         (tmp_path / h.LIB_DIR / "zenwatt-hw").chmod(0o755)
         assert access.installed_helper(tmp_path, owner=ME) is not None
+        (tmp_path / h.LIB_DIR / "zenwatt-admin").write_bytes(b"h" + h.role_line("hw"))  # wrong role baked
+        assert access.installed_helper(tmp_path, owner=ME) is None
         (tmp_path / h.LIB_DIR / "zenwatt-admin").unlink()
         assert access.installed_helper(tmp_path, owner=ME) is None
 

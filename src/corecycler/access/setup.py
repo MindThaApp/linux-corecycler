@@ -55,7 +55,11 @@ os.makedirs(d, mode=0o755, exist_ok=True)
 st = os.lstat(d)
 if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     sys.exit("zenwatt: " + d + " is not a root-owned directory; nothing installed")
-names = ("zenwatt-hw", "zenwatt-extreme", "zenwatt-admin")
+none = b"ROLE: str | None = None  # zenwatt-role\\n"
+if data.count(none) != 1:
+    sys.exit("zenwatt: helper has no role line; nothing installed")
+roles = {"zenwatt-hw": "hw", "zenwatt-extreme": "extreme", "zenwatt-admin": "admin"}
+names = tuple(roles)
 for name in names:
     dest = d + "/" + name
     if os.path.lexists(dest):
@@ -70,8 +74,9 @@ for name in names:
     if os.path.lexists(tmp):
         os.unlink(tmp)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+    body = data.replace(none, ('ROLE: str | None = "%s"  # zenwatt-role\\n' % roles[name]).encode(), 1)
     with os.fdopen(fd, "wb") as f:
-        f.write(data)
+        f.write(body)
         f.flush()
         os.fsync(f.fileno())
     os.chmod(tmp, 0o755)

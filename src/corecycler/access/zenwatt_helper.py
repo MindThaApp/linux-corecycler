@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -IS
 """zenwatt-helper: the only code ZenWatt runs as root, through pkexec.
 
-The one-time setup copies this file byte for byte to /usr/local/lib/zenwatt
-as three root-owned 0755 programs, one per polkit action, each allowed only
-its own commands:
+The one-time setup copies this file to /usr/local/lib/zenwatt as three
+root-owned 0755 programs, one per polkit action. Each copy differs only in the
+ROLE line, baked in at install; a copy runs only from its own fixed path and
+only its role's commands (the name it is started as decides nothing):
 
   zenwatt-hw       hardware writes; group zenwatt runs it without a password
                      perms | smu MAILBOX CMD A0..A5 | smn-read ADDR
@@ -46,6 +47,34 @@ HW_PATH = "/usr/local/lib/zenwatt/zenwatt-hw"
 EXTREME_PATH = "/usr/local/lib/zenwatt/zenwatt-extreme"
 ADMIN_PATH = "/usr/local/lib/zenwatt/zenwatt-admin"
 PROGRAMS = {"zenwatt-hw": "hw", "zenwatt-extreme": "extreme", "zenwatt-admin": "admin"}
+ROLE_PATHS = {"hw": HW_PATH, "extreme": EXTREME_PATH, "admin": ADMIN_PATH}
+# The setup bakes each installed copy's role into this one line; the name a
+# copy is started as (argv[0], a symlink) never decides what it may do.
+ROLE: str | None = None  # zenwatt-role
+_ROLE_MARK = "  # zenwatt-role\n"
+
+
+def role_line(role: str | None) -> bytes:
+    """The exact source line holding ``role`` (None: an uninstalled copy)."""
+    value = "None" if role is None else f'"{role}"'
+    return f"ROLE: str | None = {value}{_ROLE_MARK}".encode()
+
+
+def bake_role(data: bytes, role: str) -> bytes:
+    """The helper's bytes with ``role`` baked in (what the setup installs)."""
+    if role not in ROLE_PATHS or data.count(role_line(None)) != 1:
+        raise HelperError("cannot bake the role into this helper")
+    return data.replace(role_line(None), role_line(role), 1)
+
+
+def unbake_role(data: bytes) -> bytes:
+    """Undo bake_role, to compare an installed copy with the app's."""
+    for role in ROLE_PATHS:
+        if data.count(role_line(role)) == 1:
+            return data.replace(role_line(role), role_line(None), 1)
+    return data
+
+
 LEGACY_HELPER = LIB_DIR + "/zenwatt-helper"  # version 1, one program for everything
 GROUP_CREATED = LIB_DIR + "/group-created"
 UDEV_RULE = "etc/udev/rules.d/70-zenwatt.rules"
@@ -1039,11 +1068,6 @@ def cmd_zensmu_capture(root: Path) -> int:
     return 0
 
 
-def program_role(argv0: str) -> str | None:
-    """Which command set this copy may run, from the name it was started as."""
-    return PROGRAMS.get(os.path.basename(argv0))
-
-
 def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
     hw = role in ("hw", "extreme")
     if cmd == "perms" and not rest and role in ("hw", "admin"):
@@ -1082,7 +1106,24 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
     raise HelperError(f"command not allowed for {role}: {' '.join([cmd, *rest])[:200]}")
 
 
-def main(argv: list[str], argv0: str = "") -> int:
+def check_role(role: str | None, argv0: str, file: str, paths: dict[str, str] = ROLE_PATHS) -> str:
+    """The baked-in role, only when this copy runs from that role's own fixed
+    path (a symlink or copy elsewhere gets nothing)."""
+    if role not in paths:
+        raise HelperError("this copy has no role; only the copies the setup installs run commands")
+    want = paths[role]
+    if os.path.realpath(argv0) != want or os.path.realpath(file) != want:
+        raise HelperError(f"the {role} helper runs only as {want}")
+    return role
+
+
+def main(
+    argv: list[str],
+    argv0: str = "",
+    role: str | None = ROLE,
+    paths: dict[str, str] = ROLE_PATHS,
+    file: str = "",
+) -> int:
     os.environ["PATH"] = SAFE_PATH
     os.umask(0o022)
     os.chdir("/")
@@ -1095,11 +1136,9 @@ def main(argv: list[str], argv0: str = "") -> int:
         if cmd == "version" and not rest:
             print(HELPER_VERSION)
             return 0
+        role = check_role(role, argv0, file or __file__, paths)
         if os.geteuid() != 0:
             raise HelperError("must run as root (through pkexec)")
-        role = program_role(argv0)
-        if role is None:
-            raise HelperError("run as zenwatt-hw, zenwatt-extreme or zenwatt-admin")
         return dispatch(role, cmd, rest, root)
     except HelperError as e:
         sys.stderr.write(f"zenwatt-helper: {e}\n")

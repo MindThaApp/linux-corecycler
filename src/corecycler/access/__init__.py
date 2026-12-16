@@ -53,16 +53,25 @@ def installed_helper(root: Path = Path("/"), owner: int = 0) -> Path | None:
     lib = root / helper.LIB_DIR
     if not _trusted(lib, owner, want_dir=True):
         return None
-    if all(_trusted(lib / name, owner, want_dir=False) for name in helper.PROGRAMS):
-        return lib / "zenwatt-hw"
-    return None
+    for name, role in helper.PROGRAMS.items():
+        if not _trusted(lib / name, owner, want_dir=False):
+            return None
+        try:
+            if helper.role_line(role) not in (lib / name).read_bytes():
+                return None  # a copy without its own role baked in
+        except OSError:
+            return None
+    return lib / "zenwatt-hw"
 
 
 def installed_sha256(root: Path = Path("/")) -> str | None:
+    """Checksum of the installed helper with its role line undone, to compare
+    with this app's copy."""
     try:
-        return hashlib.sha256((root / helper.LIB_DIR / "zenwatt-hw").read_bytes()).hexdigest()
+        data = (root / helper.LIB_DIR / "zenwatt-hw").read_bytes()
     except OSError:
         return None
+    return hashlib.sha256(helper.unbake_role(data)).hexdigest()
 
 
 def _writable(paths: list[Path]) -> bool:
