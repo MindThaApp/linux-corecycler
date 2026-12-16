@@ -41,9 +41,9 @@ Run = Callable[..., subprocess.CompletedProcess]
 
 BOOTSTRAP = """\
 import hashlib, os, stat, sys
-want, src, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
-if extra not in ([], ["--remote"]):
+if len(sys.argv) != 3:
     sys.exit("zenwatt: bad arguments; nothing installed")
+want, src = sys.argv[1], sys.argv[2]
 fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
 with os.fdopen(fd, "rb") as f:
     data = f.read(1 << 20)
@@ -82,13 +82,13 @@ for name in names:
     os.chmod(tmp, 0o755)
     os.replace(tmp, dest)
 admin = d + "/zenwatt-admin"
-os.execv(admin, [admin, "install", *extra])
+os.execv(admin, [admin, "install"])
 """
 
 
-def setup_argv(src: Path, sha: str, allow_remote: bool = False, as_root: bool = False) -> list[str]:
+def setup_argv(src: Path, sha: str, as_root: bool = False) -> list[str]:
     head = [] if as_root else ["pkexec"]
-    return [*head, SYSTEM_PYTHON, "-I", "-S", "-c", BOOTSTRAP, sha, str(src), *(["--remote"] if allow_remote else [])]
+    return [*head, SYSTEM_PYTHON, "-I", "-S", "-c", BOOTSTRAP, sha, str(src)]
 
 
 def helper_argv(role: str, *args: str) -> list[str]:
@@ -111,25 +111,6 @@ def missing_tools(which: Callable[[str], str | None] = shutil.which) -> list[str
     return out
 
 
-def session_is_remote(run: Run | None = None) -> bool:
-    """True when this desktop session is a remote one (logind Remote=yes)."""
-    run = run or subprocess.run
-    sid = os.environ.get("XDG_SESSION_ID", "")
-    if not sid:
-        return False
-    try:
-        r = run(
-            ["loginctl", "show-session", sid, "-p", "Remote", "--value"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return r.returncode == 0 and (r.stdout or "").strip() == "yes"
-
-
 def source_description() -> tuple[str, str]:
     """(source path, SHA-256) of the helper this app would install: shown before installing."""
     return str(access.HELPER_SOURCE), access.helper_sha256()
@@ -138,7 +119,6 @@ def source_description() -> tuple[str, str]:
 def run_setup(
     run: Run | None = None,
     which: Callable[[str], str | None] = shutil.which,
-    allow_remote: bool | None = None,
 ) -> tuple[bool, str]:
     """Install or update the helper and the access rules. Asks for the admin
     password once (as root: no prompt; the caller is the invoking user)."""
@@ -146,8 +126,6 @@ def run_setup(
     missing = missing_tools(which)
     if missing:
         return False, "Cannot set up hardware access: missing " + ", ".join(missing)
-    if allow_remote is None:
-        allow_remote = session_is_remote(run)
     data = access.helper_bytes()
     sha = hashlib.sha256(data).hexdigest()
     as_root = os.geteuid() == 0
@@ -166,7 +144,7 @@ def run_setup(
             f.write(data)
         try:
             proc = run(
-                setup_argv(src, sha, allow_remote, as_root),
+                setup_argv(src, sha, as_root),
                 capture_output=True,
                 text=True,
                 timeout=PKEXEC_TIMEOUT_S,

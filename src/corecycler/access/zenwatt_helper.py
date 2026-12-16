@@ -12,7 +12,7 @@ only its role's commands (the name it is started as decides nothing):
                      zensmu-capture | power-mode MODE
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
   zenwatt-admin    system changes (admin password every time)
-                     install [--remote] | uninstall | perms
+                     install | uninstall | perms
                      system-install KIND FIELDS... | system-remove REL
                      systemctl VERB ARGS | zensmu-persist ACTION
 
@@ -172,20 +172,15 @@ POLKIT_POLICY_TEXT = (
 )
 
 
-def polkit_rules_text(allow_remote: bool) -> str:
+def polkit_rules_text() -> str:
     """Group members run zenwatt-hw (and switch power-profiles-daemon modes)
-    without a password from a local session, or from a process outside any
-    login session (the tuner and boot services). A remote session counts only
-    when the setup was run from one (``allow_remote``). Everything else keeps
-    the policy's auth_admin."""
+    without a password, from any session: a group member can start processes
+    outside a seat anyway (systemd-run, a service), so session checks would
+    not be a boundary. Everything else keeps the policy's auth_admin."""
     return f"""\
 // ZenWatt hardware access for group {GROUP}. {MARKER}; do not edit.
 polkit.addRule(function(action, subject) {{
-    var allowRemote = {"true" if allow_remote else "false"};
     if (!subject.isInGroup("{GROUP}")) {{
-        return polkit.Result.NOT_HANDLED;
-    }}
-    if (!(subject.local || !subject.session || allowRemote)) {{
         return polkit.Result.NOT_HANDLED;
     }}
     if (action.id == "{ACTION_HW}" ||
@@ -1265,7 +1260,7 @@ def _gid() -> int | None:
         return None
 
 
-def install(user: str, root: Path, run=subprocess.run, allow_remote: bool = False) -> list[str]:
+def install(user: str, root: Path, run=subprocess.run) -> list[str]:
     done: list[str] = []
     if _gid() is None:
         _run(run, ["groupadd", "--system", GROUP])
@@ -1276,7 +1271,7 @@ def install(user: str, root: Path, run=subprocess.run, allow_remote: bool = Fals
     write_owned(root / UDEV_RULE, UDEV_RULE_TEXT)
     write_owned(root / PERMS_UNIT, PERMS_UNIT_TEXT)
     write_owned(root / POLKIT_POLICY, POLKIT_POLICY_TEXT)
-    write_owned(root / POLKIT_RULES, polkit_rules_text(allow_remote))
+    write_owned(root / POLKIT_RULES, polkit_rules_text())
     remove_owned(root / LEGACY_HELPER)
     done.append("installed udev rule, boot unit and polkit rules")
     _run(run, ["udevadm", "control", "--reload"], check=False)
@@ -1392,8 +1387,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
         if cmd == "power-mode" and len(rest) == 1 and rest[0] in POWER_MODES:
             return _exec([find_tool("powerprofilesctl", root), "set", rest[0]])
     if role == "admin":
-        if cmd == "install" and rest in ([], ["--remote"]):
-            print("\n".join(install(caller().pw_name, root, allow_remote=rest == ["--remote"])))
+        if cmd == "install" and not rest:
+            print("\n".join(install(caller().pw_name, root)))
             return 0
         if cmd == "uninstall" and not rest:
             print("\n".join(uninstall(caller().pw_name, root)))

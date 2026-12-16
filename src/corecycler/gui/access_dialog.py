@@ -63,9 +63,6 @@ RESTART_INTRO = (
 )
 DONE_INTRO = "Hardware access is set up. ZenWatt can change hardware settings without a password."
 RELOGIN_NOTE = "Group membership takes effect at your next login. ZenWatt can restart itself now to use it right away."
-REMOTE_NOTE = (
-    "This is a remote desktop session: the setup lets group zenwatt use the hardware helper from remote sessions too."
-)
 
 
 def source_text() -> str:

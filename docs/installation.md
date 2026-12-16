@@ -196,7 +196,7 @@ Each helper program does one class of work and has its own polkit action:
 
 | Program | Does | Password |
 |---|---|---|
-| `zenwatt-hw` | SMU commands from a fixed list (Curve Optimizer, PPT/TDC/EDC, scalar, boost limit) with range checks per CPU generation; reads the core-fuse SMN addresses only; zensmu writes within its safe limits; the OS power mode | none for group `zenwatt` in a local session (or a service without a session) |
+| `zenwatt-hw` | SMU commands from a fixed list (Curve Optimizer, PPT/TDC/EDC, scalar, boost limit) with range checks per CPU generation; reads the core-fuse SMN addresses only; zensmu writes within its safe limits; the OS power mode | none for group `zenwatt`, in any session |
 | `zenwatt-extreme` | zensmu writes with `--allow-extreme` | administrator, every time |
 | `zenwatt-admin` | boot services, the zensmu boot profile, setup and undo | administrator, every time |
 
@@ -210,14 +210,22 @@ energy counter (a power side channel; the package power readout falls back to hw
 
 The helper validates every argument with full-string matches, runs `zensmu` only from
 `/usr/bin` or `/usr/local/bin` when every path component is root-owned and not group- or
-world-writable (no symlinks), takes zensmu profiles and boot-service files on stdin (root
-never opens a path you name), and refuses a unit that would run a user-writable program,
-`PYTHONPATH` or pinned tool as root. ZenWatt's own boot and crash-resume services run as your
-user (`User=`, `SupplementaryGroups=zenwatt`), never as root.
+world-writable (no symlinks), and takes zensmu profiles on stdin (root never opens a path you
+name). The SMU allowlist follows the `ryzen_smu` driver's codename; CPUs it does not list get
+no SMU commands. Each installed copy has its role written into it at setup and runs only from
+its own path, so a renamed copy or symlink cannot borrow another role. Every zensmu run and SMU
+command holds one lock, so they never interleave. `zenwatt-hw smu-batch` sends up to 64
+commands in one call, for reading and writing all cores at once.
 
-A remote desktop session (logind `Remote=yes`, no seat) is not "local" to polkit. When the
-setup runs from one it adds `--remote`, which lets group `zenwatt` use `zenwatt-hw` from
-remote sessions too.
+Boot-service files are never sent as text: the app sends fields (your user name, the app's
+Python and source paths, tool paths, clock values) and the helper builds the files from fixed
+templates. ZenWatt's own boot and crash-resume services always run as you (`User=`,
+`SupplementaryGroups=zenwatt`), never as root; the only root units run the iGPU clock script
+the helper writes itself.
+
+The hardware action is open to group `zenwatt` in any session, local, remote or none: a
+group member can always start a process outside a seat (`systemd-run --user`, a service), so
+a session check would not be a boundary. The group itself is the boundary.
 
 Not covered: `/dev/cpu/*/msr` needs `CAP_SYS_RAWIO` in the kernel, not file permissions,
 so clock-stretch and per-core MSR power stay root-only; `dmidecode` stays root-only. MCE

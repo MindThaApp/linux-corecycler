@@ -98,7 +98,7 @@ VERMEER_CPUINFO = "processor\t: 0\ncpu family\t: 25\nmodel\t\t: 33\nmodel name\t
 
 class TestContent:
     def test_rules_reference_only_the_installed_helper(self):
-        for text in (h.UDEV_RULE_TEXT, h.PERMS_UNIT_TEXT, h.POLKIT_POLICY_TEXT, h.polkit_rules_text(False)):
+        for text in (h.UDEV_RULE_TEXT, h.PERMS_UNIT_TEXT, h.POLKIT_POLICY_TEXT, h.polkit_rules_text()):
             assert h.MARKER in text
             assert ".venv" not in text and "corecycler/main.py" not in text and "/home" not in text
         assert f"{HW} perms" in h.UDEV_RULE_TEXT and f"ExecStart={HW} perms" in h.PERMS_UNIT_TEXT
@@ -110,9 +110,9 @@ class TestContent:
         assert "auth_admin_keep" not in policy
 
     def test_rules_free_only_the_hardware_action(self):
-        rules = h.polkit_rules_text(False)
-        assert 'subject.isInGroup("zenwatt")' in rules and "subject.local" in rules
-        assert "allowRemote = false" in rules and "allowRemote = true" in h.polkit_rules_text(True)
+        rules = h.polkit_rules_text()
+        assert 'subject.isInGroup("zenwatt")' in rules
+        assert "subject.local" not in rules and "subject.session" not in rules  # not a boundary
         assert h.ACTION_HW in rules and h.ACTION_ADMIN not in rules and h.ACTION_EXTREME not in rules
         assert "org.freedesktop.UPower.PowerProfiles.switch-profile" in rules
 
@@ -440,12 +440,12 @@ class TestInstall:
         _sysfs(tmp_path)
         run = Runner()
         with patch.object(h.grp, "getgrnam", side_effect=[KeyError("zenwatt")] + [fake_group] * 10):
-            h.install("alice", tmp_path, run, allow_remote=True)
+            h.install("alice", tmp_path, run)
         assert ["groupadd", "--system", "zenwatt"] in run.calls
         assert ["usermod", "-a", "-G", "zenwatt", "alice"] in run.calls
         for rel in (h.UDEV_RULE, h.PERMS_UNIT, h.POLKIT_POLICY, h.POLKIT_RULES):
             assert h.MARKER in (tmp_path / rel).read_text() and _mode(tmp_path / rel) == 0o644
-        assert "allowRemote = true" in (tmp_path / h.POLKIT_RULES).read_text()
+        assert h.polkit_rules_text() == (tmp_path / h.POLKIT_RULES).read_text()
         cpu0 = tmp_path / "sys/devices/system/cpu/cpu0"
         assert _mode(cpu0 / "cpufreq/scaling_max_freq") == 0o664
         assert _mode(tmp_path / h.SMU / "smu_args") == 0o644 and _mode(tmp_path / h.SMU / "smn") == 0o644
@@ -708,18 +708,18 @@ class TestSetupFlow:
         seen = {}
 
         def answer(argv):
-            src = Path(argv[-2])
-            seen["sha_ok"] = hashlib.sha256(src.read_bytes()).hexdigest() == argv[-3]
+            src = Path(argv[-1])
+            seen["sha_ok"] = hashlib.sha256(src.read_bytes()).hexdigest() == argv[-2]
             seen["mode"] = src.parent.stat().st_mode & 0o777
             seen["src"] = src
             return 0, "added alice to zenwatt\n", ""
 
         run = Runner({("pkexec",): answer})
-        ok, msg = setup.run_setup(run, which=lambda n: "/usr/bin/" + n, allow_remote=True)
+        ok, msg = setup.run_setup(run, which=lambda n: "/usr/bin/" + n)
         assert ok and "alice" in msg
         argv = run.calls[0]
         assert argv[:6] == ["pkexec", "/usr/bin/python3", "-I", "-S", "-c", setup.BOOTSTRAP]
-        assert argv[-1] == "--remote" and argv[-3] == access.helper_sha256()
+        assert argv[-2] == access.helper_sha256() and len(argv) == 8
         assert seen["sha_ok"] and seen["mode"] == 0o700
         assert not seen["src"].exists() and not seen["src"].parent.exists()
 
@@ -727,18 +727,18 @@ class TestSetupFlow:
         monkeypatch.setattr(setup.os, "geteuid", lambda: 0)
         run = Runner()
         with patch("corecycler.config.paths.invoking_uid", return_value=1000):
-            ok, _ = setup.run_setup(run, which=lambda n: None, allow_remote=False)
+            ok, _ = setup.run_setup(run, which=lambda n: None)
         assert ok and run.calls[0][0] == "/usr/bin/python3" and run.envs[0]["PKEXEC_UID"] == "1000"
 
     def test_cancelled_password_prompt(self, monkeypatch):
         monkeypatch.setattr(setup.os, "geteuid", lambda: 1000)
-        ok, msg = setup.run_setup(Runner(default=(126, "", "")), which=lambda n: "/usr/bin/" + n, allow_remote=False)
+        ok, msg = setup.run_setup(Runner(default=(126, "", "")), which=lambda n: "/usr/bin/" + n)
         assert not ok and "Not authorized" in msg
 
     def test_missing_pkexec_runs_nothing(self, monkeypatch):
         monkeypatch.setattr(setup.os, "geteuid", lambda: 1000)
         run = Runner()
-        ok, msg = setup.run_setup(run, which=lambda n: None, allow_remote=False)
+        ok, msg = setup.run_setup(run, which=lambda n: None)
         assert not ok and "pkexec" in msg and not run.calls
 
     def test_bootstrap_refuses_a_wrong_checksum_before_touching_anything(self, tmp_path):
@@ -751,11 +751,6 @@ class TestSetupFlow:
             timeout=30,
         )
         assert r.returncode != 0 and "checksum mismatch" in r.stderr
-
-    def test_remote_session_detection(self, monkeypatch):
-        monkeypatch.setenv("XDG_SESSION_ID", "3")
-        assert setup.session_is_remote(Runner(default=(0, "yes\n", "")))
-        assert not setup.session_is_remote(Runner(default=(0, "no\n", "")))
 
     def test_uninstall_uses_the_admin_program(self, monkeypatch):
         monkeypatch.setattr(access, "installed_helper", lambda *a, **k: Path(HW))
