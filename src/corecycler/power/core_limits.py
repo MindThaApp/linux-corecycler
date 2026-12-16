@@ -88,6 +88,15 @@ def label(core_mhz: dict[int, int]) -> str:
     return "Limit core clocks: " + ", ".join(f"C{c} {m} MHz" for c, m in sorted(core_mhz.items()))
 
 
+def lingering(capper: FreqCapper | None = None) -> bool:
+    """True while per-core limits are recorded as in force (read-only)."""
+    if capper is None:
+        from corecycler.power.fmax_floor import _capper
+
+        capper = _capper()
+    return bool(capper.core_limits())
+
+
 def apply(core_mhz: dict[int, int] | None, capper: FreqCapper | None = None) -> tuple[bool, str]:
     """Make exactly ``core_mhz`` the per-core limits; an empty set lifts them."""
     if capper is None:

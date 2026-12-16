@@ -1072,7 +1072,7 @@ class ProfilesPanel(QGroupBox):
             if self._is_tuning():
                 return None, None, None
             cur, card = wl.current_state(self._zen, self._igpu)
-            return cur, card, wl.plan_apply(prof, self._results, cur, True, card)
+            return cur, card, wl.plan_apply(prof, self._results, cur, True, card, capper=self._capper())
 
         self._bg(work, lambda out: self._confirm_apply(prof, *out))
 

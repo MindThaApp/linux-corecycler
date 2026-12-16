@@ -212,7 +212,7 @@ def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> 
         return 2
     boot = boot or BootProfile().status()
     per_core = _boot_core_limits(boot)
-    if boot.name is None or (boot.cpu_mhz is None and not per_core):
+    if boot.name is None:
         log.info("no CPU clock limit in the boot profile")
         return 0
     capper = capper or freq_cap.FreqCapper()
@@ -228,9 +228,9 @@ def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> 
             log.error("CPU clock limit %d MHz not applied: %s", boot.cpu_mhz, reason)
             return 1
         log.info("CPU clock limit %d MHz from boot profile %s", boot.cpu_mhz, boot.name)
-    if per_core:
-        from corecycler.power import core_limits
+    from corecycler.power import core_limits
 
+    if per_core or core_limits.lingering(capper):  # the set matches the profile exactly
         ok, msg = core_limits.apply(per_core, capper)
         if not ok:
             log.error("%s", msg)

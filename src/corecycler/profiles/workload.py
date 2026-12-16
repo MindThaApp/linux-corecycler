@@ -338,6 +338,7 @@ def plan_apply(
     allow_unproven: bool = False,
     card_max_mhz: int | None = None,
     cpu_base: Path | None = None,
+    capper: FreqCapper | None = None,
 ) -> Plan:
     """Ordered writes for what the profile sets; settings it leaves unset get
     no step. Lowering a clock: clock first, then its CO. Raising: CO first,
@@ -424,6 +425,8 @@ def plan_apply(
                 refused=f"Per-core limits must be whole MHz, {core_limits.MIN_MHZ}-{core_limits.MAX_MHZ}", proof=proof
             )
         steps.append(Step(core_limits.label(wanted), core_mhz=tuple(sorted(wanted.items()))))
+    elif core_limits.lingering(capper):  # the set matches the profile: none, so lift what an earlier one left
+        steps.append(Step("Lift per-core clock limits", core_mhz=()))
     if profile.cores is not None and (profile.cores != "all" or not cpu_online.current_state(cbase).all_online):
         steps.append(Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores))
     if profile.os_power_mode is not None:
@@ -488,7 +491,7 @@ def apply(
     if (is_tuning or default_is_tuning)():
         return ApplyReport(False, "A tuning session is running; profiles cannot be applied now")
     results = list_results() if results is None else list(results)
-    plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base)
+    plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base, capper)
     if plan.refused:
         return ApplyReport(False, plan.refused)
     report = ApplyReport(True, "")

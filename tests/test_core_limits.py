@@ -521,3 +521,39 @@ def QMessageBox_YES():  # noqa: N802
     from PySide6.QtWidgets import QMessageBox
 
     return QMessageBox.StandardButton.Yes
+
+
+# --- the set always matches the profile ----------------------------------------------
+
+
+def test_a_profile_without_limits_lifts_those_an_earlier_one_left(capper, sysfs):
+    zen, igpu = MagicMock(), MagicMock()
+    first = wl.WorkloadProfile(
+        "a", cpu_result=None, gpu_result=None, fmax_mhz=None, stapm_w=None, slow_w=None, fast_w=None, igpu_set=False
+    )
+    first.core_max_mhz = {1: 4000}
+    kw = {"preview": False, "allow_unproven": True, "is_tuning": lambda: False, "capper": capper}
+    assert wl.apply(first, zen, igpu, STOCKS, **kw).ok and khz(sysfs, 1) == 4_000_000
+    first.core_max_mhz = None
+    plan = wl.plan_apply(first, STOCKS, allow_unproven=True, capper=capper)
+    assert [s.label for s in plan.steps] == ["Lift per-core clock limits"]
+    rep = wl.apply(first, zen, igpu, STOCKS, **kw)
+    assert rep.ok and khz(sysfs, 1) == MAX and khz(sysfs, 5) == MAX and capper.core_limits() == {}
+    assert not wl.plan_apply(first, STOCKS, allow_unproven=True, capper=capper).steps  # nothing left to lift
+
+
+def test_a_profile_with_other_limits_replaces_the_set_exactly(capper, sysfs):
+    core_limits.apply({1: 4000}, capper)
+    core_limits.apply({2: 3900}, capper)
+    assert khz(sysfs, 1) == MAX and capper.core_limits() == {2: 3_900_000, 6: 3_900_000}
+
+
+def test_boot_without_core_limits_lifts_those_still_in_force(tmp_path, capper, sysfs):
+    core_limits.apply({1: 3800}, capper)
+    toml = tmp_path / "daily.toml"
+    toml.write_text("")
+    zenwatt_profile.sidecar_path(toml).write_text(zenwatt_profile.sidecar_text(Extras()))
+    boot = BootProfileStatus("daily", str(toml), 4500, None)
+    with patch.object(freq_cap, "recorded_earlier_boot", return_value=False):
+        assert boot_profile.run(["resume"], capper, boot) == 0
+    assert capper.core_limits() == {} and khz(sysfs, 1) == 4_500_000
