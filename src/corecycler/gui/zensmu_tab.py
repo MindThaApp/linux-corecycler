@@ -986,12 +986,13 @@ class ZenSmuTab(QWidget):
             return
         # The built-in Stock has no file: check it from a scratch copy, and write its real
         # files only once the user has confirmed.
+        stock = panel.stock_snapshot()  # one Stock for the check, the dialog and the real files
         with tempfile.TemporaryDirectory(prefix="zenwatt-stock-") as tmp:
-            scratch = panel.stock_files(Path(tmp))
+            scratch = panel.stock_files(Path(tmp), stock)
             if scratch is not None:
-                self._use_at_boot_from(scratch, panel)
+                self._use_at_boot_from(scratch, (panel, stock))
 
-    def _use_at_boot_from(self, path: Path | None, stock_panel) -> None:
+    def _use_at_boot_from(self, path: Path | None, stock_panel: tuple | None) -> None:
         if path is None or not self._validate_profile(path):
             return
         extras, err = zenwatt_profile.load_sidecar(path)
@@ -1013,7 +1014,7 @@ class ZenSmuTab(QWidget):
         else:
             text += f"From its ZenWatt settings: {_extras_text(extras)}, kept at boot and after sleep.\n\n"
         if stock_panel is not None:
-            left = builtin.default_fields(stock_panel._builtin.profile)
+            left = builtin.default_fields(stock_panel[1])
             text += (
                 "Stock sets the factory values. Left at the firmware default: "
                 + (", ".join(left) if left else "nothing")
@@ -1035,7 +1036,7 @@ class ZenSmuTab(QWidget):
             if QMessageBox.question(self, "Use at boot", text) != QMessageBox.StandardButton.Yes:
                 return False
             if stock_panel is not None:  # confirmed: now the real files, once
-                real = stock_panel.stock_files()
+                real = stock_panel[0].stock_files(None, stock_panel[1])
                 if real is None:
                     return False
                 path = real

@@ -243,6 +243,7 @@ class ProfilesPanel(QGroupBox):
         self._fused: dict | None = None  # the chip's factory values, once read
         self._builtin = builtin.entry(builtin.stock_profile(None), self._dir)
         self._at_note_shown = False
+        self._ready_said: str | None = None
         self._tips: dict[str, str] = {}  # button tooltips, restored when Stock is not selected
         self._card_max: int | None = None
         self._editing: Path | None = None
@@ -684,6 +685,8 @@ class ProfilesPanel(QGroupBox):
         if fused is not None and fused != self._fused:
             self._fused = fused
             self._builtin = builtin.entry(builtin.stock_profile(fused), self._dir)
+            if self._list.count() and self._list.item(0).data(Qt.ItemDataRole.UserRole) == builtin.STOCK_KEY:
+                self._list.item(0).setText(self._stock_text())  # the out-of-date label follows the values
             if self._is_stock():
                 self._load_editor()
         if igpu_max is not None:
@@ -769,12 +772,7 @@ class ProfilesPanel(QGroupBox):
         boot = self._boot_source()
         self._list.blockSignals(True)
         self._list.clear()
-        stock = self._builtin
-        at_boot = ""
-        if zenwatt_profile.same_file(boot, stock.path):
-            current = builtin.is_current(stock.profile, self._dir, self._results)
-            at_boot = " (at boot)" if current else " (at boot, out of date: press Use at boot again)"
-        it = QListWidgetItem(f"[Proven] {builtin.label(e.name for e in self._entries)}{at_boot}")
+        it = QListWidgetItem(self._stock_text(boot))
         it.setToolTip("Factory settings, built in and read-only. Stock settings need no proof.")
         it.setForeground(Qt.GlobalColor.darkGreen)
         it.setData(Qt.ItemDataRole.UserRole, builtin.STOCK_KEY)
@@ -801,6 +799,14 @@ class ProfilesPanel(QGroupBox):
             self._list.setCurrentRow(1 if self._list.count() > 1 else 0)  # the first user profile, if any
         self._load_editor()
 
+    def _stock_text(self, boot: str | None = None) -> str:
+        boot = boot if boot is not None else self._boot_source()
+        at_boot = ""
+        if zenwatt_profile.same_file(boot, self._builtin.path):
+            current = builtin.is_current(self._builtin.profile, self._dir, self._results)
+            at_boot = " (at boot)" if current else " (at boot, out of date: press Use at boot again)"
+        return f"[Proven] {builtin.label(e.name for e in self._entries)}{at_boot}"
+
     def _current_name(self) -> str | None:
         it = self._list.currentItem()
         return it.data(Qt.ItemDataRole.UserRole) if it else None
@@ -822,11 +828,15 @@ class ProfilesPanel(QGroupBox):
     def is_stock(self) -> bool:
         return self._is_stock()
 
-    def stock_files(self, into: Path | None = None) -> Path | None:
+    def stock_snapshot(self) -> wl.WorkloadProfile:
+        """Stock as it is now; Use at boot validates, shows and writes this one object."""
+        return copy.deepcopy(self._builtin.profile)
+
+    def stock_files(self, into: Path | None = None, prof: wl.WorkloadProfile | None = None) -> Path | None:
         """Write the built-in Stock's files: beside the profiles folder, or into a scratch
         folder for a preview. None (and a status line) when they cannot be written."""
         try:
-            return builtin.materialize(self._builtin.profile, self._dir, self._results, self._target(), into)
+            return builtin.materialize(prof or self._builtin.profile, self._dir, self._results, self._target(), into)
         except (OSError, ValueError) as err:
             self._say(f"Stock could not be prepared: {err}")
             return None
@@ -1081,6 +1091,7 @@ class ProfilesPanel(QGroupBox):
         """A normal profile with Stock's values, under "Stock copy", "Stock copy (2)" ... (never overwrites)."""
         prof = copy.deepcopy(self._builtin.profile)
         prof.name = f"{builtin.STOCK_NAME} copy"
+        prof.factory = False  # a copy is an ordinary profile
         try:
             path = store.create(self._dir, prof, self._results, self._target())
         except (OSError, ValueError) as e:
@@ -1223,6 +1234,8 @@ class ProfilesPanel(QGroupBox):
                 self._busy = False
                 return
         steps = "\n".join(f"{i}. {s.label}" for i, s in enumerate(plan.steps, 1))
+        if prof.factory and (left := builtin.left_note(prof)):
+            steps += f"\n\nStock sets the factory values; {left}"
         unproven = not plan.proof.proven
         if unproven:
             text = (
@@ -1282,7 +1295,8 @@ class ProfilesPanel(QGroupBox):
         return rep.ok
 
     def _after_apply(self, prof: wl.WorkloadProfile, rep: wl.ApplyReport) -> None:
-        self._say(rep.message)
+        left = builtin.left_note(prof) if rep.ok and prof.factory else ""
+        self._say(f"{rep.message}; {left}" if left else rep.message)
         if rep.ok:
             # The firmware cannot report these; remember them for this boot.
             values = {key: getattr(prof, attr) for attr, key in wl.APU_EXTRA if key in _UNREADABLE}
@@ -1431,14 +1445,18 @@ class ProfilesPanel(QGroupBox):
                 card_max_mhz=card,
                 capper=self._capper(),
             )
-            self._call.emit(lambda: self._say(f"Auto-switch: {rep.message}"))
+            left = f"; {builtin.left_note(p)}" if rep.ok and p.factory and builtin.left_note(p) else ""
+            if left:
+                log.info("auto-switch: %s%s", rep.message, left)
+            self._call.emit(lambda: self._say(f"Auto-switch: {rep.message}{left}"))
             return rep.ok
 
         def ready(name: str) -> bool:
-            if name != builtin.STOCK_ID:
-                return True
-            why = builtin.refusal(self._builtin.profile, self._fused)
-            if why:
+            why = builtin.refusal(self._builtin.profile, self._fused) if name == builtin.STOCK_ID else None
+            if why is None:
+                self._ready_said = None
+            elif self._ready_said != name:  # once per wanted profile, like the switcher's own log
+                self._ready_said = name
                 self._call.emit(lambda: self._say(f"Auto-switch: {why}"))
             return why is None
 

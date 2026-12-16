@@ -66,6 +66,7 @@ def stock_profile(fused: dict | None = None) -> wl.WorkloadProfile:
     fmax = fmax_floor.hardware_max_mhz()
     igpu = stock_values.stock("igpu_clk", fused)
     prof = wl.WorkloadProfile(
+        factory=True,
         name=STOCK_NAME,
         cpu_result=STOCK_CPU,
         gpu_result=STOCK_GPU,
@@ -86,7 +87,8 @@ def refusal(prof: wl.WorkloadProfile, fused: dict | None) -> str | None:
     """Why Stock must not be applied now, or None. Stock is never claimed on guesses."""
     if fused is None:
         return NOT_READ
-    missing = [name for attr, _k, name in _STOCK_FIELDS if getattr(prof, attr) is None]
+    # Only the three core limits are required (PPT when the chip reports it); the rest stays as it is.
+    missing = [name for attr, _k, name in _STOCK_FIELDS[:3] if getattr(prof, attr) is None]
     if prof.fmax_mhz is None:
         missing.append("hardware maximum clock")
     if missing:
@@ -98,6 +100,12 @@ def default_fields(prof: wl.WorkloadProfile) -> list[str]:
     """Names of the settings Stock leaves Not set (the firmware default stays in force)."""
     names = [name for attr, _k, name in _STOCK_FIELDS if getattr(prof, attr) is None]
     return [*names, *(name for attr, name in _NO_STOCK if getattr(prof, attr) is None)]
+
+
+def left_note(prof: wl.WorkloadProfile) -> str:
+    """ "left as they were: ..." for the settings Stock does not set, or ""."""
+    left = default_fields(prof)
+    return "left as they were: " + ", ".join(left) if left else ""
 
 
 def unknown_note(prof: wl.WorkloadProfile, fused: dict | None) -> str | None:
