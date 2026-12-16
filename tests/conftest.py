@@ -10,6 +10,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+# Never open real windows or abort for want of a display.
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 # add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
@@ -832,3 +837,18 @@ def isolated_zensmu_remembered(tmp_path, monkeypatch):
     from corecycler.gui import zensmu_tab
 
     monkeypatch.setattr(zensmu_tab, "_remembered_path", lambda: tmp_path / "zensmu-set.json")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _qt_gui_app():
+    """Create the QApplication before any test can create a bare QCoreApplication.
+
+    The CLI code makes a QCoreApplication when none exists; a later widget test would
+    then get that instead of a QApplication and Qt aborts the whole run.
+    """
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        yield None
+        return
+    yield QApplication.instance() or QApplication([])

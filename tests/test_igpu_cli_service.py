@@ -26,6 +26,7 @@ def _home(tmp_path, monkeypatch):
 
     monkeypatch.setattr(paths, "user_home", lambda: tmp_path / "home")
     monkeypatch.setattr(cli, "_notify_outcome", lambda code: None)
+    monkeypatch.setattr(igt, "_read_cap", lambda: None)  # never the real sysfs
 
 
 # --- parsing -------------------------------------------------------------------------------------
