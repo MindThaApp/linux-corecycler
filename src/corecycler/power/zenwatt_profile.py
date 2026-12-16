@@ -77,8 +77,11 @@ def _mhz(data: dict, key: str) -> int | None:
     return v
 
 
-def parse_sidecar(text: str) -> Extras:
-    """Parse sidecar text; raises ValueError with a readable reason."""
+def parse_sidecar(text: str, *, check_core_limits: bool = True) -> Extras:
+    """Parse sidecar text; raises ValueError with a readable reason
+    (core_limits.InvalidLimits for bad per-core limits). With
+    ``check_core_limits`` False a bad ``core_max_mhz`` is left for the caller
+    (the profile editor keeps it as stored and refuses to apply it)."""
     try:
         data = json.loads(text)
     except ValueError as e:
@@ -95,8 +98,17 @@ def parse_sidecar(text: str) -> Extras:
         _mhz(data, "igpu_max_mhz"),
         mode,
         "igpu_max_mhz" in data,
-        core_limits.validate(data.get("core_max_mhz")),
+        _core_limits(data.get("core_max_mhz"), check_core_limits),
     )
+
+
+def _core_limits(raw: object, check: bool) -> dict[int, int]:
+    try:
+        return core_limits.parse(raw)
+    except core_limits.InvalidLimits:
+        if check:
+            raise
+        return {}
 
 
 def sidecar_text(extras: Extras) -> str:
@@ -120,6 +132,8 @@ def load_sidecar(toml: Path) -> tuple[Extras | None, str | None]:
         if path.stat().st_size > MAX_MEMBER_BYTES:
             return None, f"{path.name} is too large"
         return parse_sidecar(path.read_text(encoding="utf-8")), None
+    except core_limits.InvalidLimits as e:  # the same words as Apply gives
+        return None, str(e)
     except (OSError, UnicodeDecodeError, ValueError) as e:
         return None, f"{path.name}: {e}"
 
@@ -176,6 +190,16 @@ def run_steps(steps: list[tuple[str, Callable[[], tuple[bool, str]]]], res: Step
 # --- use at boot ----------------------------------------------------------------
 
 
+def _sets_cpu_co(toml: Path) -> bool:
+    """True when the profile TOML sets a CPU Curve Optimizer (all-core or per-core)."""
+    try:
+        data = tomllib.loads(toml.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    co = data.get("curve_optimizer")
+    return isinstance(co, dict) and (co.get("all") is not None or bool(co.get("per_core")))
+
+
 def set_boot(
     toml: Path,
     persist: Callable[[], tuple[bool, str]],
@@ -218,7 +242,8 @@ def set_boot(
             python=spec.python,
             pythonpath=spec.pythonpath,
             owner=spec.owner,
-            core_limits=bool(extras.core_max_mhz),
+            core_mhz=dict(extras.core_max_mhz),
+            has_co=_sets_cpu_co(toml),
         )
 
     if not extras.igpu_set:

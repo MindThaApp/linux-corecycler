@@ -98,6 +98,8 @@ class WorkloadProfile:
     clock_limit_mhz: int | None = None
     # Per-core Linux clock limits (core number -> MHz); a core listed here only ever runs lower.
     core_max_mhz: dict[int, int] | None = None
+    # Set when the file's core_max_mhz is invalid: the profile is refused, never applied without them.
+    core_max_error: str | None = None
 
     def limits(self) -> tuple[int | None, int | None, int | None]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
@@ -331,6 +333,11 @@ def _cpu_co_step(profile: WorkloadProfile, cpu: TuningResult | None) -> Step | N
     return None
 
 
+def _core_step(cores: dict[int, int]) -> Step:
+    text = core_limits.label(cores) if cores else "Lift per-core clock limits"
+    return Step(text, core_mhz=tuple(sorted(cores.items())))
+
+
 def plan_apply(
     profile: WorkloadProfile,
     results: Iterable[TuningResult],
@@ -343,7 +350,14 @@ def plan_apply(
     """Ordered writes for what the profile sets; settings it leaves unset get
     no step. Lowering a clock: clock first, then its CO. Raising: CO first,
     then the clock, so deep CO never meets a higher clock. Limits are lowered
-    before everything, raised after everything."""
+    before everything, raised after everything.
+
+    Order: CPU cores (SMT/online) first, so the per-core limits reach every
+    thread that will run; then per-core limits that go down; the CO, Fmax,
+    iGPU and power steps; per-core limits that go up or are lifted; the OS
+    power mode last. Per-core limits travel with Curve Optimizer: a profile
+    that sets a CPU CO or holds per-core limits makes the set match it exactly
+    (an empty one lifts them); one that sets neither leaves them as they are."""
     results = list(results)
     cur = current or CurrentState()
     proof = check(profile, results, card_max_mhz)
@@ -362,6 +376,14 @@ def plan_apply(
     bad = _bad_number(profile)
     if bad:
         return Plan(refused=bad, proof=proof)
+    if profile.core_max_error:
+        return Plan(refused=profile.core_max_error, proof=proof)
+    try:
+        want_cores = core_limits.parse(
+            None if profile.core_max_mhz is None else {str(c): v for c, v in profile.core_max_mhz.items()}
+        )
+    except core_limits.InvalidLimits as e:
+        return Plan(refused=str(e), proof=proof)
     if profile.cores is not None and profile.cores not in cpu_online.MODES:
         return Plan(refused=f"Cores must be one of {', '.join(cpu_online.MODES)}", proof=proof)
     cpu = find_result(results, profile.cpu_result) if profile.cpu_result is not None else None
@@ -418,17 +440,25 @@ def plan_apply(
     body = [s for s in (*cpu_steps, *gpu_steps) if s is not None]
     steps = [*body, *limit_steps] if limits_raise else [*limit_steps, *body]
     cbase = cpu_base or cpu_online.SYS_CPU
-    if profile.core_max_mhz:
-        wanted = core_limits.clean(profile.core_max_mhz)
-        if len(wanted) != len(profile.core_max_mhz):
-            return Plan(
-                refused=f"Per-core limits must be whole MHz, {core_limits.MIN_MHZ}-{core_limits.MAX_MHZ}", proof=proof
-            )
-        steps.append(Step(core_limits.label(wanted), core_mhz=tuple(sorted(wanted.items()))))
-    elif core_limits.lingering(capper):  # the set matches the profile: none, so lift what an earlier one left
-        steps.append(Step("Lift per-core clock limits", core_mhz=()))
+    cores_step = None
     if profile.cores is not None and (profile.cores != "all" or not cpu_online.current_state(cbase).all_online):
-        steps.append(Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores))
+        cores_step = Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores)
+    now_cores = core_limits.current(capper)
+    if co_cpu is not None or want_cores:
+        try:
+            if want_cores:
+                core_limits.cpu_khz(want_cores, cpu_base or (capper.base if capper is not None else cbase))
+        except ValueError as e:
+            return Plan(refused=f"Per-core clock limits not set: {e}; nothing was changed", proof=proof)
+        before, after = core_limits.steps(now_cores, want_cores)
+    else:  # neither CO nor per-core limits: the set in force stays; online threads get it again
+        before, after = (now_cores if cores_step is not None and now_cores else None), None
+    if before is not None:
+        steps.insert(0, _core_step(before))
+    if after is not None:
+        steps.append(_core_step(after))
+    if cores_step is not None:
+        steps.insert(0, cores_step)
     if profile.os_power_mode is not None:
         label = f"Set OS power mode to {os_power_mode.LABELS[profile.os_power_mode]}"
         steps.append(Step(label, os_mode=profile.os_power_mode))
@@ -524,13 +554,7 @@ def apply(
             continue
         if s.core_mhz is not None:
             ok, text = core_limits.apply(dict(s.core_mhz), capper)
-            if not ok:
-                report.ok = False
-                report.message = f"{s.label} failed: {text}"
-                return report
-            report.done.append(s.label)
-            continue
-        if s.fmax is not None:
+        elif s.fmax is not None:
             r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme, stored_limit=s.fmax_limit)
             ok, text = r.ok, r.message
         elif s.argv is not None:

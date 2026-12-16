@@ -272,6 +272,7 @@ IGPU_TIMER = "corecycler-igpu-clock-check.timer"
 SLEEP_TARGETS = "suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
 TUNER_NO_RESTART = "3 4 5 6 7 130"  # answers, not failures: never restart on them
 CPU_MHZ_MIN, CPU_MHZ_MAX = 400, 10000
+CORES_MAX = 256
 IGPU_MHZ_MIN, IGPU_MHZ_MAX = 100, 10000
 MINUTES_MAX = 1440
 USER_UNIT_KINDS = ("tuner", "cpu-clock")
@@ -456,14 +457,34 @@ def cpu_clock_units(owner: str, python: str, pythonpath: str) -> dict[str, str]:
     }
 
 
-def boot_conf_text(name: str, source: str, cpu_mhz: int | None, igpu_mhz: int | None) -> str:
+def core_mhz_field(text: str) -> str:
+    """Per-core clock limits as ``CORE:MHZ`` pairs joined by commas, e.g.
+    ``1:3800,5:3600``; each core once, at most CORES_MAX."""
+    if text == "":
+        return text
+    seen = set()
+    for pair in text.split(","):
+        core, _, mhz = pair.partition(":")
+        if not (_FIELD_INT.fullmatch(core) and int(core) < CORES_MAX) or int(core) in seen:
+            raise HelperError(f"invalid per-core clock limits {text[:80]!r}")
+        int_field(mhz, CPU_MHZ_MIN, CPU_MHZ_MAX)
+        seen.add(int(core))
+    return text
+
+
+def boot_conf_text(
+    name: str, source: str, cpu_mhz: int | None, igpu_mhz: int | None, core_mhz: str | None = None
+) -> str:
     def n(v: int | None) -> str:
         return "" if v is None else str(v)
 
-    return (
+    text = (
         f"{APP_MARKER}\nPROFILE={conf_field(name)}\nSOURCE={conf_field(source)}\n"
         f"CPU_CLOCK_MAX_MHZ={n(cpu_mhz)}\nIGPU_MAX_MHZ={n(igpu_mhz)}\n"
     )
+    if core_mhz is not None:  # the per-core set kept for boot (empty: none)
+        text += f"CORE_MAX_MHZ={core_mhz_field(core_mhz)}\n"
+    return text
 
 
 def _igpu_unit(desc: str, body: str) -> str:
@@ -503,7 +524,7 @@ def render(kind: str, fields: list[str]) -> list[tuple[str, str, int]]:
 
     tuner OWNER PYTHON PYTHONPATH TRUST(0|1) REAPPLY_MIN [KEY=PATH ...]
     cpu-clock OWNER PYTHON PYTHONPATH
-    boot-conf NAME SOURCE CPU_MHZ|"" IGPU_MHZ|""
+    boot-conf NAME SOURCE CPU_MHZ|"" IGPU_MHZ|"" [CORE:MHZ,...|""]
     igpu MHZ CHECK_MIN
     """
 
@@ -520,9 +541,10 @@ def render(kind: str, fields: list[str]) -> list[tuple[str, str, int]]:
         return [(f"{UNIT_DIR}/{TUNER_UNIT}", text, 0o644)]
     if kind == "cpu-clock" and len(fields) == 3:
         return [(f"{UNIT_DIR}/{n}", t, 0o644) for n, t in cpu_clock_units(*fields).items()]
-    if kind == "boot-conf" and len(fields) == 4 and fields[0]:
+    if kind == "boot-conf" and len(fields) in (4, 5) and fields[0]:
         cpu, igpu = mhz(fields[2], CPU_MHZ_MIN, CPU_MHZ_MAX), mhz(fields[3], IGPU_MHZ_MIN, IGPU_MHZ_MAX)
-        return [(BOOT_CONF, boot_conf_text(fields[0], fields[1], cpu, igpu), 0o644)]
+        cores = fields[4] if len(fields) == 5 else None
+        return [(BOOT_CONF, boot_conf_text(fields[0], fields[1], cpu, igpu, cores), 0o644)]
     if kind == "igpu" and len(fields) == 2:
         clock, check = int_field(fields[0], IGPU_MHZ_MIN, IGPU_MHZ_MAX), int_field(fields[1], 0, MINUTES_MAX)
         files = [
