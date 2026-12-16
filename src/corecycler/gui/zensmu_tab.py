@@ -38,7 +38,7 @@ from corecycler.config.settings import load_settings
 from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
-from corecycler.power import fmax_floor
+from corecycler.power import fmax_floor, stock_values
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
@@ -223,6 +223,35 @@ class _Spin(QDoubleSpinBox):
         self._dirty = False
 
 
+class _StockRow(QWidget):
+    """A box (or its hint row) with a small grey "Stock X · Max Y" label beside it."""
+
+    def __init__(self, inner: QWidget, key: str, unit: str) -> None:
+        super().__init__()
+        self.inner = inner
+        self.key = key
+        self.unit = unit
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(inner, 1)
+        self.note = QLabel()
+        self.note.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        self.note.setToolTip(
+            "Stock: the value before anything here changed it (read once, or documented). "
+            "Max: the highest value the board or chip reports. '?' means not known yet."
+        )
+        lay.addWidget(self.note)
+        self.refresh()
+
+    @property
+    def hint(self) -> QLabel:
+        return self.inner.hint
+
+    def refresh(self, max_v: float | None = None) -> None:
+        mx = max_v if max_v is not None else stock_values.maximum(self.key)
+        self.note.setText(stock_values.hint(stock_values.stock(self.key), mx, self.unit))
+
+
 class ZenSmuTab(QWidget):
     _sample = Signal(object)
     _slow = Signal(object)
@@ -258,6 +287,7 @@ class ZenSmuTab(QWidget):
         self._pbo_prefilled = False
         self._caps: frozenset[str] = frozenset()
         self._profiles: list[dict] = []
+        self._persist_st: dict | None = None
         self._setup_ui()
         self._sample.connect(self._on_sample)
         self._slow.connect(self._on_slow)
@@ -446,6 +476,7 @@ class ZenSmuTab(QWidget):
             self._apu[key] = sp
             # Power boxes turn red above this board's known ceiling.
             row_w = limit_hint.with_hint(sp, key) if key in _POWER_KEYS else sp
+            row_w = _StockRow(row_w, key, suffix)
             self._apu_row[key] = row_w
             form.addRow(label, row_w)
             if key in _POWER_KEYS:
@@ -496,6 +527,7 @@ class ZenSmuTab(QWidget):
             self._pbo_cap[key] = cap
             # Fmax turns red below the firmware floor (Linux clock limit used).
             row_w = limit_hint.with_fmax_hint(sp) if key == "fmax" else sp
+            row_w = _StockRow(row_w, key, suffix)
             self._pbo_row[key] = row_w
             form.addRow(label, row_w)
             form.setRowVisible(row_w, False)  # shown once read
@@ -545,6 +577,10 @@ class ZenSmuTab(QWidget):
         self._igpu_clk.setRange(IGPU_MIN_MHZ, IGPU_MAX_MHZ)
         self._igpu_clk.setToolTip("Maximum iGPU clock. Idle down-clocking still works.")
         row.addWidget(self._igpu_clk)
+        self._igpu_stock = QLabel(stock_values.hint(stock_values.stock("igpu_clk"), None, " MHz"))
+        self._igpu_stock.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        self._igpu_stock.setToolTip("Stock: the documented default iGPU max clock. Max: the top of the OD range.")
+        row.addWidget(self._igpu_stock)
         self._igpu_clk_btn = self._button(
             "Apply", "Set the iGPU maximum clock (resets on reboot).", self._apply_igpu_clock, row
         )
@@ -612,6 +648,7 @@ class ZenSmuTab(QWidget):
             else:
                 note = f" | drifted to {was} MHz - re-apply failed"
         self._igpu_clk.setRange(max(st.range_min, st.od_min), st.range_max)
+        self._igpu_stock.setText(stock_values.hint(stock_values.stock("igpu_clk"), st.range_max, " MHz"))
         if not self._igpu_clk_ready:
             self._igpu_clk_ready = True
             self._igpu_clk.setValue(st.od_max)
@@ -963,11 +1000,14 @@ class ZenSmuTab(QWidget):
             sp = self._apu[key]
             if lim is not None and not sp.editing:
                 sp.prefill(round(lim))
+            stock_values.record_first_seen(key, lim, clean=self._pristine())
+            self._apu_row[key].refresh()
             if lim is not None:
                 self._apu_form.setRowVisible(self._apu_row[key], True)
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
+        self._persist_st = data.get("persist")
         self._show_igpu_boot(data.get("igpu_boot"))
         self._show_igpu_clock(data.get("igpu_clock"), heal=True)
         pbo: PboInfo | None = data.get("pbo")
@@ -985,6 +1025,8 @@ class ZenSmuTab(QWidget):
                 sp = self._pbo[key]
                 if val is not None and not sp.editing:
                     sp.prefill(round(val))
+                stock_values.record_first_seen(key, val, clean=self._pristine())
+                self._pbo_row[key].refresh()
                 # Unreadable (None) still shows: "not readable" or the value set here this boot.
                 self._pbo_form.setRowVisible(self._pbo_row[key], True)
             limit = data.get("fmax_limit")
@@ -1004,6 +1046,12 @@ class ZenSmuTab(QWidget):
 
     # --- write flow ------------------------------------------------------------
 
+    def _pristine(self) -> bool:
+        """True while the chip still holds what it booted with: nothing set here
+        this boot and the persistence status read with no saved profile applying itself."""
+        st = self._persist_st
+        return st is not None and not _load_remembered() and not st.get("active_profile_exists")
+
     def _say(self, msg: str) -> None:
         self._status.setText(msg)
 
@@ -1018,6 +1066,7 @@ class ZenSmuTab(QWidget):
         answer = QMessageBox.question(self, title, text)
         if answer != QMessageBox.StandardButton.Yes:
             return False
+        stock_values.mark_changed()  # reads after this are no longer the stock values
         ok, msg = self._zen.run_write(args, allow_extreme=extreme)
         self._say(msg or ("Done" if ok else "Failed"))
         if ok:
