@@ -84,10 +84,11 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _num(v: object) -> int | None:
+def _num(v: object) -> int | float | None:
+    """A number as stored (never rounded), or None."""
     if isinstance(v, bool) or not isinstance(v, int | float):
         return None
-    return round(v)
+    return v
 
 
 def _raw_sidecar(toml: Path) -> dict | None:
@@ -118,7 +119,7 @@ def from_files(name: str, data: dict, side: dict | None) -> wl.WorkloadProfile:
     os_mode = side.get("os_power_mode") if side.get("os_power_mode") in os_power_mode.MODES else None
     cores = side.get("cores") if side.get("cores") in cpu_online.MODES else None
     per_core_raw = co.get("per_core") if isinstance(co.get("per_core"), dict) else {}
-    per_core = {int(k): v for k, v in ((k, _num(v)) for k, v in per_core_raw.items()) if str(k).isdigit()}
+    per_core = {int(k): v for k, v in ((k, _num(v)) for k, v in per_core_raw.items()) if str(k).isdigit()}  # type: ignore[misc]
     per_core = {k: v for k, v in per_core.items() if v is not None}
 
     def result(key: str) -> str | None:
@@ -244,38 +245,61 @@ def to_files(
     target: dict | None = None,
 ) -> tuple[str, str]:
     """(TOML text, sidecar text) for a profile. ``base_toml``/``base_side`` are
-    the profile's current files: parts this app does not edit are kept.
+    the profile's current files: a value the profile did not change is kept
+    exactly as stored there, and parts this app does not edit stay too.
     Raises ValueError when the values cannot be stored."""
     data = copy.deepcopy(base_toml) if base_toml else {}
+    orig = from_files(prof.name, base_toml, base_side) if base_toml is not None else None
+
+    def changed(attr: str) -> bool:
+        return orig is None or getattr(prof, attr) != getattr(orig, attr)
+
     data.setdefault("schema", 1)
     if not isinstance(data.get("target"), dict) and target:
         data["target"] = dict(target)
     apu = dict(data["apu"]) if isinstance(data.get("apu"), dict) else {}
     pbo = dict(data["pbo"]) if isinstance(data.get("pbo"), dict) else {}
-    stapm, slow, fast = prof.limits()
-    if prof.ppt_w is not None and fast is not None and prof.ppt_w != fast:
+    limits = prof.limits()
+    old_limits = orig.limits() if orig is not None else (None, None, None)
+    for i, key in enumerate(("stapm_w", "slow_w", "fast_w")):
+        if orig is None or limits[i] != old_limits[i] or prof.flat_power != orig.flat_power:
+            _put(apu, key, limits[i])
+    if changed("mode"):
+        _put(apu, "power_mode", prof.mode)
+    for attr, key in TOML_APU:
+        if changed(attr):
+            _put(apu, key, getattr(prof, attr))
+    if changed("ppt_w"):
+        _put(pbo, "ppt_w", prof.ppt_w)
+        if prof.ppt_w is not None and apu.get("fast_w") is None:
+            apu["fast_w"] = prof.ppt_w
+    # ZenSMU requires pbo.ppt_w and apu.fast_w to agree on an APU.
+    if pbo.get("ppt_w") is not None and apu.get("fast_w") is not None and pbo["ppt_w"] != apu["fast_w"]:
         raise ValueError(
-            f"PPT ({prof.ppt_w} W) and Fast PPT ({fast} W) are the same limit on this chip; "
+            f"PPT ({pbo['ppt_w']} W) and Fast PPT ({apu['fast_w']} W) are the same limit on this chip; "
             "set one of them or give both the same value"
         )
-    if fast is None:
-        fast = prof.ppt_w
-    _put(apu, "stapm_w", stapm)
-    _put(apu, "slow_w", slow)
-    _put(apu, "fast_w", fast)
-    _put(apu, "power_mode", prof.mode)
-    for attr, key in TOML_APU:
-        _put(apu, key, getattr(prof, attr))
-    # ZenSMU requires pbo.ppt_w and apu.fast_w to agree on an APU (checked above).
-    _put(pbo, "ppt_w", prof.ppt_w)
     for attr, key in TOML_PBO:
-        _put(pbo, key, getattr(prof, attr))
-    limit = None
-    if prof.fmax_mhz is None:
-        pbo.pop("fmax_mhz", None)
-    else:
-        smu, limit = fmax_floor.split(int(prof.fmax_mhz), fmax_floor.floor_mhz())
-        pbo["fmax_mhz"] = smu
+        if changed(attr):
+            _put(pbo, key, getattr(prof, attr))
+    side = dict(base_side or {})
+    side.setdefault("schema", zenwatt_profile.SCHEMA)
+    side.setdefault("cpu_clock_limit_mhz", None)
+    side.setdefault("os_power_mode", None)
+    if changed("fmax_mhz"):
+        # The requested Fmax. Below a known firmware floor the SMU gets the floor
+        # and a Linux clock limit holds the request; with the floor unknown the
+        # limit holds it too, so the profile never runs faster than it says.
+        if prof.fmax_mhz is None:
+            pbo.pop("fmax_mhz", None)
+            side["cpu_clock_limit_mhz"] = None
+        else:
+            floor = fmax_floor.floor_mhz()
+            if floor is None:
+                pbo["fmax_mhz"] = prof.fmax_mhz
+                side["cpu_clock_limit_mhz"] = prof.fmax_mhz
+            else:
+                pbo["fmax_mhz"], side["cpu_clock_limit_mhz"] = fmax_floor.split(round(prof.fmax_mhz), floor)
     for key, table in (("apu", apu), ("pbo", pbo)):
         if table:
             data[key] = table
@@ -283,45 +307,37 @@ def to_files(
             data.pop(key, None)
     if prof.cpu_result is None and prof.gpu_result is None:
         co = data.get("curve_optimizer") if isinstance(data.get("curve_optimizer"), dict) else {}
-        if prof.co_per_core:
+        if changed("co_all") or changed("co_per_core"):
             co.pop("all", None)
-            co["per_core"] = {str(k): int(v) for k, v in sorted(prof.co_per_core.items())}
+            co.pop("per_core", None)
+            if prof.co_per_core:
+                co["per_core"] = {str(k): v for k, v in sorted(prof.co_per_core.items())}
+            if prof.co_all is not None:
+                co["all"] = prof.co_all
+        if changed("co_igpu"):
+            _put(co, "igpu", prof.co_igpu)
         if co:
             data["curve_optimizer"] = co
+        else:
+            data.pop("curve_optimizer", None)
     else:
         _co_from_results(data, prof, list(results))
 
-    side = {k: v for k, v in (base_side or {}).items() if k not in _SIDE_KEYS}
-    side.update({"schema": zenwatt_profile.SCHEMA, "cpu_clock_limit_mhz": limit, "os_power_mode": prof.os_power_mode})
-    if prof.igpu_set:
-        side["igpu_max_mhz"] = prof.igpu_max_mhz
-    for key, value in (
-        ("cpu_result", prof.cpu_result),
-        ("gpu_result", prof.gpu_result),
-        ("cores", prof.cores),
-    ):
-        if value is not None:
-            side[key] = value
-    if prof.flat_power:
-        side["flat_power"] = True
+    if changed("os_power_mode"):
+        side["os_power_mode"] = prof.os_power_mode
+    if changed("igpu_set") or changed("igpu_max_mhz"):
+        if prof.igpu_set:
+            side["igpu_max_mhz"] = prof.igpu_max_mhz
+        else:
+            side.pop("igpu_max_mhz", None)
+    for attr in ("cpu_result", "gpu_result", "cores"):
+        if changed(attr):
+            _put(side, attr, getattr(prof, attr))
+    if changed("flat_power"):
+        _put(side, "flat_power", True if prof.flat_power else None)
     side_text = json.dumps(side, indent=2) + "\n"
     zenwatt_profile.parse_sidecar(side_text)  # what the boot path reads must stay valid
     return dump_toml(data), side_text
-
-
-# Sidecar keys this module writes; any other key in an existing sidecar is kept.
-_SIDE_KEYS = frozenset(
-    {
-        "schema",
-        "cpu_clock_limit_mhz",
-        "igpu_max_mhz",
-        "os_power_mode",
-        "cpu_result",
-        "gpu_result",
-        "cores",
-        "flat_power",
-    }
-)
 
 
 def _check_name(name: str) -> str | None:

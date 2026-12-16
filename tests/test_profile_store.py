@@ -360,3 +360,95 @@ def test_an_unreadable_autoswitch_file_is_never_written(tmp_path, bad):
     assert moved.name == "b.toml"
     assert store.rename_references(tmp_path, "b", "c") is not None  # a warning, not a write
     assert path.read_bytes() == before
+
+
+# --- saving keeps what the user did not change ------------------------------------
+
+ODD_TOML = """schema = 1
+
+[target]
+codename = "strix-halo"
+
+[apu]
+stapm_w = 132.5
+slow_w = 146
+fast_w = 154
+stapm_time_s = 9999
+power_mode = "turbo"
+
+[pbo]
+ppt_w = 154
+tdc_a = 999
+scalar = 2.5
+fmax_mhz = 4150
+"""
+ODD_SIDE = {"schema": 1, "cpu_clock_limit_mhz": 3550, "os_power_mode": "performance", "cores": "weird", "mine": [1, 2]}
+
+
+@pytest.fixture
+def odd(tmp_path):
+    path = tmp_path / "odd.toml"
+    path.write_text(ODD_TOML)
+    zenwatt_profile.sidecar_path(path).write_text(json.dumps(ODD_SIDE))
+    return path
+
+
+def _files(path):
+    return tomllib.loads(path.read_text()), json.loads(zenwatt_profile.sidecar_path(path).read_text())
+
+
+@pytest.mark.parametrize("floor", [None, 4150])
+def test_an_untouched_field_is_saved_exactly_as_it_was(odd, monkeypatch, floor):
+    from corecycler.power import fmax_floor
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: floor)
+    toml_before, side_before = _files(odd)
+    prof = store.load(odd)
+    assert prof.fmax_mhz == 3550 and prof.stapm_w == 132.5 and prof.scalar == 2.5
+    prof.slow_w = 140
+    store.save(odd, prof)
+    toml_after, side_after = _files(odd)
+    toml_before["apu"]["slow_w"] = 140
+    assert toml_after == toml_before
+    assert side_after == side_before  # the clock limit, unknown modes and foreign keys stay
+
+
+def test_a_cleared_fmax_clears_the_clock_limit(odd):
+    prof = store.load(odd)
+    prof.fmax_mhz = None
+    store.save(odd, prof)
+    toml, side = _files(odd)
+    assert "fmax_mhz" not in toml["pbo"] and side["cpu_clock_limit_mhz"] is None
+
+
+def test_a_changed_fmax_with_an_unknown_floor_also_sets_the_clock_limit(odd, monkeypatch):
+    from corecycler.power import fmax_floor
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: None)
+    prof = store.load(odd)
+    prof.fmax_mhz = 3400
+    store.save(odd, prof)
+    toml, side = _files(odd)
+    assert toml["pbo"]["fmax_mhz"] == 3400 and side["cpu_clock_limit_mhz"] == 3400
+    assert store.load(odd).fmax_mhz == 3400
+
+
+def test_a_changed_fmax_with_a_known_floor_is_split(odd, monkeypatch):
+    from corecycler.power import fmax_floor
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 4150)
+    prof = store.load(odd)
+    prof.fmax_mhz = 3400
+    store.save(odd, prof)
+    toml, side = _files(odd)
+    assert toml["pbo"]["fmax_mhz"] == 4150 and side["cpu_clock_limit_mhz"] == 3400
+    prof.fmax_mhz = 4800
+    store.save(odd, prof)
+    toml, side = _files(odd)
+    assert toml["pbo"]["fmax_mhz"] == 4800 and side["cpu_clock_limit_mhz"] is None
+
+
+def test_apply_always_sets_or_clears_the_clock_limit_the_profile_asks_for():
+    prof = wl.WorkloadProfile("f", cpu_result=None, gpu_result=None, fmax_mhz=4800, igpu_set=False)
+    plan = wl.plan_apply(prof, RESULTS, wl.CurrentState(4800, 2900, (45, 45, 55)))
+    assert [s.fmax for s in plan.steps if s.fmax] == [4800]  # SMU already at 4800: the Linux limit still follows

@@ -8,6 +8,8 @@ on the chip alone. The grey "now" labels show what the chip runs right now.
 from __future__ import annotations
 
 import contextlib
+import copy
+import dataclasses
 import logging
 import threading
 from dataclasses import replace
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -132,6 +135,38 @@ class _OptSpin(QSpinBox):
 
     def set_opt(self, v: float | None) -> None:
         self.setValue(self._lo - 1 if v is None else max(self._lo, min(self.maximum(), round(v))))
+
+
+class _OptDoubleSpin(QDoubleSpinBox):
+    """_OptSpin for values the profile file may hold with decimals (watts, scalar)."""
+
+    _has_unset = True
+
+    def __init__(self, lo: float, hi: float, unit: str, decimals: int = 1) -> None:
+        super().__init__()
+        self._lo = float(lo)
+        self.setDecimals(decimals)
+        self.setRange(self._lo - 1, float(hi))
+        self.setSuffix(unit)
+        self.setSpecialValueText(SPIN_NOT_SET)
+        self.setValue(self._lo - 1)
+
+    @property
+    def unset(self) -> bool:
+        return self.value() < self._lo
+
+    def opt(self) -> int | float | None:
+        if self.unset:
+            return None
+        v = self.value()
+        return int(v) if v.is_integer() else v
+
+    def set_opt(self, v: float | None) -> None:
+        self.setValue(self._lo - 1 if v is None else max(self._lo, min(self.maximum(), v)))
+
+
+# Boxes whose values may have decimals in a profile file.
+_DECIMAL_KEYS = frozenset({"stapm", "slow", "fast", "apu_slow", "ppt", "scalar"})
 
 
 def _has_comments(toml: Path) -> bool:
@@ -383,7 +418,7 @@ class ProfilesPanel(QGroupBox):
         main.addRow("Name", self._name)
         for key, _attr, section, cap in _FIELDS:
             label, lo, hi, unit, tip = _SPEC[key]
-            sp = _OptSpin(lo, hi, unit)
+            sp = _OptDoubleSpin(lo, hi, unit) if key in _DECIMAL_KEYS else _OptSpin(lo, hi, unit)
             tip = tip + _EXTRA_TIP.get(key, "") + " Not set leaves the chip's value alone."
             sp.setToolTip(tip)
             sp.setAccessibleDescription(tip)
@@ -653,6 +688,7 @@ class ProfilesPanel(QGroupBox):
 
     def _load_editor(self) -> None:
         e = self._entry()
+        self._loaded = None
         if e is None:
             self._editing = None
             return
@@ -683,8 +719,23 @@ class ProfilesPanel(QGroupBox):
         self._mode.setCurrentIndex(max(self._mode.findData(p.mode), 0))
         self._cores.setCurrentIndex(max(self._cores.findData(p.cores), 0))
         self._os_mode.setCurrentIndex(max(self._os_mode.findData(p.os_power_mode), 0))
+        # What the boxes show right after loading: a box still showing it is
+        # untouched and saves the file's own value (out of range, decimals, ...).
+        self._loaded = (p, self._raw_editor())
 
     def _from_editor(self) -> wl.WorkloadProfile:
+        """The editor's profile; a field the user did not touch keeps the loaded value."""
+        prof = self._raw_editor()
+        loaded = getattr(self, "_loaded", None)
+        if self._editing is None or loaded is None:
+            return prof
+        orig, shown = loaded
+        for f in dataclasses.fields(prof):
+            if f.name != "name" and getattr(prof, f.name) == getattr(shown, f.name):
+                setattr(prof, f.name, copy.deepcopy(getattr(orig, f.name)))
+        return prof
+
+    def _raw_editor(self) -> wl.WorkloadProfile:
         auto = self._igpu_auto.isChecked()
         igpu = None if auto else self._igpu_mhz.opt()
         flat = self._flat.isChecked()

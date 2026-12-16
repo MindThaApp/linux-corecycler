@@ -396,3 +396,49 @@ def test_renaming_by_save_says_when_rules_could_not_follow(panel, tmp_path):
     panel._save()
     assert "Saved Calm" in panel._status.text() and "not updated" in panel._status.text()
     assert path.read_text() == "{broken"
+
+
+ODD = """schema = 1
+
+[apu]
+stapm_w = 132.5
+slow_w = 146
+fast_w = 154
+stapm_time_s = 9999
+power_mode = "turbo"
+
+[pbo]
+ppt_w = 154
+tdc_a = 999
+scalar = 2.5
+fmax_mhz = 4150
+"""
+
+
+def test_untouched_boxes_save_the_file_values_exactly(panel, tmp_path):
+    import json
+    import tomllib
+
+    path = tmp_path / "profiles" / "odd.toml"
+    path.write_text(ODD)
+    side = tmp_path / "profiles" / "odd.zenwatt.json"
+    side.write_text(json.dumps({"schema": 1, "cpu_clock_limit_mhz": 3550, "cores": "weird"}))
+    panel.reload()
+    _select(panel, "odd")
+    assert panel._stapm.value() == 132.5 and panel._spins["scalar"].value() == 2.5  # decimals shown
+    panel._slow.setValue(140)
+    panel._save()
+    data = tomllib.loads(path.read_text())
+    want = tomllib.loads(ODD)
+    want["apu"]["slow_w"] = 140
+    assert data == want
+    assert json.loads(side.read_text()) == {
+        "schema": 1,
+        "cpu_clock_limit_mhz": 3550,
+        "cores": "weird",
+        "os_power_mode": None,
+    }
+    _select(panel, "odd")
+    panel._stapm.setValue(120.5)
+    panel._save()
+    assert tomllib.loads(path.read_text())["apu"]["stapm_w"] == 120.5

@@ -356,10 +356,10 @@ def plan_apply(
 
     # CPU domain
     fmax_step = None
-    if profile.fmax_mhz is not None and (cur.fmax_mhz is None or cur.fmax_mhz != profile.fmax_mhz):
+    if profile.fmax_mhz is not None:  # also when the SMU already matches: the Linux limit follows the profile
         # Below the firmware floor: the SMU takes the floor and a Linux clock
         # limit holds the requested value (corecycler.power.fmax_floor).
-        smu, limit = fmax_floor.split(profile.fmax_mhz, fmax_floor.floor_mhz())
+        smu, limit = fmax_floor.split(round(profile.fmax_mhz), fmax_floor.floor_mhz())
         label = f"Set Fmax to {profile.fmax_mhz} MHz" + (
             f" (firmware floor {smu} MHz plus Linux clock limit {limit} MHz)" if limit else ""
         )
