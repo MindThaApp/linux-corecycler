@@ -621,8 +621,7 @@ class TunerEngine(QObject):
         # Read current CO offsets from SMU if inheriting
         current_offsets: dict[int, int] = {}
         if self._config.inherit_current and self._smu is not None:
-            for core_id in cores:
-                val = self._smu.get_co_offset(core_id)
+            for core_id, val in self._smu.get_co_offsets(cores).items():
                 if val is not None:
                     current_offsets[core_id] = val
             self.log_message.emit(f"Inherited current CO offsets from SMU: {current_offsets}")

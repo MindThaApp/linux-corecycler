@@ -324,7 +324,7 @@ def default_writer() -> Callable[[dict[int, int]], bool]:
         raise CoEffectError("Per-core Curve Optimizer writes are not available on this machine.")
 
     def write(values: dict[int, int]) -> bool:
-        return all([smu.set_co_offset(c, v) for c, v in sorted(values.items())])
+        return not smu.set_co_offsets(dict(sorted(values.items())))
 
     return write
 

@@ -102,6 +102,7 @@ class TestReadBack:
         tab = _tab()
         tab._smu = MagicMock()
         tab._smu.get_co_offset.return_value = None
+        tab._smu.get_co_offsets.side_effect = lambda ids: {c: tab._smu.get_co_offset(c) for c in ids}
         tab._read_all_co()
         assert tab._table.item(0, 2).text() == "ERR"
 

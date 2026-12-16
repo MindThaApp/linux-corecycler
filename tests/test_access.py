@@ -417,6 +417,48 @@ class TestSmu:
         assert run.calls[0] == ["pkexec", HW, "smu", cs.mailbox, hex(cs.set_co_cmd), "5", "0", "0", "0", "0", "0"]
         assert run.calls[1] == ["pkexec", HW, "smn-read", "0x5d218"]
 
+    def test_smu_batch_checks_all_then_sends_under_one_lock(self, tmp_path, capsys):
+        from corecycler.smu.commands import CPUGeneration, get_commands
+
+        ppt = get_commands(CPUGeneration.ZEN3_VERMEER).set_ppt_cmd
+        _sysfs(tmp_path)
+        (tmp_path / "run").mkdir()
+        self._cpu(tmp_path, 12)
+        good = [f"rsmu {ppt:#x} {w * 1000} 0 0 0 0 0" for w in (90, 100, 110)]
+        assert h.cmd_smu_batch("\n".join(good).encode(), tmp_path) == 0
+        rows = capsys.readouterr().out.splitlines()
+        assert [r.split()[1] for r in rows] == ["90000", "100000", "110000"]
+        before = (tmp_path / h.SMU / "smu_args").read_bytes()
+        bad = [*good[:2], f"rsmu {ppt:#x} 5000000 0 0 0 0 0"]
+        with pytest.raises(h.HelperError):
+            h.cmd_smu_batch("\n".join(bad).encode(), tmp_path)
+        assert (tmp_path / h.SMU / "smu_args").read_bytes() == before  # nothing sent
+        with pytest.raises(h.HelperError, match="1-64"):
+            h.cmd_smu_batch("\n".join([good[0]] * 65).encode(), tmp_path)
+
+    def test_driver_reads_and_writes_all_cores_in_batches(self, monkeypatch):
+        from corecycler.smu import driver as drv
+        from corecycler.smu.commands import CPUGeneration, encode_co_arg, get_commands
+
+        monkeypatch.setattr(access, "use_helper", lambda root=None: Path(HW))
+        monkeypatch.setattr(drv.os, "geteuid", lambda: 1000)
+        gen = CPUGeneration.ZEN3_VERMEER
+        smu = drv.RyzenSMU(get_commands(gen))
+
+        def answer(argv):
+            n = len(run.inputs[-1].splitlines())
+            return 0, "".join(f"1 {encode_co_arg(c, -5, gen) & 0xFFFF} 0 0 0 0 0\n" for c in range(n)), ""
+
+        run = Runner({("pkexec", HW, "smu-batch"): answer})
+        with (
+            patch.object(drv.os, "access", return_value=False),
+            patch("corecycler.access.setup.subprocess.run", side_effect=run),
+        ):
+            assert smu.get_all_co_offsets(16) == dict.fromkeys(range(16), -5)
+            assert smu.set_co_offsets(dict.fromkeys(range(16), -5)) == []
+        assert [c[2] for c in run.calls] == ["smu-batch"] * 3  # read; write + read-back
+        assert all(len(i.splitlines()) == 16 for i in run.inputs)
+
     def test_driver_failed_helper_call_fails_closed(self, monkeypatch):
         from corecycler.smu import driver as drv
         from corecycler.smu.commands import CPUGeneration, get_commands

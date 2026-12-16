@@ -30,6 +30,7 @@ from .commands import (
 
 log = logging.getLogger(__name__)
 
+SMU_BATCH_MAX = 64  # commands per helper call (zenwatt-hw smu-batch)
 SYSFS_BASE = Path("/sys/kernel/ryzen_smu_drv")
 
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
@@ -371,6 +372,40 @@ class RyzenSMU:
             return fail
         return SMUResponse(success=(status == 1), args=resp, raw=raw)
 
+    def _send_many(self, reqs: list[tuple[str, int, tuple[int, ...]]]) -> list[SMUResponse]:
+        """Send several SMU commands in order: one ``zenwatt-hw smu-batch`` call
+        per 64 through the helper (one password-free spawn, one lock), else one
+        by one. ``reqs`` holds (mailbox, cmd, args)."""
+        if not self._via_helper():
+            return [
+                self._send_command(c, a) if mb == self.commands.mailbox else self._send_rsmu_command(c, a)
+                for mb, c, a in reqs
+            ]
+        from corecycler.access.setup import run_helper
+
+        fail = SMUResponse(success=False, args=(0,) * 6, raw=b"")
+        out_all: list[SMUResponse] = []
+        for i in range(0, len(reqs), SMU_BATCH_MAX):
+            chunk = reqs[i : i + SMU_BATCH_MAX]
+            lines = []
+            for mb, c, a in chunk:
+                full = (tuple(a) + (0,) * 6)[:6]
+                lines.append(" ".join([mb, f"{c:#x}", *(str(x) for x in full)]))
+            code, out, err = run_helper(["smu-batch"], stdin="\n".join(lines) + "\n")
+            rows = out.splitlines() if code == 0 else []
+            if code != 0 or len(rows) != len(chunk):
+                log.debug("helper SMU batch failed: %s", err.strip())
+                out_all += [fail] * len(chunk)
+                continue
+            for row in rows:
+                try:
+                    nums = [int(x) for x in row.split()]
+                    resp = tuple(nums[1:7])
+                    out_all.append(SMUResponse(success=(nums[0] == 1), args=resp, raw=struct.pack("<6I", *resp)))
+                except (ValueError, IndexError, struct.error):
+                    out_all.append(fail)
+        return out_all
+
     def check_smn_readable(self) -> tuple[bool, str]:
         """Whether the SMN node can be driven at all. Returns (ok, message).
 
@@ -611,6 +646,7 @@ class RyzenSMU:
         ok = True
         with self._smu_lock:
             self._reload_shadow_if_changed()
+            todo: list[tuple[int, int, int]] = []
             for core_id, value in sorted(self._shadow.items()):
                 if value == 0:
                     continue
@@ -620,8 +656,11 @@ class RyzenSMU:
                     ok = False
                     continue
                 ccd, slot = addr
-                arg = encode_co_arg(core_id, value, self.commands.generation, ccd=ccd, slot=slot)
-                resp = self._send_command(self.commands.set_co_cmd, (arg,))
+                todo.append(
+                    (core_id, value, encode_co_arg(core_id, value, self.commands.generation, ccd=ccd, slot=slot))
+                )
+            reqs = [(self.commands.mailbox, self.commands.set_co_cmd, (arg,)) for _, _, arg in todo]
+            for (core_id, value, _), resp in zip(todo, self._send_many(reqs), strict=True):
                 if resp.success:
                     log.debug("Re-applied core %d CO %d", core_id, value)
                 else:
@@ -657,10 +696,7 @@ class RyzenSMU:
         if self._backup is None:
             log.warning("restore_co_offsets called with no backup available")
             return False, []
-        failed: list[int] = []
-        for core_id, value in self._backup.items():
-            if not self.set_co_offset(core_id, value):
-                failed.append(core_id)
+        failed = self.set_co_offsets(self._backup)
         ok = len(failed) == 0
         if ok:
             log.info("Restored CO offsets from backup successfully")
@@ -781,6 +817,15 @@ class RyzenSMU:
             # Read-back is unsupported: report what this app last wrote.
             with self._smu_lock:
                 return self._shadow.get(core_id, 0)
+        arg = self._co_read_arg(core_id, addr)
+        if arg is None:
+            return None
+        resp = self._send_get_co(arg)
+        if not resp.success:
+            return None
+        return decode_co_arg(core_id, resp.args[0], self.commands.generation)
+
+    def _co_read_arg(self, core_id: int, addr: tuple[int | None, int | None]) -> int | None:
         ccd, slot = addr
         arg = encode_co_arg(core_id, 0, self.commands.generation, ccd=ccd, slot=slot)
         if self.commands.get_co_by_slot:
@@ -793,10 +838,78 @@ class RyzenSMU:
                 )
                 return None
             arg >>= 20
-        resp = self._send_get_co(arg)
-        if not resp.success:
-            return None
-        return decode_co_arg(core_id, resp.args[0], self.commands.generation)
+        return arg
+
+    def get_co_offsets(self, core_ids) -> dict[int, int | None]:
+        """Read several cores' CO offsets; one helper call (smu-batch) as a
+        normal user, else one read per core."""
+        core_ids = list(core_ids)
+        if not self.commands.has_co or self._trust_writes or not self._via_helper():
+            return {core_id: self.get_co_offset(core_id) for core_id in core_ids}
+        result: dict[int, int | None] = dict.fromkeys(core_ids)
+        mailbox = self.commands.get_co_mailbox or self.commands.mailbox
+        todo: list[tuple[int, int]] = []
+        for core_id in core_ids:
+            addr = self._co_address(core_id)
+            arg = None if addr is None else self._co_read_arg(core_id, addr)
+            if arg is None:
+                if addr is None:
+                    log.error("CO read refused for core %d: %s", core_id, self._core_map_error or "not addressable")
+                continue
+            todo.append((core_id, arg))
+        resps = self._send_many([(mailbox, self.commands.get_co_cmd, (arg,)) for _, arg in todo])
+        for (core_id, _), resp in zip(todo, resps, strict=True):
+            if resp.success:
+                result[core_id] = decode_co_arg(core_id, resp.args[0], self.commands.generation)
+        return result
+
+    def set_co_offsets(self, values: dict[int, int]) -> list[int]:
+        """Set several cores' CO offsets; returns the core ids that failed.
+
+        As a normal user the writes go in one helper call and the read-back
+        in a second (smu-batch); otherwise each core goes through
+        ``set_co_offset`` with its own guards and verification."""
+        if not values or self.dry_run or not self.commands.has_co or not self._via_helper():
+            return [c for c, v in values.items() if not self.set_co_offset(c, v)]
+        co_min, co_max = self.commands.co_range
+        for core_id, value in values.items():
+            if not co_min <= value <= co_max:
+                raise ValueError(f"CO value {value} out of range [{co_min}, {co_max}] for core {core_id}")
+        failed: list[int] = []
+        todo: list[tuple[int, int, int]] = []
+        for core_id, value in values.items():
+            addr = self._co_address(core_id)
+            if addr is None:
+                log.error("CO write refused for core %d: %s", core_id, self._core_map_error or "not addressable")
+                failed.append(core_id)
+                continue
+            ccd, slot = addr
+            todo.append((core_id, value, encode_co_arg(core_id, value, self.commands.generation, ccd=ccd, slot=slot)))
+        with self._smu_lock:
+            resps = self._send_many([(self.commands.mailbox, self.commands.set_co_cmd, (arg,)) for _, _, arg in todo])
+            written = []
+            for (core_id, value, _), resp in zip(todo, resps, strict=True):
+                if not resp.success:
+                    log.error("SMU rejected CO write for core %d value %d", core_id, value)
+                    failed.append(core_id)
+                elif self._trust_writes:
+                    self._shadow[core_id] = value
+                else:
+                    written.append((core_id, value))
+            if self._trust_writes:
+                self._save_shadow()
+        if written:
+            readback = self.get_co_offsets([c for c, _ in written])
+            for core_id, value in written:
+                if readback.get(core_id) != value:
+                    log.error(
+                        "CO read-back mismatch for core %d: wrote %d, read back %s",
+                        core_id,
+                        value,
+                        readback.get(core_id),
+                    )
+                    failed.append(core_id)
+        return failed
 
     def set_co_offset(self, core_id: int, value: int) -> bool:
         """Set the CO offset for a physical core. Returns True on success.
@@ -961,7 +1074,7 @@ class RyzenSMU:
         CO values are VOLATILE — they reset to zero on reboot.
         """
         core_ids = self._known_core_ids if self._known_core_ids is not None else range(num_cores)
-        return {core_id: self.get_co_offset(core_id) for core_id in core_ids}
+        return self.get_co_offsets(core_ids)
 
     # ------------------------------------------------------------------
     # Boost frequency

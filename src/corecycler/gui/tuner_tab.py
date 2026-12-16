@@ -1402,12 +1402,12 @@ class TunerTab(QWidget):
             return
         offsets: dict[int, int | None] = {}
         if self._smu is not None and self._smu.is_available():
-            for core_id in sorted(rt.proven_offsets(snapshot)):
-                try:
-                    offsets[core_id] = self._smu.get_co_offset(core_id)
-                except Exception as e:
-                    log.warning("Re-test: CO read failed for core %d: %s", core_id, e)
-                    offsets[core_id] = None
+            proven = sorted(rt.proven_offsets(snapshot))
+            try:
+                offsets = self._smu.get_co_offsets(proven)
+            except Exception as e:
+                log.warning("Re-test: CO read failed: %s", e)
+                offsets = dict.fromkeys(proven)
         env, fmax, power = rt.capture_setup(self._topology.model_name)
         self._retest_snapshot = snapshot
         self._retest_setup = (offsets, env, fmax, power)

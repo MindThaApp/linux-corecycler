@@ -389,8 +389,10 @@ class SMUTab(QWidget):
             return
 
         max_retries = 2
-        for core_id, row in self._core_row_map().items():
-            val = self._smu.get_co_offset(core_id)
+        rows = self._core_row_map()
+        first = self._smu.get_co_offsets(rows)  # one batch through the helper
+        for core_id, row in rows.items():
+            val = first.get(core_id)
             # retry individually on failure
             if val is None:
                 for _ in range(max_retries):
@@ -454,11 +456,7 @@ class SMUTab(QWidget):
         self._apply_all_btn.setEnabled(False)
         self._reset_btn.setEnabled(False)
         try:
-            failed = []
-            for core_id, spin in self._spinboxes.items():
-                value = spin.value()
-                if not self._smu.set_co_offset(core_id, value):
-                    failed.append(core_id)
+            failed = self._smu.set_co_offsets({core_id: spin.value() for core_id, spin in self._spinboxes.items()})
 
             if failed:
                 QMessageBox.warning(self, "Error", f"Failed to set CO for cores: {failed}")

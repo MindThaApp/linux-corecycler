@@ -53,6 +53,7 @@ def _smu(values=None):
     smu = MagicMock()
     smu.is_available.return_value = True
     smu.get_co_offset.side_effect = lambda c: (values or PROVEN).get(c)
+    smu.get_co_offsets.side_effect = lambda ids: {c: smu.get_co_offset(c) for c in ids}
     return smu
 
 

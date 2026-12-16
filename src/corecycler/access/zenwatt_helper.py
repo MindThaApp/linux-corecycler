@@ -7,7 +7,8 @@ ROLE line, baked in at install; a copy runs only from its own fixed path and
 only its role's commands (the name it is started as decides nothing):
 
   zenwatt-hw       hardware writes; group zenwatt runs it without a password
-                     perms | smu MAILBOX CMD A0..A5 | smn-read ADDR
+                     perms | smu MAILBOX CMD A0..A5 | smu-batch (lines on stdin)
+                     smn-read ADDR
                      zensmu ARGS... | zensmu-profile-apply [FLAGS] (TOML on stdin)
                      zensmu-capture | power-mode MODE
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
@@ -818,6 +819,7 @@ SMU_TABLE: dict[str, tuple] = {
 SMU_MAILBOX_FILES = {"rsmu": "rsmu_cmd", "mp1": "mp1_smu_cmd"}
 PBO_LIMIT_MIN, PBO_LIMIT_MAX = 1, 2000  # W or A, as the app's own driver checks
 BOOST_MHZ_MIN, BOOST_MHZ_MAX = 400, 8000
+SMU_BATCH_MAX = 64
 SCALAR_MAX = 1000  # 10.0x, encoded as scalar * 100
 FUSE_CCD_SHIFT = 25
 FUSE_CCDS = 16
@@ -1203,15 +1205,18 @@ def _smu_locked(root: Path):
         os.close(fd)
 
 
-def smu_send(root: Path, mailbox: str, cmd: int, args: list[int]) -> tuple[int, tuple[int, ...]]:
+def _smu_send_unlocked(root: Path, mailbox: str, cmd: int, args: list[int]) -> tuple[int, tuple[int, ...]]:
     sysfs = root / SMU
+    (sysfs / "smu_args").write_bytes(struct.pack("<6I", *args))
+    cmd_path = sysfs / SMU_MAILBOX_FILES[mailbox]
+    cmd_path.write_bytes(struct.pack("<I", cmd))
+    status = struct.unpack("<I", cmd_path.read_bytes()[:4])[0]
+    return status, struct.unpack("<6I", (sysfs / "smu_args").read_bytes()[:24])
+
+
+def smu_send(root: Path, mailbox: str, cmd: int, args: list[int]) -> tuple[int, tuple[int, ...]]:
     with _smu_locked(root):
-        (sysfs / "smu_args").write_bytes(struct.pack("<6I", *args))
-        cmd_path = sysfs / SMU_MAILBOX_FILES[mailbox]
-        cmd_path.write_bytes(struct.pack("<I", cmd))
-        status = struct.unpack("<I", cmd_path.read_bytes()[:4])[0]
-        out = struct.unpack("<6I", (sysfs / "smu_args").read_bytes()[:24])
-    return status, out
+        return _smu_send_unlocked(root, mailbox, cmd, args)
 
 
 def smn_read(root: Path, address: int) -> int:
@@ -1222,13 +1227,36 @@ def smn_read(root: Path, address: int) -> int:
 
 
 def cmd_smu(rest: list[str], root: Path) -> int:
-    if len(rest) != 8 or rest[0] not in SMU_MAILBOX_FILES:
-        raise HelperError("usage: smu rsmu|mp1 CMD A0 A1 A2 A3 A4 A5")
-    cmd = parse_number(rest[1])
-    args = [parse_number(a) for a in rest[2:]]
-    validate_smu(cpu_generation(root), rest[0], cmd, args)
-    status, out = smu_send(root, rest[0], cmd, args)
+    mailbox, cmd, args = parse_smu_command(rest)
+    validate_smu(cpu_generation(root), mailbox, cmd, args)
+    status, out = smu_send(root, mailbox, cmd, args)
     print(status, *out)
+    return 0
+
+
+def parse_smu_command(tokens: list[str]) -> tuple[str, int, list[int]]:
+    if len(tokens) != 8 or tokens[0] not in SMU_MAILBOX_FILES:
+        raise HelperError("usage: smu rsmu|mp1 CMD A0 A1 A2 A3 A4 A5")
+    return tokens[0], parse_number(tokens[1]), [parse_number(a) for a in tokens[2:]]
+
+
+def cmd_smu_batch(data: bytes, root: Path) -> int:
+    """Up to SMU_BATCH_MAX commands, one per stdin line, each checked exactly
+    like ``smu``. All are checked before any is sent; then all are sent in
+    order under one lock. Prints ``status a0..a5`` per command."""
+    lines = data.decode("ascii").splitlines()
+    if not lines or len(lines) > SMU_BATCH_MAX:
+        raise HelperError(f"smu-batch takes 1-{SMU_BATCH_MAX} commands")
+    gen = cpu_generation(root)
+    cmds = [parse_smu_command(line.split(" ")) for line in lines]
+    for mailbox, cmd, args in cmds:
+        validate_smu(gen, mailbox, cmd, args)
+    out = []
+    with _smu_locked(root):
+        for mailbox, cmd, args in cmds:
+            status, resp = _smu_send_unlocked(root, mailbox, cmd, args)
+            out.append(" ".join(str(x) for x in (status, *resp)))
+    print("\n".join(out))
     return 0
 
 
@@ -1380,6 +1408,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
     if role == "hw":
         if cmd == "smu":
             return cmd_smu(rest, root)
+        if cmd == "smu-batch" and not rest:
+            return cmd_smu_batch(read_stdin(SMU_BATCH_MAX * 128), root)
         if cmd == "smn-read":
             return cmd_smn_read(rest, root)
         if cmd == "zensmu-capture" and not rest:
