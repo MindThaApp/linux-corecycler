@@ -223,10 +223,10 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._results_tab, "Results")
 
         self._monitor_tab = MonitorTab(topology=self._topology)
-        self._tabs.addTab(self._monitor_tab, "Monitor")
 
         self._hw_monitor_tab = HardwareMonitorTab(topology=self._topology)
-        self._tabs.addTab(self._hw_monitor_tab, "Hardware")
+        self._hw_monitor_tab.add_lead_page(self._monitor_tab, "Test cores")
+        self._tabs.addTab(self._hw_monitor_tab, "Monitor")
 
         self._smu_tab = SMUTab(self._topology)
         self._tabs.addTab(self._smu_tab, "Curve Optimizer")

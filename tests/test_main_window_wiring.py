@@ -144,8 +144,29 @@ class TestWorkerBridge:
 
 
 class TestConstruction:
+    def test_one_monitor_tab_with_three_pages(self, window):
+        names = [window._tabs.tabText(i) for i in range(window._tabs.count())]
+        assert sum("Monitor" in n for n in names) == 1
+        assert "Hardware" not in names
+        hw = window._hw_monitor_tab
+        assert window._tabs.indexOf(hw) == names.index("Monitor")
+        pages = [hw.pages.tabText(i) for i in range(hw.pages.count())]
+        assert pages == ["Test cores", "Power && cores", "All sensors"]
+        assert hw.pages.widget(0) is window._monitor_tab
+
+    def test_sensors_idle_on_test_cores_page(self, window):
+        hw = window._hw_monitor_tab
+        window._tabs.setCurrentWidget(hw)
+        window.show()
+        assert hw.pages.currentWidget() is window._monitor_tab
+        assert not hw.controller.tab_visible
+        hw.pages.setCurrentWidget(hw.panel)
+        assert hw.controller.tab_visible
+        hw.pages.setCurrentWidget(window._monitor_tab)
+        assert not hw.controller.tab_visible
+
     def test_the_window_wires_every_tab(self, window):
-        assert window._tabs.count() == 10
+        assert window._tabs.count() == 9
         assert window._tabs.tabText(window._tabs.indexOf(window._igpu_tab)) == "iGPU Tuning"
         assert window._history_db is not None
         assert window._topology.model_name == "Test 8C X3D"
@@ -180,7 +201,7 @@ class TestConstruction:
 
         win = _build(monkeypatch, tmp_path, db_factory=_boom)
         assert win._history_db is None
-        assert win._tabs.count() == 10
+        assert win._tabs.count() == 9
 
     def test_history_recording_can_be_switched_off(self, monkeypatch, tmp_path, db):
         win = _build(monkeypatch, tmp_path, db=db, settings=_settings(tmp_path, record_history=False))

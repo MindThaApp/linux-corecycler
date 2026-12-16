@@ -298,12 +298,14 @@ class HardwareMonitorTab(QWidget):
         self._rebuilding = False
         self.pages = QTabWidget()
         self.pages.setDocumentMode(True)
+        self._lead_page: QWidget | None = None
         self.panel = PowerPanel(topology)
         self.pages.addTab(self.panel, "Power && cores")
         self._sensors_host = QWidget()
         QVBoxLayout(self._sensors_host).setContentsMargins(0, 0, 0, 0)
         self.view: MonitorView | None = None
         self.pages.addTab(self._sensors_host, "All sensors")
+        self.pages.currentChanged.connect(lambda _i: self._sync_visible())
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.pages)
@@ -315,6 +317,20 @@ class HardwareMonitorTab(QWidget):
             self.controller.set_widget_visible(True)
         elif s.record or s.alerts:
             self.controller.update_activity()
+
+    def add_lead_page(self, page: QWidget, title: str) -> None:
+        """Put a page in front of the sensor pages. While it is showing, the sensor engine counts as hidden."""
+        self._lead_page = page
+        self.pages.insertTab(0, page, title)
+        self.pages.setCurrentIndex(0)
+
+    def _sensors_showing(self) -> bool:
+        return self.isVisible() and self.pages.currentWidget() is not self._lead_page
+
+    def _sync_visible(self) -> None:
+        self.controller.set_tab_visible(self._sensors_showing())
+        if self._sensors_showing() and self.controller.history.latest:
+            self.panel.refresh(self.controller.history.latest)
 
     def _build_view(self) -> None:
         theme.apply(self.palette())
@@ -331,7 +347,7 @@ class HardwareMonitorTab(QWidget):
         self.controller.overlay.restyle()
 
     def _on_snapshot(self, snap: Snapshot) -> None:
-        if self.isVisible():
+        if self._sensors_showing():
             self.panel.refresh(snap)
 
     def _bring_forward(self) -> None:
@@ -344,12 +360,12 @@ class HardwareMonitorTab(QWidget):
             tabs = tabs.parentWidget()
         if tabs is not None:
             tabs.setCurrentWidget(self)
+        if self.pages.currentWidget() is self._lead_page:
+            self.pages.setCurrentWidget(self.panel)
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        self.controller.set_tab_visible(True)
-        if self.controller.history.latest:
-            self.panel.refresh(self.controller.history.latest)
+        self._sync_visible()
 
     def hideEvent(self, e) -> None:
         super().hideEvent(e)
