@@ -1,0 +1,327 @@
+"""Profiles on disk (ZenSMU TOML + sidecar) and the one-time copy of workloads.json."""
+
+from __future__ import annotations
+
+import json
+import tomllib
+from typing import TYPE_CHECKING
+
+import pytest
+
+from corecycler.power import zenwatt_profile
+from corecycler.profiles import store
+from corecycler.profiles import workload as wl
+from corecycler.profiles.results import STOCK_CPU, STOCK_GPU, TuningResult, stock_result
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+CPU = TuningResult("cpu-snap-1", "cpu", "Tuned", {"0": -20, "1": -15}, proven_fmax_mhz=4500)
+GPU = TuningResult("gpu-1", "gpu", "iGPU tune", {"igpu": -10}, proven_igpu_mhz=2400)
+RESULTS = [stock_result("cpu"), CPU, stock_result("gpu"), GPU]
+TARGET = {"codename": "strix-halo", "physical_cores": 16}
+
+# What an owner's workloads.json looks like: older entries lack cores/os_power_mode.
+WORKLOADS = {
+    "seeded": True,
+    "autoswitch": {
+        "enabled": True,
+        "rules": [
+            {"pattern": "Cities2.exe", "profile": "Game CPU-heavy"},
+            {"pattern": "lm-studio|llama-server", "profile": "corecycler"},
+        ],
+        "default": "Quiet",
+    },
+    "profiles": [
+        {
+            "name": "Game CPU-heavy",
+            "cpu_result": "cpu-snap-1",
+            "gpu_result": "gpu-1",
+            "fmax_mhz": 4400,
+            "igpu_max_mhz": 2400,
+            "stapm_w": 120,
+            "slow_w": 120,
+            "fast_w": 120,
+            "mode": None,
+            "flat_power": True,
+        },
+        {
+            "name": "Quiet",
+            "cpu_result": STOCK_CPU,
+            "gpu_result": STOCK_GPU,
+            "fmax_mhz": 3800,
+            "igpu_max_mhz": 1800,
+            "stapm_w": 45,
+            "slow_w": 45,
+            "fast_w": 55,
+            "mode": "power-saving",
+            "flat_power": False,
+            "cores": "one_ccd",
+            "os_power_mode": "power-saver",
+        },
+        {
+            "name": "AI GPU",
+            "cpu_result": STOCK_CPU,
+            "gpu_result": STOCK_GPU,
+            "fmax_mhz": 3500,
+            "igpu_max_mhz": None,
+            "stapm_w": 120,
+            "slow_w": 120,
+            "fast_w": 120,
+            "mode": None,
+            "flat_power": True,
+        },
+        # Same name as the boot profile below: must not overwrite it.
+        {
+            "name": "corecycler",
+            "cpu_result": STOCK_CPU,
+            "gpu_result": STOCK_GPU,
+            "fmax_mhz": 4800,
+            "igpu_max_mhz": None,
+            "stapm_w": 140,
+            "slow_w": 140,
+            "fast_w": 160,
+            "mode": "max-performance",
+            "flat_power": False,
+        },
+    ],
+}
+
+BOOT_TOML = """schema = 1
+
+[target]
+codename = "strix-halo"
+physical_cores = 16
+
+[curve_optimizer]
+igpu = -20
+
+[curve_optimizer.per_core]
+0 = -17
+1 = -17
+
+[pbo]
+ppt_w = 154
+tdc_a = 160
+tctl_c = 95
+scalar = 1
+fmax_mhz = 5150
+
+[apu]
+stapm_w = 132
+slow_w = 146
+fast_w = 154
+apu_slow_w = 120
+"""
+BOOT_SIDECAR = json.dumps({"schema": 1, "cpu_clock_limit_mhz": None, "igpu_max_mhz": 2600, "os_power_mode": None})
+
+
+@pytest.fixture
+def home(tmp_path):
+    """A fake home: the old workloads.json plus one boot profile (TOML + sidecar)."""
+    legacy = tmp_path / "share" / "profiles"
+    legacy.mkdir(parents=True)
+    (legacy / wl.WORKLOADS_NAME).write_text(json.dumps(WORKLOADS, indent=2))
+    pdir = tmp_path / "config" / "zensmu-profiles"
+    pdir.mkdir(parents=True)
+    (pdir / "corecycler.toml").write_text(BOOT_TOML)
+    (pdir / "corecycler.zenwatt.json").write_text(BOOT_SIDECAR)
+    (pdir / "plain.toml").write_text(BOOT_TOML.replace("fmax_mhz = 5150", "fmax_mhz = 4000"))
+    return legacy, pdir
+
+
+def _snapshot(*dirs: Path) -> dict[Path, bytes]:
+    return {p: p.read_bytes() for d in dirs for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+def test_migration_copies_every_profile_once_and_leaves_originals(home):
+    legacy, pdir = home
+    before = _snapshot(legacy, pdir)
+
+    msg = store.migrate(pdir, legacy, RESULTS)
+    assert msg and "Copied 4" in msg
+
+    # Originals byte-identical (workloads.json, the boot TOML and its sidecar).
+    after = _snapshot(legacy, pdir)
+    for path, data in before.items():
+        assert after[path] == data, path
+    names = {e.name for e in store.list_entries(pdir)}
+    assert names == {"Game CPU-heavy", "Quiet", "AI GPU", "corecycler", "corecycler (2)", "plain"}
+
+    game = store.find("Game CPU-heavy", pdir).profile
+    assert (game.cpu_result, game.gpu_result, game.fmax_mhz, game.igpu_max_mhz) == ("cpu-snap-1", "gpu-1", 4400, 2400)
+    assert game.flat_power and game.limits() == (120, 120, 120)
+    quiet = store.find("Quiet", pdir).profile
+    assert (quiet.stapm_w, quiet.slow_w, quiet.fast_w, quiet.mode) == (45, 45, 55, "power-saving")
+    assert (quiet.cores, quiet.os_power_mode, quiet.igpu_max_mhz) == ("one_ccd", "power-saver", 1800)
+    ai = store.find("AI GPU", pdir).profile
+    assert ai.igpu_set and ai.igpu_max_mhz is None  # automatic, not "not set"
+    copied = store.find("corecycler (2)", pdir).profile
+    assert (copied.stapm_w, copied.slow_w, copied.fast_w, copied.mode) == (140, 140, 160, "max-performance")
+
+    # The tuned results' CO values are in the TOML, so the boot profile has them too.
+    data = tomllib.loads((pdir / "Game CPU-heavy.toml").read_text())
+    assert data["curve_optimizer"] == {"per_core": {"0": -20, "1": -15}, "igpu": -10}
+    assert data["target"] == TARGET  # taken from the existing profile
+
+    # The boot profile reads as a profile too, with its own values.
+    boot = store.find("corecycler", pdir).profile
+    assert (boot.fmax_mhz, boot.ppt_w, boot.tdc_a, boot.tctl_c, boot.apu_slow_w) == (5150, 154, 160, 95, 120)
+    assert (boot.igpu_set, boot.igpu_max_mhz, boot.cpu_result, boot.co_per_core, boot.co_igpu) == (
+        True,
+        2600,
+        None,
+        {0: -17, 1: -17},
+        -20,
+    )
+    plain = store.find("plain", pdir).profile
+    assert not plain.igpu_set and plain.cores is None  # no sidecar: leaves those alone
+
+    # Auto-switch rules point at the same profiles (the clashing one under its new name).
+    auto = store.load_autoswitch(pdir)
+    assert auto["enabled"] is True and auto["default"] == "Quiet"
+    assert [r["profile"] for r in auto["rules"]] == ["Game CPU-heavy", "corecycler (2)"]
+
+    # Second start: nothing happens.
+    second = _snapshot(legacy, pdir)
+    assert store.migrate(pdir, legacy, RESULTS) is None
+    assert _snapshot(legacy, pdir) == second
+
+
+def test_migration_resumes_after_an_interrupted_run(home):
+    legacy, pdir = home
+    store.migrate(pdir, legacy, RESULTS)
+    (legacy / store.MARKER_NAME).unlink()  # as if it stopped before the marker
+    (pdir / "Quiet.toml").unlink()  # ... and between Quiet's sidecar and its TOML
+    (pdir / store.AUTOSWITCH_NAME).unlink()
+    assert store.migrate(pdir, legacy, RESULTS) is not None
+    names = [e.name for e in store.list_entries(pdir)]
+    assert sorted(names) == sorted(["Game CPU-heavy", "Quiet", "AI GPU", "corecycler", "corecycler (2)", "plain"])
+    assert store.find("Quiet", pdir).profile.mode == "power-saving"
+
+
+def test_unreadable_workloads_file_is_left_alone_and_retried(tmp_path):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / wl.WORKLOADS_NAME).write_text("{ not json")
+    pdir = tmp_path / "p"
+    assert "not copied" in store.migrate(pdir, legacy, RESULTS)
+    assert (legacy / wl.WORKLOADS_NAME).read_text() == "{ not json"
+    assert not (legacy / store.MARKER_NAME).exists()
+
+
+def test_fresh_install_gets_the_presets(tmp_path):
+    pdir = tmp_path / "p"
+    store.migrate(pdir, tmp_path / "legacy", RESULTS, TARGET)
+    assert [p.name for p in store.list_profiles(pdir)] == sorted(p.name for p in wl.seed_profiles())
+    assert not (tmp_path / "legacy" / wl.WORKLOADS_NAME).exists()
+
+
+def test_round_trip_keeps_every_field_and_unedited_parts(tmp_path):
+    pdir = tmp_path
+    (pdir / "x.toml").write_text(BOOT_TOML + "\n[curve_shaper]\nall = -3\n")
+    prof = wl.WorkloadProfile(
+        "x",
+        cpu_result=None,
+        gpu_result=None,
+        fmax_mhz=4600,
+        igpu_max_mhz=None,
+        igpu_set=False,
+        stapm_w=90,
+        slow_w=95,
+        fast_w=100,
+        mode="max-performance",
+        cores=None,
+        os_power_mode="balanced",
+        stapm_time_s=300,
+        slow_time_s=30,
+        apu_slow_w=80,
+        tdc_soc_a=60,
+        edc_soc_a=80,
+        apu_skin_c=50,
+        dgpu_skin_c=55,
+        ppt_w=100,
+        tdc_a=150,
+        edc_a=200,
+        tctl_c=90,
+        scalar=2,
+        co_per_core={0: -17, 1: -17},
+        co_igpu=-20,
+    )
+    path = store.save(pdir / "x.toml", prof, RESULTS, TARGET)
+    back = store.load(path)
+    assert back == prof
+    data = tomllib.loads(path.read_text())
+    assert data["curve_shaper"] == {"all": -3} and data["target"] == TARGET
+    assert data["apu"]["power_mode"] == "max-performance"
+    side = json.loads(zenwatt_profile.sidecar_path(path).read_text())
+    assert "igpu_max_mhz" not in side  # not set: the boot path treats it as automatic
+
+
+def test_unset_fields_leave_the_file_without_them(tmp_path):
+    prof = wl.WorkloadProfile(
+        "bare",
+        cpu_result=None,
+        gpu_result=None,
+        fmax_mhz=None,
+        stapm_w=None,
+        slow_w=None,
+        fast_w=None,
+        cores=None,
+        igpu_set=False,
+    )
+    path = store.create(tmp_path, prof, RESULTS, TARGET)
+    data = tomllib.loads(path.read_text())
+    assert set(data) == {"schema", "target"}
+    assert store.load(path) == prof
+    plan = wl.plan_apply(prof, RESULTS)
+    assert plan.steps == ()  # nothing set: nothing touched
+
+
+def test_ppt_and_fast_must_agree(tmp_path):
+    with pytest.raises(ValueError, match="same limit"):
+        store.create(tmp_path, wl.WorkloadProfile("p", ppt_w=100, fast_w=90), RESULTS, TARGET)
+    path = store.create(tmp_path, wl.WorkloadProfile("q", ppt_w=100, fast_w=None), RESULTS, TARGET)
+    assert tomllib.loads(path.read_text())["apu"]["fast_w"] == 100
+
+
+def test_fmax_below_floor_goes_to_the_sidecar(tmp_path, monkeypatch):
+    from corecycler.power import fmax_floor
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 3000)
+    path = store.create(tmp_path, wl.WorkloadProfile("low", fmax_mhz=2500), RESULTS, TARGET)
+    assert tomllib.loads(path.read_text())["pbo"]["fmax_mhz"] == 3000
+    assert zenwatt_profile.load_sidecar(path)[0].cpu_clock_limit_mhz == 2500
+    assert store.load(path).fmax_mhz == 2500
+
+
+def test_create_never_overwrites_and_rename_follows_rules(tmp_path):
+    first = store.create(tmp_path, wl.WorkloadProfile("a"), RESULTS, TARGET)
+    second = store.create(tmp_path, wl.WorkloadProfile("a", fmax_mhz=4000), RESULTS, TARGET)
+    assert second.name == "a (2).toml" and store.load(first).fmax_mhz == 4800
+    store.save_autoswitch({"enabled": False, "rules": [{"pattern": "x", "profile": "a"}], "default": "a"}, tmp_path)
+    moved = store.save(first, wl.WorkloadProfile("b", fmax_mhz=4100), RESULTS, TARGET)
+    assert moved.name == "b.toml" and not first.exists() and store.load(moved).fmax_mhz == 4100
+    auto = store.load_autoswitch(tmp_path)
+    assert auto["default"] == "b" and auto["rules"][0]["profile"] == "b"
+    with pytest.raises(ValueError, match="already exists"):
+        store.save(moved, wl.WorkloadProfile("a (2)"), RESULTS, TARGET)
+
+
+def test_profile_with_file_co_applies_it_and_extra_settings():
+    prof = wl.WorkloadProfile(
+        "f", cpu_result=None, gpu_result=None, co_all=-10, co_igpu=-5, tdc_soc_a=60, tdc_a=150, igpu_set=False
+    )
+    plan = wl.plan_apply(prof, RESULTS, wl.CurrentState(4800, 2900, (45, 45, 55)))
+    argvs = [s.argv for s in plan.steps if s.argv]
+    assert ("co", "set", "--all", "-10") in argvs
+    assert ("co", "set", "--igpu", "-5") in argvs
+    assert ("apu", "set", "--tdc-soc", "60") in argvs
+    assert ("pbo", "set", "--tdc", "150") in argvs
+    assert not [s for s in plan.steps if s.igpu]
+
+
+def test_extra_apu_settings_keep_zensmu_soft_limits():
+    assert wl._extreme(("apu", "set", "--stapm", "140"), False)
+    assert not wl._extreme(("apu", "set", "--tdc-soc", "300"), False)
+    assert wl._extreme(("apu", "set", "--tdc-soc", "300"), True)

@@ -121,10 +121,10 @@ def prof(**kw):
 def test_old_json_loads_as_all(tmp_path):
     old = {"name": "Old", "fmax_mhz": 4000}
     (tmp_path / wl.WORKLOADS_NAME).write_text(json.dumps({"seeded": True, "profiles": [old]}))
-    assert wl.get_profile("Old", tmp_path).cores == "all"
+    assert wl.read_legacy(tmp_path)[0][0].cores == "all"
     bad = {"name": "Bad", "cores": "banana"}
     (tmp_path / wl.WORKLOADS_NAME).write_text(json.dumps({"seeded": True, "profiles": [bad]}))
-    assert wl.get_profile("Bad", tmp_path).cores == "all"
+    assert wl.read_legacy(tmp_path)[0][0].cores == "all"
 
 
 def test_plan_contains_cores_step(sysfs):

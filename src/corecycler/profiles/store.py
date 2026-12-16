@@ -1,0 +1,554 @@
+"""Profiles on disk: one ZenSMU TOML plus ``<name>.zenwatt.json`` per profile.
+
+The TOML holds what ZenSMU's profile format can express (APU limits, time
+constants, SoC currents, skin temps, firmware mode, PBO limits, Fmax and the
+Curve Optimizer values), so "Use at boot" can hand it to ZenSMU unchanged.
+The sidecar (corecycler.power.zenwatt_profile) holds the rest: the Linux CPU
+clock limit, the iGPU clock, the OS power mode, the chosen tuning results,
+flat power and cores. A setting missing from both is "not set by this
+profile". Parts of a TOML this app does not edit (Curve Shaper, target, ...)
+are kept as they are when a profile is saved.
+
+New profiles are created exclusively under a unique name, never over an
+existing file. Saving a profile replaces only that profile's own two files.
+
+``migrate`` copies the profiles of the old ``workloads.json`` into this
+format once. It only ever creates new files; the old file stays untouched.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import logging
+import os
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user, user_home
+from corecycler.power import cpu_online, fmax_floor, os_power_mode, zenwatt_profile
+from corecycler.power.zensmu import APU_MODES, dump_toml, unique_path
+from corecycler.profiles import workload as wl
+from corecycler.profiles.results import TuningResult, find_result, profiles_dir
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+log = logging.getLogger(__name__)
+
+AUTOSWITCH_NAME = "autoswitch.json"
+MARKER_NAME = "workloads.migrated.json"
+MAX_FILE_BYTES = 64 << 10
+
+# Profile field -> [apu] key in the ZenSMU TOML.
+TOML_APU = (
+    ("stapm_time_s", "stapm_time_s"),
+    ("slow_time_s", "slow_time_s"),
+    ("apu_slow_w", "apu_slow_w"),
+    ("tdc_soc_a", "tdc_soc_a"),
+    ("edc_soc_a", "edc_soc_a"),
+    ("apu_skin_c", "apu_skin_temp_c"),
+    ("dgpu_skin_c", "dgpu_skin_temp_c"),
+)
+# Profile field -> [pbo] key (PPT and Fmax are handled on their own).
+TOML_PBO = (("tdc_a", "tdc_a"), ("edc_a", "edc_a"), ("tctl_c", "tctl_c"), ("scalar", "scalar"))
+
+
+def default_dir() -> Path:
+    return user_home() / ".config" / "corecycler" / "zensmu-profiles"
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One profile file: its profile, or why it cannot be read."""
+
+    name: str
+    path: Path
+    profile: wl.WorkloadProfile | None
+    error: str | None = None
+    migrated_from: str | None = None
+
+
+# --- reading ----------------------------------------------------------------------
+
+
+def _read_text(path: Path) -> str:
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError(f"{path.name} is too large")
+    return path.read_text(encoding="utf-8")
+
+
+def _num(v: object) -> int | None:
+    if isinstance(v, bool) or not isinstance(v, int | float):
+        return None
+    return round(v)
+
+
+def _raw_sidecar(toml: Path) -> dict | None:
+    """The sidecar as a dict (None when there is none); ValueError when bad."""
+    side = zenwatt_profile.sidecar_path(toml)
+    if not side.exists():
+        return None
+    try:
+        text = _read_text(side)
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"{side.name}: {e}") from None
+    try:
+        zenwatt_profile.parse_sidecar(text)  # the checks the boot path relies on
+    except ValueError as e:
+        raise ValueError(f"{side.name}: {e}") from None
+    return json.loads(text)
+
+
+def from_files(name: str, data: dict, side: dict | None) -> wl.WorkloadProfile:
+    """The profile a TOML (as a dict) and its sidecar (or None) describe."""
+    apu = data.get("apu") if isinstance(data.get("apu"), dict) else {}
+    pbo = data.get("pbo") if isinstance(data.get("pbo"), dict) else {}
+    co = data.get("curve_optimizer") if isinstance(data.get("curve_optimizer"), dict) else {}
+    side = side or {}
+    limit = _num(side.get("cpu_clock_limit_mhz"))
+    fmax = limit if limit is not None else _num(pbo.get("fmax_mhz"))
+    mode = apu.get("power_mode") if apu.get("power_mode") in APU_MODES else None
+    os_mode = side.get("os_power_mode") if side.get("os_power_mode") in os_power_mode.MODES else None
+    cores = side.get("cores") if side.get("cores") in cpu_online.MODES else None
+    per_core_raw = co.get("per_core") if isinstance(co.get("per_core"), dict) else {}
+    per_core = {int(k): v for k, v in ((k, _num(v)) for k, v in per_core_raw.items()) if str(k).isdigit()}
+    per_core = {k: v for k, v in per_core.items() if v is not None}
+
+    def result(key: str) -> str | None:
+        v = side.get(key)
+        return v if isinstance(v, str) and v else None
+
+    prof = wl.WorkloadProfile(
+        name,
+        cpu_result=result("cpu_result"),
+        gpu_result=result("gpu_result"),
+        fmax_mhz=fmax,
+        igpu_max_mhz=_num(side.get("igpu_max_mhz")),
+        stapm_w=_num(apu.get("stapm_w")),
+        slow_w=_num(apu.get("slow_w")),
+        fast_w=_num(apu.get("fast_w")),
+        mode=mode,
+        flat_power=side.get("flat_power") is True,
+        cores=cores,
+        os_power_mode=os_mode,
+        igpu_set="igpu_max_mhz" in side,
+        ppt_w=_num(pbo.get("ppt_w")),
+        co_all=_num(co.get("all")),
+        co_per_core=per_core or None,
+        co_igpu=_num(co.get("igpu")),
+    )
+    for attr, key in TOML_APU:
+        setattr(prof, attr, _num(apu.get(key)))
+    for attr, key in TOML_PBO:
+        setattr(prof, attr, _num(pbo.get(key)))
+    return prof
+
+
+def load(toml: Path) -> wl.WorkloadProfile:
+    """Read one profile; raises ValueError (or OSError) with a readable reason."""
+    try:
+        data = tomllib.loads(_read_text(toml))
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{toml.name}: {e}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"{toml.name} is not valid TOML ({e})") from None
+    return from_files(toml.stem, data, _raw_sidecar(toml))
+
+
+def list_entries(directory: Path | None = None) -> list[Entry]:
+    """Every ``*.toml`` in the folder, sorted by name; unreadable ones carry an error."""
+    directory = directory or default_dir()
+    try:
+        paths = [p for p in directory.glob("*.toml") if not p.name.startswith(".") and p.is_file()]
+    except OSError:
+        return []
+    out = []
+    for path in sorted(paths, key=lambda p: p.stem.casefold()):
+        try:
+            prof = load(path)
+            side = _raw_sidecar(path) or {}
+            src = side.get("migrated_from") if isinstance(side.get("migrated_from"), str) else None
+            out.append(Entry(path.stem, path, prof, None, src))
+        except (OSError, ValueError) as e:
+            out.append(Entry(path.stem, path, None, str(e)))
+    return out
+
+
+def list_profiles(directory: Path | None = None) -> list[wl.WorkloadProfile]:
+    return [e.profile for e in list_entries(directory) if e.profile is not None]
+
+
+def find(name: str, directory: Path | None = None) -> Entry | None:
+    return next((e for e in list_entries(directory) if e.name == name), None)
+
+
+def target_from(directory: Path | None = None, codename: str = "") -> dict | None:
+    """The ``[target]`` a new profile file gets: from another profile in the
+    folder, else from ZenSMU's codename, else None (unknown; never guessed)."""
+    directory = directory or default_dir()
+    with contextlib.suppress(OSError):
+        for path in sorted(directory.glob("*.toml")):
+            try:
+                target = tomllib.loads(_read_text(path)).get("target")
+            except (OSError, ValueError):
+                continue
+            if isinstance(target, dict) and isinstance(target.get("codename"), str):
+                return dict(target)
+    return {"codename": codename} if codename else None
+
+
+# --- writing ----------------------------------------------------------------------
+
+
+def _co_from_results(data: dict, prof: wl.WorkloadProfile, results: list[TuningResult]) -> None:
+    """Write the chosen results' Curve Optimizer values into the TOML, so the
+    boot profile applies them too. Without a result the file's own values stay."""
+    co = data.get("curve_optimizer") if isinstance(data.get("curve_optimizer"), dict) else {}
+    cpu = find_result(results, prof.cpu_result) if prof.cpu_result else None
+    if cpu is not None:
+        offsets = {k: int(v) for k, v in cpu.offsets.items() if str(k).isdigit()}
+        co.pop("all", None)
+        co.pop("per_core", None)
+        if cpu.stock or not offsets:
+            co["all"] = 0
+        else:
+            co["per_core"] = {k: offsets[k] for k in sorted(offsets, key=int)}
+    gpu = find_result(results, prof.gpu_result) if prof.gpu_result else None
+    if gpu is not None:
+        co["igpu"] = 0 if gpu.stock else int(gpu.offsets.get("igpu", 0))
+    if co:
+        data["curve_optimizer"] = co
+    else:
+        data.pop("curve_optimizer", None)
+
+
+def _put(table: dict, key: str, value: object) -> None:
+    if value is None:
+        table.pop(key, None)
+    else:
+        table[key] = value
+
+
+def to_files(
+    prof: wl.WorkloadProfile,
+    base_toml: dict | None = None,
+    base_side: dict | None = None,
+    results: Iterable[TuningResult] = (),
+    target: dict | None = None,
+) -> tuple[str, str]:
+    """(TOML text, sidecar text) for a profile. ``base_toml``/``base_side`` are
+    the profile's current files: parts this app does not edit are kept.
+    Raises ValueError when the values cannot be stored."""
+    data = copy.deepcopy(base_toml) if base_toml else {}
+    data.setdefault("schema", 1)
+    if not isinstance(data.get("target"), dict) and target:
+        data["target"] = dict(target)
+    apu = dict(data["apu"]) if isinstance(data.get("apu"), dict) else {}
+    pbo = dict(data["pbo"]) if isinstance(data.get("pbo"), dict) else {}
+    stapm, slow, fast = prof.limits()
+    if prof.ppt_w is not None and fast is not None and prof.ppt_w != fast:
+        raise ValueError(
+            f"PPT ({prof.ppt_w} W) and Fast PPT ({fast} W) are the same limit on this chip; "
+            "set one of them or give both the same value"
+        )
+    if fast is None:
+        fast = prof.ppt_w
+    _put(apu, "stapm_w", stapm)
+    _put(apu, "slow_w", slow)
+    _put(apu, "fast_w", fast)
+    _put(apu, "power_mode", prof.mode)
+    for attr, key in TOML_APU:
+        _put(apu, key, getattr(prof, attr))
+    # ZenSMU requires pbo.ppt_w and apu.fast_w to agree on an APU (checked above).
+    _put(pbo, "ppt_w", prof.ppt_w)
+    for attr, key in TOML_PBO:
+        _put(pbo, key, getattr(prof, attr))
+    limit = None
+    if prof.fmax_mhz is None:
+        pbo.pop("fmax_mhz", None)
+    else:
+        smu, limit = fmax_floor.split(int(prof.fmax_mhz), fmax_floor.floor_mhz())
+        pbo["fmax_mhz"] = smu
+    for key, table in (("apu", apu), ("pbo", pbo)):
+        if table:
+            data[key] = table
+        else:
+            data.pop(key, None)
+    if prof.cpu_result is None and prof.gpu_result is None:
+        co = data.get("curve_optimizer") if isinstance(data.get("curve_optimizer"), dict) else {}
+        if prof.co_per_core:
+            co.pop("all", None)
+            co["per_core"] = {str(k): int(v) for k, v in sorted(prof.co_per_core.items())}
+        if co:
+            data["curve_optimizer"] = co
+    else:
+        _co_from_results(data, prof, list(results))
+
+    side = {k: v for k, v in (base_side or {}).items() if k not in _SIDE_KEYS}
+    side.update({"schema": zenwatt_profile.SCHEMA, "cpu_clock_limit_mhz": limit, "os_power_mode": prof.os_power_mode})
+    if prof.igpu_set:
+        side["igpu_max_mhz"] = prof.igpu_max_mhz
+    for key, value in (
+        ("cpu_result", prof.cpu_result),
+        ("gpu_result", prof.gpu_result),
+        ("cores", prof.cores),
+    ):
+        if value is not None:
+            side[key] = value
+    if prof.flat_power:
+        side["flat_power"] = True
+    side_text = json.dumps(side, indent=2) + "\n"
+    zenwatt_profile.parse_sidecar(side_text)  # what the boot path reads must stay valid
+    return dump_toml(data), side_text
+
+
+# Sidecar keys this module writes; any other key in an existing sidecar is kept.
+_SIDE_KEYS = frozenset(
+    {
+        "schema",
+        "cpu_clock_limit_mhz",
+        "igpu_max_mhz",
+        "os_power_mode",
+        "cpu_result",
+        "gpu_result",
+        "cores",
+        "flat_power",
+    }
+)
+
+
+def _check_name(name: str) -> str | None:
+    return zenwatt_profile._check_name(name)
+
+
+def _safe_name(name: str) -> str:
+    """A file name for an old profile name ('/' and a leading '.' are not allowed)."""
+    clean = " ".join(name.replace("/", "-").replace("\x00", "").split()).lstrip(".").strip()
+    return clean[:120] or "profile"
+
+
+def _create_exclusive(path: Path, text: str) -> None:
+    with open(path, "x", encoding="utf-8") as f:  # "x": never overwrite
+        f.write(text)
+    fix_sudo_ownership(path)  # only the file just created
+
+
+def create(
+    directory: Path | None,
+    prof: wl.WorkloadProfile,
+    results: Iterable[TuningResult] = (),
+    target: dict | None = None,
+    extra: dict | None = None,
+) -> Path:
+    """Write a new profile under a unique name ("name (2)" on a clash).
+    Sidecar first, so a TOML never shows up without its settings. Raises
+    ValueError for bad values or a bad name, OSError when it cannot write."""
+    directory = directory or default_dir()
+    err = _check_name(prof.name)
+    if err:
+        raise ValueError(err)
+    toml_text, side_text = to_files(prof, None, extra, results, target)
+    mkdir_for_user(directory)
+    dest = unique_path(directory, prof.name.strip())
+    side = zenwatt_profile.sidecar_path(dest)
+    _create_exclusive(side, side_text)
+    _create_exclusive(dest, toml_text)
+    return dest
+
+
+def _replace(path: Path, text: str) -> None:
+    """Swap a profile's own file for new content: a new temp file beside it,
+    renamed over it, so the file is never half written."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".saving")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        fix_sudo_ownership(tmp)  # the temp file just created
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # only the temp file made above
+        raise
+
+
+def save(
+    toml: Path,
+    prof: wl.WorkloadProfile,
+    results: Iterable[TuningResult] = (),
+    target: dict | None = None,
+    boot_source: Path | str | None = None,
+) -> Path:
+    """Store ``prof`` into the profile at ``toml`` (the user's Save). A new
+    name renames both files first (refused for an existing name or the boot
+    profile). Only this profile's TOML and sidecar are replaced."""
+    try:
+        base = tomllib.loads(_read_text(toml))
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"{toml.name} is not valid TOML ({e}); not saving over it") from None
+    base_side = _raw_sidecar(toml)
+    toml_text, side_text = to_files(prof, base, base_side, results, target)
+    new = prof.name.strip()
+    if new != toml.stem:
+        ok, msg, moved = zenwatt_profile.rename(toml, new, boot_source)
+        if not ok or moved is None:
+            raise ValueError(msg)
+        rename_references(toml.parent, toml.stem, moved.stem)
+        toml = moved
+    side = zenwatt_profile.sidecar_path(toml)
+    if side.exists():
+        _replace(side, side_text)
+    else:
+        _create_exclusive(side, side_text)
+    _replace(toml, toml_text)
+    return toml
+
+
+# --- auto-switch settings ---------------------------------------------------------
+
+
+def _autoswitch_path(directory: Path | None) -> Path:
+    return (directory or default_dir()) / AUTOSWITCH_NAME
+
+
+def load_autoswitch(directory: Path | None = None) -> dict:
+    try:
+        data = json.loads(_read_text(_autoswitch_path(directory)))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        return wl.default_autoswitch()
+    rules = [r for r in data.get("rules") or [] if isinstance(r, dict)]
+    default = data.get("default") if isinstance(data.get("default"), str) else None
+    return {"enabled": data.get("enabled") is True, "rules": rules, "default": default}
+
+
+def save_autoswitch(data: dict, directory: Path | None = None) -> None:
+    path = _autoswitch_path(directory)
+    mkdir_for_user(path.parent)
+    keep = {"enabled": bool(data.get("enabled")), "rules": data.get("rules") or [], "default": data.get("default")}
+    if path.exists():
+        _replace(path, json.dumps(keep, indent=2) + "\n")
+    else:
+        _create_exclusive(path, json.dumps(keep, indent=2) + "\n")
+
+
+def rename_references(directory: Path | None, old: str, new: str) -> None:
+    """Auto-switch rules and the default follow a renamed profile."""
+    path = _autoswitch_path(directory)
+    if not path.exists():
+        return
+    auto = load_autoswitch(directory)
+    changed = False
+    for r in auto["rules"]:
+        if r.get("profile") == old:
+            r["profile"] = new
+            changed = True
+    if auto.get("default") == old:
+        auto["default"] = new
+        changed = True
+    if changed:
+        save_autoswitch(auto, directory)
+
+
+# --- one-time copy of the old workload profiles -------------------------------------
+
+
+def migrate(
+    directory: Path | None = None,
+    legacy_base: Path | None = None,
+    results: Iterable[TuningResult] | None = None,
+    target: dict | None = None,
+) -> str | None:
+    """Copy every profile of the old ``workloads.json`` (or, on a fresh
+    install, the preset profiles) into profile files, once.
+
+    Only new files are created (unique names, exclusive create); workloads.json
+    and every existing profile file stay byte for byte as they are. Each copy
+    records the name it came from, so a run cut short continues where it
+    stopped and never copies a profile twice. The marker file beside
+    workloads.json is written last. Returns a message when something was
+    copied or the old file could not be read, else None.
+    """
+    legacy = legacy_base or profiles_dir()
+    marker = legacy / MARKER_NAME
+    if marker.exists():
+        return None
+    directory = directory or default_dir()
+    try:
+        old = wl.read_legacy(legacy)
+    except ValueError as e:
+        log.warning("old workload profiles not copied: %s", e)
+        return f"Old workload profiles not copied: {e}"
+    source = "presets" if old is None else str(legacy / wl.WORKLOADS_NAME)
+    profiles, auto = old if old is not None else (wl.seed_profiles(), wl.default_autoswitch())
+    if results is None:
+        try:
+            from corecycler.profiles.results import list_results
+
+            results = list_results(base=legacy_base)
+        except Exception as e:  # CO values then come from the results at apply time only
+            log.info("tuning results not readable for the profile copy: %s", e)
+            results = []
+    results = list(results)
+    target = target or target_from(directory)
+    mkdir_for_user(directory)
+    done: dict[str, str] = {}
+    strays: dict[str, Path] = {}
+    for e in list_entries(directory):
+        if e.migrated_from:
+            done.setdefault(e.migrated_from, e.name)
+    with contextlib.suppress(OSError):
+        for side in directory.glob("*" + zenwatt_profile.SIDECAR_SUFFIX):
+            toml = side.with_name(side.name[: -len(zenwatt_profile.SIDECAR_SUFFIX)] + ".toml")
+            if toml.exists():
+                continue
+            try:
+                src = json.loads(_read_text(side)).get("migrated_from")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(src, str):
+                strays.setdefault(src, toml)
+    copied = 0
+    for prof in profiles:
+        if prof.name in done:
+            continue
+        try:
+            if prof.name in strays:
+                # The run before stopped between the sidecar and the TOML: finish it.
+                toml_text, _side = to_files(prof, None, {"migrated_from": prof.name}, results, target)
+                _create_exclusive(strays[prof.name], toml_text)
+                done[prof.name] = strays[prof.name].stem
+            else:
+                copy_ = copy.copy(prof)
+                copy_.name = _safe_name(prof.name)
+                path = create(directory, copy_, results, target, {"migrated_from": prof.name})
+                done[prof.name] = path.stem
+            copied += 1
+        except (OSError, ValueError) as e:
+            log.warning("profile %r not copied: %s", prof.name, e)
+            return f"Old workload profiles not fully copied ({prof.name}: {e}); retried at the next start"
+
+    def renamed(name: object) -> object:
+        return done.get(name, name) if isinstance(name, str) else name
+
+    auto_path = _autoswitch_path(directory)
+    if not auto_path.exists():
+        rules = [{**r, "profile": renamed(r.get("profile"))} for r in auto.get("rules", []) if isinstance(r, dict)]
+        keep = {"enabled": auto.get("enabled") is True, "rules": rules, "default": renamed(auto.get("default"))}
+        with contextlib.suppress(FileExistsError):
+            _create_exclusive(auto_path, json.dumps(keep, indent=2) + "\n")
+    try:
+        mkdir_for_user(legacy)
+        with contextlib.suppress(FileExistsError):
+            _create_exclusive(marker, json.dumps({"from": source, "to": str(directory), "names": done}, indent=2))
+    except OSError as e:
+        log.warning("profile copy marker not written: %s", e)
+    if copied:
+        log.info("copied %d workload profiles from %s to %s", copied, source, directory)
+        return f"Copied {copied} profiles into {directory}"
+    return None

@@ -358,6 +358,7 @@ class ZenInfo:
     co_min: int = DEFAULT_CO_BOUNDS[0]
     co_max: int = DEFAULT_CO_BOUNDS[1]
     co_soft_min: int | None = None
+    codename: str = ""  # the [target] codename a profile file needs, "" when unknown
 
 
 def parse_info(text: str) -> ZenInfo:
@@ -375,6 +376,7 @@ def parse_info(text: str) -> ZenInfo:
         co_min=bounds.get("min", DEFAULT_CO_BOUNDS[0]),
         co_max=bounds.get("max", DEFAULT_CO_BOUNDS[1]),
         co_soft_min=bounds.get("soft_min"),
+        codename=data["codename"] if isinstance(data.get("codename"), str) else "",
     )
 
 
