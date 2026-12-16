@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -101,8 +102,41 @@ def read_chips(roots: Roots) -> list[HwmonChip]:
         if chip_id in seen_ids:           # same driver twice on one device (rare)
             chip_id = f"{chip_id}#{entry}"
         seen_ids.add(chip_id)
-        chips.append(HwmonChip(name, chip_id, device, _read_groups(path, chip_id)))
+        chips.append(HwmonChip(name, chip_id, device, _read_groups_guarded(path, chip_id)))
     return chips
+
+
+# A sensor read can block in the kernel (an NVMe drive that stops answering its
+# temperature query, for one). Read each chip on a short-lived thread: a chip
+# that does not answer in time is skipped and retried later, so one stuck
+# sensor never freezes the whole monitor.
+READ_TIMEOUT_S = 1.0
+STUCK_RETRY_S = 300.0
+_inflight: dict[str, threading.Thread] = {}
+_stuck_until: dict[str, float] = {}
+
+
+def _read_groups_guarded(path: str, chip_id: str) -> list[Group]:
+    now = time.monotonic()
+    if _stuck_until.get(path, 0.0) > now:
+        return []
+    busy = _inflight.get(path)
+    if busy is not None and busy.is_alive():   # the last read of this chip still hangs
+        _stuck_until[path] = now + STUCK_RETRY_S
+        return []
+    result: list[list[Group]] = []
+    worker = threading.Thread(
+        target=lambda: result.append(_read_groups(path, chip_id)), name=f"hwmon-read:{chip_id}", daemon=True
+    )
+    _inflight[path] = worker
+    worker.start()
+    worker.join(READ_TIMEOUT_S)
+    if worker.is_alive():
+        _stuck_until[path] = now + STUCK_RETRY_S
+        return []
+    _inflight.pop(path, None)
+    _stuck_until.pop(path, None)
+    return result[0] if result else []
 
 
 def _read_groups(path: str, chip_id: str) -> list[Group]:
