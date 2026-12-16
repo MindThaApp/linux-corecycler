@@ -666,6 +666,9 @@ class TestVerdictRouter:
 
     def test_a_pass_with_excess_clock_stretch_is_recorded_as_a_failure(self, engine, monkeypatch):
         engine._config.stretch_threshold_pct = 3.0
+        cs = engine._core_states[0]
+        # The core's stock reference for this workload is low: the excess is real.
+        tp.save_stretch_reference(engine._db, engine._session_id, 0, engine._stretch_workload(cs), 1.0, True)
         advanced = []
         monkeypatch.setattr(engine, "_advance_core", lambda cid, ok: advanced.append(ok))
         engine._on_test_finished(0, True, "", "", 1.0, 9.5)
@@ -1642,3 +1645,188 @@ class TestRetreatBelowStart:
         engine, cs = _retreat_engine(db, tmp_path, monkeypatch, 0)
         engine._advance_core(0, False)
         assert engine._consecutive_start_failures == 1
+
+
+class TestStretchJudgedAgainstStock:
+    """Clock stretch is measured against the nominal clock, so a core that runs
+    below nominal under a heavy workload at ANY offset must be judged against
+    its own stock (CO 0) behaviour for that workload, not the raw threshold."""
+
+    def _hardening(self, engine, offset=-25, baseline=-20):
+        for c in engine._core_states.values():
+            c.in_test = False
+        cs = engine._core_states[0]
+        cs.phase = TunerPhase.HARDENING_T1
+        cs.hardening_tier_index = 0
+        cs.current_offset = offset
+        cs.best_offset = offset
+        cs.baseline_offset = baseline
+        tp.save_core_state(engine._db, engine._session_id, cs)
+        engine._start_worker.reset_mock()
+        engine._smu.set_co_offset.reset_mock()
+        return cs
+
+    def _rows(self, engine):
+        return tp.get_test_log(engine._db, engine._session_id, core_id=0)
+
+    def _run_reference(self, engine, stock_stretch, passed=True, error=""):
+        engine._run_next()  # the parked core's stock reference starts
+        assert engine._reference_core == 0
+        engine._on_test_finished(0, passed, error, "" if passed else "error", 60.0, stock_stretch)
+
+    def test_constant_stretch_that_stock_shows_too_passes(self, engine):
+        cs = self._hardening(engine)
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        # Parked: no verdict yet, the state machine has not moved.
+        assert cs.stretch_pending
+        assert cs.phase == TunerPhase.HARDENING_T1 and cs.current_offset == -25
+        assert self._rows(engine) == []
+
+        engine._run_next()
+        assert engine._reference_core == 0
+        engine._smu.set_co_offset.assert_any_call(0, 0)  # normal write path, CO 0
+        engine._start_worker.assert_called_once()
+        assert cs.in_test is False  # a crash here must not blame the tested offset
+        engine._on_test_finished(0, True, "", "", 60.0, 31.0)
+        assert cs.phase == TunerPhase.HARDENING_T1  # resolved on the next step
+        engine._run_next()
+
+        rows = self._rows(engine)
+        assert [(r["phase"], r["offset_tested"], bool(r["passed"])) for r in rows] == [
+            ("stock_reference", 0, True),
+            ("hardening_t1", -25, True),
+        ]
+        assert "at stock" in rows[1]["error_message"]
+        assert cs.phase == TunerPhase.HARDENING_T2
+        assert cs.current_offset == -25
+        assert cs.stretch_pending == ""
+
+    def test_a_stored_reference_is_reused_without_a_new_run(self, engine):
+        cs = self._hardening(engine)
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        self._run_reference(engine, 31.0)
+        engine._run_next()
+        # Same workload again (tier 0) at another offset: judged at once.
+        cs = self._hardening(engine, offset=-24)
+        engine._on_test_finished(0, True, "", "", 60.0, 31.3)
+        assert cs.stretch_pending == ""
+        assert cs.phase == TunerPhase.HARDENING_T2
+        assert engine._start_worker.call_count == 0
+
+    def test_genuine_stretch_above_stock_still_fails(self, engine):
+        cs = self._hardening(engine)
+        engine._on_test_finished(0, True, "", "", 60.0, 9.5)
+        self._run_reference(engine, 1.0)
+        engine._run_next()
+        last = self._rows(engine)[-1]
+        assert last["phase"] == "hardening_t1" and not last["passed"]
+        assert last["error_type"] == "clock_stretch"
+        # Hardening fail: one step back toward stock, same tier.
+        assert cs.phase == TunerPhase.HARDENING_T1
+        assert cs.current_offset == -24
+
+    def test_a_reference_that_fails_at_stock_is_not_used(self, engine):
+        cs = self._hardening(engine)
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        self._run_reference(engine, 30.0, passed=False, error="rounding error")
+        engine._run_next()
+        rows = self._rows(engine)
+        assert rows[0]["phase"] == "stock_reference" and not rows[0]["passed"]
+        assert not rows[-1]["passed"]
+        assert "not used" in rows[-1]["error_message"]
+        assert cs.current_offset == -24
+
+    def test_stretch_check_off_ignores_stretch(self, engine, monkeypatch):
+        engine._config.stretch_threshold_pct = 0
+        self._hardening(engine)
+        advanced = []
+        monkeypatch.setattr(engine, "_advance_core", lambda cid, ok: advanced.append(ok))
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        assert advanced == [True]
+        assert engine._core_states[0].stretch_pending == ""
+
+    def test_reference_rows_are_not_search_evidence(self, engine):
+        self._hardening(engine)
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        self._run_reference(engine, 31.0)
+        assert engine._most_aggressive_pass(0) is None
+
+    def _fresh_engine(self, engine):
+        other = TunerEngine(
+            db=engine._db,
+            topology=_topo(),
+            smu=_smu(),
+            backend=_backend(),
+            config=_config(),
+            work_dir=engine._work_dir,
+        )
+        other._start_worker = MagicMock()
+        return other
+
+    def test_a_crash_during_the_reference_does_not_blame_the_tested_offset(self, engine, monkeypatch):
+        cs = self._hardening(engine)
+        sid = engine._session_id
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        engine._run_next()  # reference running at CO 0 ... and the machine dies
+        assert engine._reference_core == 0
+
+        monkeypatch.setattr(eng, "_rebooted_since", lambda *_a, **_kw: True)
+        after = self._fresh_engine(engine)
+        monkeypatch.setattr(after, "_forensics", lambda *_a, **_kw: ([], True))
+        after.resume(sid)
+
+        cs = after._core_states[0]
+        assert cs.crash_count == 0
+        assert cs.phase == TunerPhase.HARDENING_T1 and cs.current_offset == -25
+        assert not [r for r in tp.get_test_log(after._db, sid, core_id=0) if r["error_type"] == "crash"]
+        # The reference runs again, at CO 0, still not in_test.
+        assert after._reference_core == 0
+        after._smu.set_co_offset.assert_any_call(0, 0)
+        assert json.loads(cs.stretch_pending)["interrupted"] == 1
+        after._on_test_finished(0, True, "", "", 60.0, 31.0)
+        after._run_next()
+        assert cs.phase == TunerPhase.HARDENING_T2
+
+    def test_resume_mid_reference_without_a_reboot_reruns_it(self, engine, monkeypatch):
+        self._hardening(engine)
+        sid = engine._session_id
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        engine._run_next()
+        monkeypatch.setattr(eng, "_rebooted_since", lambda *_a, **_kw: False)
+        after = self._fresh_engine(engine)
+        after.resume(sid)
+        assert after._reference_core == 0
+        assert after._start_worker.call_count == 1
+
+    def test_a_reference_stored_before_a_restart_resolves_without_rerunning(self, engine, monkeypatch):
+        self._hardening(engine)
+        sid = engine._session_id
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        self._run_reference(engine, 31.0)  # stored; the verdict was not given yet
+        monkeypatch.setattr(eng, "_rebooted_since", lambda *_a, **_kw: False)
+        after = self._fresh_engine(engine)
+        after.resume(sid)
+        cs = after._core_states[0]
+        assert cs.stretch_pending == ""
+        assert cs.phase == TunerPhase.HARDENING_T2
+        refs = [r for r in tp.get_test_log(after._db, sid, core_id=0) if r["phase"] == "stock_reference"]
+        assert len(refs) == 1
+
+    def test_a_reference_interrupted_too_often_falls_back_to_the_threshold(self, engine):
+        cs = self._hardening(engine)
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        pending = json.loads(cs.stretch_pending)
+        pending["running"] = True
+        pending["interrupted"] = 1
+        cs.stretch_pending = json.dumps(pending)
+        engine._run_next()
+        assert engine._start_worker.call_count == 0
+        last = self._rows(engine)[-1]
+        assert not last["passed"] and "could not be measured" in last["error_message"]
+        assert cs.current_offset == -24
+
+    def test_a_crash_penalty_drops_the_parked_verdict(self, engine):
+        cs = self._hardening(engine)
+        engine._on_test_finished(0, True, "", "", 60.0, 31.2)
+        engine._apply_crash_penalty(cs)
+        assert cs.stretch_pending == ""

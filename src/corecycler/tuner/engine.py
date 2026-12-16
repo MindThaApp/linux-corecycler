@@ -107,6 +107,12 @@ def _rebooted_since(iso_ts: str | None, stat_path: str = "/proc/stat") -> bool:
 _STRETCH_WARMUP_SECONDS = 5  # skip startup noise (process exec, turbo ramp)
 _STRETCH_SAMPLE_INTERVAL = 5  # seconds between APERF/MPERF samples
 _STRETCH_MIN_BUSY = 0.9  # a sample window counts only under sustained load
+# Test-log phase of a stock (CO 0) clock-stretch reference run. Not search
+# evidence: it says nothing about any offset, so evidence readers skip it.
+STOCK_REFERENCE_PHASE = "stock_reference"
+# A stock reference that never delivers a result this many times (crash,
+# restart or abort at CO 0) is given up: the absolute threshold applies.
+_MAX_REFERENCE_INTERRUPTS = 2
 
 
 def _read_boot_id() -> str:
@@ -511,6 +517,9 @@ class TunerEngine(QObject):
         self._hunting = False
         self._hunt_queue: list[int] = []
         self._soaking = False
+        # Core whose stock clock-stretch reference is running (see
+        # _run_pending_stretch_reference); never persisted, never in_test.
+        self._reference_core: int | None = None
         # Post-reboot kernel-journal harvest, injectable for tests.
         self._forensics = harvest_kernel_mce
         # Clock caps for the confirm clock steps; injectable for tests. Set
@@ -574,6 +583,7 @@ class TunerEngine(QObject):
         self._hunting = False
         self._hunt_queue = []
         self._soaking = False
+        self._reference_core = None
 
         # Validate config
         errors = self._config.validate()
@@ -689,6 +699,7 @@ class TunerEngine(QObject):
         self._hunting = False
         self._hunt_queue = []
         self._soaking = False
+        self._reference_core = None
 
         errors = self._config.validate()
         if errors:
@@ -832,6 +843,7 @@ class TunerEngine(QObject):
         self._hunting = False
         self._hunt_queue = []
         self._soaking = False
+        self._reference_core = None
         self._session_id = session_id
 
         session = tp.get_session(self._db, session_id)
@@ -1154,6 +1166,7 @@ class TunerEngine(QObject):
         self._hunting = False
         self._hunt_queue = []
         self._soaking = False
+        self._reference_core = None
         self._session_id = session_id
         self._retest = None  # re-validating a profile re-runs the full recipe
 
@@ -1696,6 +1709,8 @@ class TunerEngine(QObject):
         descent, confirmation invalidation) apply identically.
         """
         crashed_offset = cs.current_offset
+        # A verdict parked for a stock reference is moot once a crash moves the core.
+        cs.stretch_pending = ""
         # fail_bound tracks the LEAST aggressive offset known to fail. Stability is
         # monotonic (anything more aggressive than a failing offset also fails), so
         # this is the tightest SAFE bound, and it lets the backoff binary search
@@ -1772,7 +1787,7 @@ class TunerEngine(QObject):
         rows = [
             r
             for r in tp.get_test_log(self._db, self._session_id, core_id=core_id)
-            if r.get("duration_seconds") is not None
+            if r.get("duration_seconds") is not None and r.get("phase") != STOCK_REFERENCE_PHASE
         ]
         streak = 0
         for r in reversed(rows):
@@ -1798,7 +1813,7 @@ class TunerEngine(QObject):
         """Most aggressive offset with a real logged PASS for this core, or None."""
         best_pass: int | None = None
         for r in tp.get_test_log(self._db, self._session_id, core_id=core_id):
-            if r.get("duration_seconds") is None or not r["passed"]:
+            if r.get("duration_seconds") is None or not r["passed"] or r.get("phase") == STOCK_REFERENCE_PHASE:
                 continue
             if best_pass is None or self._is_more_aggressive(r["offset_tested"], best_pass):
                 best_pass = r["offset_tested"]
@@ -1822,6 +1837,7 @@ class TunerEngine(QObject):
         cs.consecutive_backoff_fails = 0
         cs.backoff_fail_bound = None
         cs.backoff_pass_bound = None
+        cs.stretch_pending = ""
         tp.save_core_state(self._db, self._session_id, cs)
         self.core_state_changed.emit(cs.core_id, cs.phase, cs.current_offset)
         return rollback
@@ -2638,6 +2654,11 @@ class TunerEngine(QObject):
             self.abort()
             return
 
+        # A stretch-only verdict waiting for its stock reference runs first:
+        # the core's state machine is parked until it is judged.
+        if self._run_pending_stretch_reference():
+            return
+
         core_id = self._pick_next_core()
         while core_id is None:
             # Distinguish "all done" from "all active cores in cooldown"
@@ -2685,6 +2706,13 @@ class TunerEngine(QObject):
                 if not self._apply_co_isolation(core_id, cs.current_offset):
                     return
 
+        duration, slot = self._slot_for(cs)
+        self._start_worker(core_id, duration, **slot)
+
+    def _slot_for(self, cs: CoreState) -> tuple[int, dict]:
+        """(duration, _start_worker options) of this core's next test slot.
+        No side effects: a stock reference re-derives the exact same slot."""
+        core_id = cs.core_id
         # Determine test duration based on phase
         if cs.phase in (
             TunerPhase.CONFIRMING,
@@ -2722,15 +2750,10 @@ class TunerEngine(QObject):
             if only_steps is not None:
                 freq_steps = only_steps
         motion = self._clock_motion() if confirming else None
-        self._start_worker(
-            core_id,
-            duration,
-            spectrum=spectrum,
-            mixed=mixed,
-            freq_steps=freq_steps,
-            mix_ids=mix_ids,
-            **({"motion": motion} if motion is not None else {}),
-        )
+        slot = {"spectrum": spectrum, "mixed": mixed, "freq_steps": freq_steps, "mix_ids": mix_ids}
+        if motion is not None:
+            slot["motion"] = motion
+        return duration, slot
 
     def _clock_motion(self) -> ClockMotion | None:
         """Wobble/sweep settings for a confirm slot, or None when off."""
@@ -2956,6 +2979,9 @@ class TunerEngine(QObject):
                 self._worker = None
             return
 
+        ref_run = self._reference_core is not None and self._reference_core == core_id
+        self._reference_core = None
+
         # Clean up worker reference
         if self._worker is not None:
             self._worker.wait(1000)
@@ -2972,6 +2998,15 @@ class TunerEngine(QObject):
             return
 
         cs.in_test = False
+        if ref_run:
+            # The reference delivered a result (whatever it is): it was not
+            # interrupted. Persist that before any branch below.
+            pending = self._pending_stretch(cs)
+            if pending is not None:
+                pending["running"] = False
+                cs.stretch_pending = json.dumps(pending)
+                if self._session_id:
+                    tp.save_core_state(self._db, self._session_id, cs)
         # A validation worker marks its whole stressed set in_test; the box
         # survived this result, so clear and persist all of them (not just the
         # reported core) before advancing.
@@ -3070,34 +3105,39 @@ class TunerEngine(QObject):
         cs.thermal_aborts = 0
         self._apparatus_fault_streak = 0
 
+        # The result of a stock clock-stretch reference run is a measurement,
+        # not a verdict on any offset: it has its own flow.
+        if ref_run:
+            self._finish_stretch_reference(cs, passed, error_msg, error_type, duration, peak_stretch_pct, foreign)
+            return
+
         # Clock stretch check — if stress test "passed" but core was stretching
-        # badly, treat it as a failure (CO too aggressive, voltage drooping)
+        # badly, treat it as a failure (CO too aggressive, voltage drooping).
+        # Stretch is measured against the nominal clock, so in the search flow
+        # it is judged against the same workload on this core at stock: the
+        # first time a workload trips the threshold, that reference is measured
+        # before the verdict is given.
         threshold = self._config.stretch_threshold_pct
         if passed and threshold > 0 and peak_stretch_pct > threshold:
-            passed = False
-            error_msg = f"clock stretch {peak_stretch_pct:.1f}% > {threshold:.1f}% threshold"
-            error_type = "clock_stretch"
+            workload = self._stretch_workload(cs) if self._stretch_reference_applies() else None
+            ref = (
+                tp.get_stretch_reference(self._db, self._session_id, core_id, workload)
+                if workload is not None
+                else None
+            )
+            if workload is not None and ref is None:
+                self._defer_for_stretch_reference(cs, workload, peak_stretch_pct, duration, foreign)
+                return
+            passed, error_msg, error_type = self._stretch_verdict(peak_stretch_pct, ref)
             log.info(
-                "Core %d offset %d: stress passed but stretch %.1f%% exceeds threshold — marking FAIL",
+                "Core %d offset %d: stress passed, stretch %.1f%% — %s",
                 core_id,
                 cs.current_offset,
                 peak_stretch_pct,
+                "PASS" if passed else "FAIL",
             )
 
-        # Determine log phase
-        phase_map = {
-            TunerPhase.COARSE_SEARCH: "coarse",
-            TunerPhase.FINE_SEARCH: "fine",
-            TunerPhase.CONFIRMING: "confirm",
-            TunerPhase.BACKOFF_PRECONFIRM: "backoff_preconfirm",
-            TunerPhase.BACKOFF_CONFIRMING: "backoff_confirm",
-        }
-        if self._hunting:
-            log_phase = "hunt"
-        elif self._status == "validating" and self._validation_stage > 0:
-            log_phase = f"validate_s{self._validation_stage}"
-        else:
-            log_phase = phase_map.get(cs.phase, "validate" if self._status == "validating" else cs.phase)
+        log_phase = self._log_phase(cs)
 
         # Log to DB (soak is a session-level watch, not one core's test — its
         # record is the narrative plus any mce_evidence rows)
@@ -3234,6 +3274,303 @@ class TunerEngine(QObject):
         # Continue with the next test on a fresh event-loop stack (matches the
         # validation path) so a synchronous start failure cannot recurse back
         # into _on_test_finished.
+        QTimer.singleShot(0, self._run_next)
+
+    def _log_phase(self, cs: CoreState) -> str:
+        """Test-log phase name for this core's current result."""
+        phase_map = {
+            TunerPhase.COARSE_SEARCH: "coarse",
+            TunerPhase.FINE_SEARCH: "fine",
+            TunerPhase.CONFIRMING: "confirm",
+            TunerPhase.BACKOFF_PRECONFIRM: "backoff_preconfirm",
+            TunerPhase.BACKOFF_CONFIRMING: "backoff_confirm",
+        }
+        if self._hunting:
+            return "hunt"
+        if self._status == "validating" and self._validation_stage > 0:
+            return f"validate_s{self._validation_stage}"
+        return phase_map.get(cs.phase, "validate" if self._status == "validating" else cs.phase)
+
+    # ------------------------------------------------------------------
+    # Clock stretch judged against the core's own stock behaviour
+    # ------------------------------------------------------------------
+    #
+    # APERF/MPERF stretch is measured against the nominal clock, so a core
+    # that always runs below nominal under a heavy workload (heat, power, the
+    # AVX clock offset) would fail at every offset. The first time a workload
+    # trips the threshold on a core, the verdict is parked (CoreState.
+    # stretch_pending, persisted) and the same slot runs on that core at CO 0
+    # through the normal write path. Its peak stretch is stored per (session,
+    # core, workload) and the parked result then fails only when it exceeds
+    # that stock stretch by more than the threshold.
+    #
+    # Crash safety: the reference never marks the core in_test and writes CO 0
+    # (journaled survived), so a crash during it names no offset; on resume
+    # the parked verdict is still pending and the reference simply runs again
+    # (bounded by _MAX_REFERENCE_INTERRUPTS). A reference already stored is
+    # never re-run: the parked verdict is resolved from the database.
+
+    def _stretch_reference_applies(self) -> bool:
+        """Stock references belong to the per-core search flow only."""
+        return (
+            self._session_id is not None
+            and self._smu is not None
+            and self._validation_stage == 0
+            and self._status != "validating"
+            and not self._hunting
+            and not self._soaking
+        )
+
+    def _stretch_workload(self, cs: CoreState) -> str:
+        """Identity of the slot this core runs next: a reference applies only
+        to the same backend, mode, FFT size, slot shape and length."""
+        duration, slot = self._slot_for(cs)
+        backend, mode, fft = self._get_active_stress_config(cs)
+        if slot.get("spectrum"):
+            shape = "spectrum"
+        elif slot.get("mixed"):
+            ids = slot.get("mix_ids")
+            shape = "mix:" + ",".join(ids) if ids else "mix"
+        else:
+            shape = "sustained"
+        if slot.get("freq_steps") or slot.get("motion") is not None:
+            shape += "+clock"
+        return f"{backend}/{mode}/{fft}/{shape}/{duration}s"
+
+    @staticmethod
+    def _pending_stretch(cs: CoreState) -> dict | None:
+        """The parked stretch verdict of this core, or None (none or unreadable)."""
+        if not cs.stretch_pending:
+            return None
+        try:
+            pending = json.loads(cs.stretch_pending)
+        except ValueError:
+            return None
+        keys = ("offset", "phase", "tier", "workload", "stretch", "duration")
+        if not isinstance(pending, dict) or any(k not in pending for k in keys):
+            return None
+        return pending
+
+    def _stretch_verdict(self, peak: float, ref: tuple[float, bool] | None, why: str = "") -> tuple[bool, str, str]:
+        """(passed, message, error_type) for a stress pass with ``peak`` stretch
+        over the threshold, given the stock reference (stretch %, valid)."""
+        threshold = self._config.stretch_threshold_pct
+        if ref is not None and ref[1]:
+            stock = ref[0]
+            excess = peak - stock
+            if excess <= threshold:
+                return (
+                    True,
+                    f"clock stretch {peak:.1f}% vs {stock:.1f}% at stock: +{excess:.1f}%, within {threshold:.1f}%",
+                    "",
+                )
+            return (
+                False,
+                f"clock stretch {peak:.1f}% vs {stock:.1f}% at stock: +{excess:.1f}% > {threshold:.1f}%",
+                "clock_stretch",
+            )
+        if ref is not None:
+            why = "the stock reference failed its stress test, so it is not used"
+        message = f"clock stretch {peak:.1f}% > {threshold:.1f}% threshold"
+        return False, (f"{message} ({why})" if why else message), "clock_stretch"
+
+    def _defer_for_stretch_reference(
+        self, cs: CoreState, workload: str, peak: float, duration: float, foreign: dict[int, dict]
+    ) -> None:
+        """Park a stretch-only failure until this core's stock reference for
+        the workload exists; the scheduler runs that reference next."""
+        core_id = cs.core_id
+        pending = {
+            "offset": cs.current_offset,
+            "phase": cs.phase.value,
+            "tier": cs.hardening_tier_index,
+            "workload": workload,
+            "stretch": round(float(peak), 3),
+            "duration": float(duration),
+            "running": False,
+            "interrupted": 0,
+        }
+        cs.stretch_pending = json.dumps(pending)
+        tp.save_core_state(self._db, self._session_id, cs)
+        self.log_message.emit(
+            f"Core {core_id} offset {cs.current_offset}: stress passed, clock stretch {peak:.1f}% > "
+            f"{self._config.stretch_threshold_pct:.1f}% — measuring the same workload at stock (CO 0) "
+            f"before judging it"
+        )
+        if not self._revert_core_to_baseline(core_id):
+            self.log_message.emit(
+                f"Core {core_id}: test offset is still resident because the SMU "
+                f"revert failed. Pausing (hardware-state fault, not a verdict)."
+            )
+            self.pause()
+            return
+        if foreign:
+            self._apply_foreign_evidence(foreign)
+        QTimer.singleShot(0, self._run_next)
+
+    def _run_pending_stretch_reference(self) -> bool:
+        """Run, or resolve, a parked stretch verdict. True when it took this
+        scheduling step (a reference started, a verdict was given, or the
+        flow paused)."""
+        for cs in self._core_states.values():
+            if not cs.stretch_pending:
+                continue
+            pending = self._pending_stretch(cs)
+            if (
+                pending is None
+                or pending["offset"] != cs.current_offset
+                or pending["phase"] != cs.phase.value
+                or pending["tier"] != cs.hardening_tier_index
+            ):
+                cs.stretch_pending = ""
+                tp.save_core_state(self._db, self._session_id, cs)
+                self.log_message.emit(
+                    f"Core {cs.core_id}: dropped a stock-reference request that no longer matches "
+                    f"the core's state; its offset is tested again."
+                )
+                continue
+            ref = tp.get_stretch_reference(self._db, self._session_id, cs.core_id, pending["workload"])
+            if ref is not None:
+                self._resolve_stretch_verdict(cs, pending, ref)
+                return True
+            if pending.get("running"):
+                interrupted = int(pending.get("interrupted", 0)) + 1
+                pending["interrupted"] = interrupted
+                pending["running"] = False
+                cs.stretch_pending = json.dumps(pending)
+                tp.save_core_state(self._db, self._session_id, cs)
+                if interrupted >= _MAX_REFERENCE_INTERRUPTS:
+                    self.log_message.emit(
+                        f"Core {cs.core_id}: the stock reference was interrupted {interrupted} times "
+                        f"(crash, restart or abort at CO 0) — giving it up."
+                    )
+                    self._resolve_stretch_verdict(cs, pending, None, why="the stock reference could not be measured")
+                    return True
+                self.log_message.emit(
+                    f"Core {cs.core_id}: the stock reference was interrupted "
+                    f"({interrupted}/{_MAX_REFERENCE_INTERRUPTS}) — running it again."
+                )
+            self._start_stretch_reference(cs, pending)
+            return True
+        return False
+
+    def _start_stretch_reference(self, cs: CoreState, pending: dict) -> None:
+        """Run this core's parked slot again at CO 0 (normal isolation write
+        path and journal). The core is not marked in_test: a crash here says
+        nothing about the tested offset."""
+        core_id = cs.core_id
+        duration, slot = self._slot_for(cs)
+        self._emit_progress()
+        self.log_message.emit(
+            f"Core {core_id}: {STOCK_REFERENCE_PHASE} — running {pending['workload']} at CO 0 "
+            f"to measure this core's own clock stretch"
+        )
+        if self._smu is not None and not self._apply_co_isolation(core_id, 0):
+            return  # paused by the isolation write; the request stays parked
+        pending["running"] = True
+        cs.stretch_pending = json.dumps(pending)
+        tp.save_core_state(self._db, self._session_id, cs)
+        self._reference_core = core_id
+        self._start_worker(core_id, duration, **slot)
+
+    def _finish_stretch_reference(
+        self,
+        cs: CoreState,
+        passed: bool,
+        error_msg: str,
+        error_type: str,
+        duration: float,
+        peak: float,
+        foreign: dict[int, dict],
+    ) -> None:
+        """Store a stock reference result, then let the scheduler resolve the
+        parked verdict from the database (one path, also after a restart)."""
+        core_id = cs.core_id
+        pending = self._pending_stretch(cs)
+        backend, mode, fft = self._get_active_stress_config(cs)
+        if passed:
+            note = f"stock reference for offset {cs.current_offset}: clock stretch {peak:.1f}% at CO 0"
+        else:
+            note = f"stock reference failed the stress test at CO 0 ({error_msg}); not used"
+        tp.log_test_result(
+            self._db,
+            self._session_id,
+            core_id,
+            0,
+            STOCK_REFERENCE_PHASE,
+            passed,
+            error_msg=note,
+            error_type=None if passed else (error_type or None),
+            duration=duration,
+            backend=backend,
+            stress_mode=mode,
+            fft_preset=fft,
+            peak_stretch_pct=peak if peak > 0 else None,
+        )
+        if pending is not None:
+            tp.save_stretch_reference(self._db, self._session_id, core_id, pending["workload"], peak, passed)
+        self.log_message.emit(f"Core {core_id} CO 0 ({STOCK_REFERENCE_PHASE}): {'PASS' if passed else 'FAIL'} — {note}")
+        if not passed:
+            self.log_message.emit(
+                f"Core {core_id}: WARNING — the workload failed at stock (CO 0). The parked "
+                f"result is judged against the absolute stretch threshold."
+            )
+        self.test_completed.emit(core_id, 0, passed)
+        if not self._revert_core_to_baseline(core_id):
+            self.log_message.emit(
+                f"Core {core_id}: CO 0 is still resident because the SMU revert failed. "
+                f"Pausing (hardware-state fault, not a verdict)."
+            )
+            self.pause()
+            return
+        if foreign:
+            self._apply_foreign_evidence(foreign)
+        QTimer.singleShot(0, self._run_next)
+
+    def _resolve_stretch_verdict(
+        self, cs: CoreState, pending: dict, ref: tuple[float, bool] | None, why: str = ""
+    ) -> None:
+        """Give the parked result its verdict and continue the search flow
+        exactly as a normal result would."""
+        core_id = cs.core_id
+        peak = float(pending["stretch"])
+        duration = float(pending["duration"])
+        passed, error_msg, error_type = self._stretch_verdict(peak, ref, why)
+        # Clear the parked request first: a restart from here re-tests the
+        # offset rather than logging the verdict twice.
+        cs.stretch_pending = ""
+        tp.save_core_state(self._db, self._session_id, cs)
+        backend, mode, fft = self._get_active_stress_config(cs)
+        tp.log_test_result(
+            self._db,
+            self._session_id,
+            core_id,
+            cs.current_offset,
+            self._log_phase(cs),
+            passed,
+            error_msg=error_msg or None,
+            error_type=error_type or None,
+            duration=duration,
+            backend=backend,
+            stress_mode=mode,
+            fft_preset=fft,
+            peak_stretch_pct=peak if peak > 0 else None,
+        )
+        self.log_message.emit(
+            f"Core {core_id} offset {cs.current_offset}: {'PASS' if passed else 'FAIL'} "
+            f"stretch:{peak:.1f}% ({error_msg})"
+        )
+        self.test_completed.emit(core_id, cs.current_offset, passed)
+        if passed:
+            self._consecutive_start_failures = 0
+        elif self._apparatus_suspect(core_id):
+            return
+        self._accumulate_test_time(cs, duration)
+        if self._check_time_budget(cs):
+            tp.save_core_state(self._db, self._session_id, cs)
+            QTimer.singleShot(0, self._run_next)
+            return
+        self._advance_core(core_id, passed)
         QTimer.singleShot(0, self._run_next)
 
     def _log_parallel_rows(self, reported: int, results_json: str, phase: str) -> None:

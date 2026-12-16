@@ -235,5 +235,7 @@ class TestUserOffsetColumn:
         d = HistoryDB(path)
         got = tp.load_core_states(d, sid)[0]
         assert (got.phase, got.best_offset, got.user_offset) == (TunerPhase.CONFIRMED, -20, None)
-        assert d._HistoryDB__conn.execute("SELECT version FROM schema_version").fetchone()[0] == 18
+        assert (
+            d._HistoryDB__conn.execute("SELECT version FROM schema_version").fetchone()[0] == HistoryDB.SCHEMA_VERSION
+        )
         d.close()

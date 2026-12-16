@@ -490,3 +490,31 @@ class TestSchemaV15Narrative:
             assert tp.pick_auto_resume_session(db) is None
         finally:
             db.close()
+
+
+class TestSchemaV19StretchReference:
+    def test_a_v18_database_keeps_its_core_states_and_gains_the_reference_store(self, tmp_path):
+        path = tmp_path / "mig.db"
+        db = HistoryDB(path)
+        sid = db.create_tuner_session("{}", "1.0", "TestCPU")
+        db.upsert_tuner_core_state(sid, CoreState(core_id=0, current_offset=-45, best_offset=-45, baseline_offset=-45))
+        # Emulate v18: no stretch_pending column, no reference table.
+        db._execute_raw("UPDATE schema_version SET version=18")
+        db._execute_raw("DROP TABLE tuner_stretch_refs")
+        db._execute_raw("ALTER TABLE tuner_core_states DROP COLUMN stretch_pending")
+        db.close()
+
+        db2 = HistoryDB(path)
+        try:
+            assert db2._execute_raw("SELECT version FROM schema_version").fetchone()[0] == HistoryDB.SCHEMA_VERSION
+            cs = db2.get_tuner_core_states(sid)[0]
+            assert cs.best_offset == -45 and cs.stretch_pending == ""
+            assert db2.get_tuner_stretch_ref(sid, 0, "w") is None
+            db2.upsert_tuner_stretch_ref(sid, 0, "w", 24.1, True)
+            db2.upsert_tuner_stretch_ref(sid, 0, "w", 24.3, False)
+            assert db2.get_tuner_stretch_ref(sid, 0, "w") == (pytest.approx(24.3), False)
+            cs.stretch_pending = '{"offset": -45}'
+            db2.upsert_tuner_core_state(sid, cs)
+            assert db2.get_tuner_core_states(sid)[0].stretch_pending == '{"offset": -45}'
+        finally:
+            db2.close()

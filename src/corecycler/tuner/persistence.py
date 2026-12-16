@@ -217,6 +217,19 @@ def get_test_log(db: HistoryDB, session_id: int, core_id: int | None = None) -> 
     return db.get_tuner_test_log(session_id, core_id)
 
 
+def save_stretch_reference(
+    db: HistoryDB, session_id: int, core_id: int, workload: str, stretch_pct: float, valid: bool
+) -> None:
+    """Record a core's stock (CO 0) clock stretch for one workload; valid=False
+    when the stock run itself failed the stress test (never used)."""
+    db.upsert_tuner_stretch_ref(session_id, core_id, workload, stretch_pct, valid)
+
+
+def get_stretch_reference(db: HistoryDB, session_id: int, core_id: int, workload: str) -> tuple[float, bool] | None:
+    """(stock stretch %, valid) for this core and workload, or None when not measured."""
+    return db.get_tuner_stretch_ref(session_id, core_id, workload)
+
+
 def get_best_profile(db: HistoryDB, session_id: int) -> dict[int, int]:
     """Return {core_id: confirmed_offset} for all CONFIRMED cores."""
     return db.get_tuner_best_profile(session_id)

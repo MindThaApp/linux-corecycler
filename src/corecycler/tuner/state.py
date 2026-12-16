@@ -53,6 +53,9 @@ class CoreState:
     hardening_tier_index: int = 0
     # The value the user typed as this core's resume point (None = no edit).
     user_offset: int | None = None
+    # A stretch-only failure waiting for its stock (CO 0) reference run, as
+    # JSON; "" = none. See TunerEngine._defer_for_stretch_reference.
+    stretch_pending: str = ""
 
 
 @dataclass(slots=True)

@@ -162,7 +162,7 @@ class TelemetrySample:
 class HistoryDB:
     """Crash-safe SQLite database for test run history."""
 
-    SCHEMA_VERSION = 18
+    SCHEMA_VERSION = 19
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self._db_path = Path(db_path)
@@ -364,6 +364,7 @@ CREATE TABLE IF NOT EXISTS tuner_core_states (
     cumulative_test_time REAL   NOT NULL DEFAULT 0.0,
     hardening_tier_index INTEGER NOT NULL DEFAULT 0,
     user_offset         INTEGER,
+    stretch_pending     TEXT    NOT NULL DEFAULT '',
     updated_at          TEXT    NOT NULL,
     UNIQUE(session_id, core_id)
 );
@@ -413,6 +414,16 @@ CREATE TABLE IF NOT EXISTS tuner_snapshots (
     snapshot_json TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(session_id);
+
+CREATE TABLE IF NOT EXISTS tuner_stretch_refs (
+    session_id  INTEGER NOT NULL REFERENCES tuner_sessions(id) ON DELETE CASCADE,
+    core_id     INTEGER NOT NULL,
+    workload    TEXT    NOT NULL,
+    stretch_pct REAL    NOT NULL,
+    valid       INTEGER NOT NULL,
+    created_at  TEXT    NOT NULL,
+    UNIQUE(session_id, core_id, workload)
+);
 """
     ).replace("__SCHEMA_VERSION__", str(SCHEMA_VERSION))
 
@@ -726,6 +737,26 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
     def _migrate_v18(conn: sqlite3.Connection) -> None:
         HistoryDB._add_columns(conn, "tuner_core_states", [("user_offset", "INTEGER")])
 
+    # v18 -> v19: a stretch-only failure waiting for its stock reference
+    # (JSON, '' = none), and the per-session stock references themselves
+    # (clock stretch of a workload on a core at CO 0). Additive only.
+    @staticmethod
+    def _migrate_v19(conn: sqlite3.Connection) -> None:
+        HistoryDB._add_columns(conn, "tuner_core_states", [("stretch_pending", "TEXT NOT NULL DEFAULT ''")])
+        conn.executescript(
+            """\
+CREATE TABLE IF NOT EXISTS tuner_stretch_refs (
+    session_id  INTEGER NOT NULL REFERENCES tuner_sessions(id) ON DELETE CASCADE,
+    core_id     INTEGER NOT NULL,
+    workload    TEXT    NOT NULL,
+    stretch_pct REAL    NOT NULL,
+    valid       INTEGER NOT NULL,
+    created_at  TEXT    NOT NULL,
+    UNIQUE(session_id, core_id, workload)
+);
+"""
+        )
+
     _MIGRATIONS: dict[int, str | callable] = {
         2: _migrate_v2,
         3: _DDL_MIGRATE_V3,
@@ -744,6 +775,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
         16: _migrate_v16,
         17: _migrate_v17,
         18: _migrate_v18,
+        19: _migrate_v19,
     }
 
     # ------------------------------------------------------------------
@@ -1541,8 +1573,8 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                  backoff_fail_bound, backoff_pass_bound, in_test,
                  crash_count, crash_cooldown, thermal_aborts,
                  cumulative_test_time,
-                 hardening_tier_index, user_offset, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 hardening_tier_index, user_offset, stretch_pending, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(session_id, core_id) DO UPDATE SET
                 phase=excluded.phase,
                 current_offset=excluded.current_offset,
@@ -1561,6 +1593,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                 cumulative_test_time=excluded.cumulative_test_time,
                 hardening_tier_index=excluded.hardening_tier_index,
                 user_offset=excluded.user_offset,
+                stretch_pending=excluded.stretch_pending,
                 updated_at=excluded.updated_at
             """,
             (
@@ -1583,6 +1616,7 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                 cs.cumulative_test_time,
                 cs.hardening_tier_index,
                 cs.user_offset,
+                cs.stretch_pending,
                 now,
             ),
         )
@@ -1616,10 +1650,33 @@ CREATE INDEX IF NOT EXISTS idx_tuner_snapshots_session ON tuner_snapshots(sessio
                 cumulative_test_time=r["cumulative_test_time"] or 0.0,
                 hardening_tier_index=r["hardening_tier_index"] or 0,
                 user_offset=r["user_offset"],
+                stretch_pending=r["stretch_pending"] or "",
             )
             self._check_core_state_sane(loaded)  # fail closed on a corrupted row
             result[loaded.core_id] = loaded
         return result
+
+    def upsert_tuner_stretch_ref(
+        self, session_id: int, core_id: int, workload: str, stretch_pct: float, valid: bool
+    ) -> None:
+        self.__conn.execute(
+            """\
+            INSERT INTO tuner_stretch_refs (session_id, core_id, workload, stretch_pct, valid, created_at)
+            VALUES (?,?,?,?,?,?)
+            ON CONFLICT(session_id, core_id, workload) DO UPDATE SET
+                stretch_pct=excluded.stretch_pct,
+                valid=excluded.valid,
+                created_at=excluded.created_at
+            """,
+            (session_id, core_id, workload, float(stretch_pct), int(valid), self._now_iso()),
+        )
+
+    def get_tuner_stretch_ref(self, session_id: int, core_id: int, workload: str) -> tuple[float, bool] | None:
+        row = self.__conn.execute(
+            "SELECT stretch_pct, valid FROM tuner_stretch_refs WHERE session_id=? AND core_id=? AND workload=?",
+            (session_id, core_id, workload),
+        ).fetchone()
+        return None if row is None else (float(row["stretch_pct"]), bool(row["valid"]))
 
     def insert_tuner_test_log(
         self,
