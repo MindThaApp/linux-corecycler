@@ -13,6 +13,8 @@ from unittest.mock import MagicMock
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Tests must never reach the desktop session bus (notifications, trash, power profiles).
+os.environ["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
 
 # add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
