@@ -381,6 +381,7 @@ class ZenSmuTab(QWidget):
     def _button(text: str, tip: str, slot: Callable[[], None], row: QHBoxLayout) -> QPushButton:
         b = QPushButton(text)
         b.setToolTip(tip)
+        b.setAccessibleDescription(tip)
         b.clicked.connect(slot)
         row.addWidget(b)
         return b
