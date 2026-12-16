@@ -28,6 +28,10 @@ USAGE = """\
 corecycler headless commands:
 
   corecycler doctor               report every external tool and where it resolved
+  corecycler access [setup|remove|launcher APP_DIR PYTHON]
+                                  hardware access without sudo: show what works, run the
+                                  one-time setup or remove it (admin password via pkexec),
+                                  or print a no-sudo launcher script
   corecycler status               list tuner sessions and their state
   corecycler tune [--config F]    start a NEW tuning session and run to the end
   corecycler resume [SESSION_ID]  resume a mid-run/paused session (newest if omitted)
@@ -82,6 +86,8 @@ def cli_main(argv: list[str]) -> int:
         return cmd_status()
     if command == "profile":
         return _cmd_profile(argv[1:])
+    if command == "access":
+        return cmd_access(argv[1:])
     if command == "panic":
         return cmd_panic(argv[1:])
     if command == "restore-good":
@@ -131,6 +137,27 @@ def cli_main(argv: list[str]) -> int:
 
 
 _INVALID = object()
+
+
+def cmd_access(args: list[str]) -> int:
+    from corecycler import access
+    from corecycler.access import setup
+
+    if not args:
+        st = access.detect()
+        print(st.summary)
+        for line in st.capability_lines():
+            print("  " + line)
+        return 0
+    if args == ["setup"] or args == ["remove"]:
+        ok, msg = setup.run_setup() if args[0] == "setup" else setup.run_uninstall()
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else EXIT_REFUSED
+    if args[:1] == ["launcher"] and len(args) == 3:
+        print(setup.launcher_script(args[1], args[2]), end="")
+        return 0
+    print("usage: corecycler access [setup | remove | launcher APP_DIR PYTHON]", file=sys.stderr)
+    return EXIT_REFUSED
 
 
 def _cmd_profile(args: list[str]) -> int:

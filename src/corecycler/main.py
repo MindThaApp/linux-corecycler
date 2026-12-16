@@ -327,6 +327,7 @@ def main() -> int:
         "restore-good",
         "igpu-tune",
         "co-check",
+        "access",
     ):
         from corecycler.cli import cli_main
 
