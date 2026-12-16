@@ -180,7 +180,11 @@ def _extras_text(extras: zenwatt_profile.Extras) -> str:
     igpu = extras.igpu_max_mhz
     return (
         (f"CPU clock limit {cpu} MHz" if cpu else "no CPU clock limit")
-        + (f", iGPU max clock {igpu} MHz" if igpu else ", iGPU clock automatic")
+        + (
+            ", iGPU startup cap unchanged"
+            if not extras.igpu_set
+            else (f", iGPU max clock {igpu} MHz" if igpu else ", iGPU clock automatic")
+        )
         + (f", OS power mode {os_power_mode.LABELS[extras.os_power_mode]}" if extras.os_power_mode else "")
     )
 

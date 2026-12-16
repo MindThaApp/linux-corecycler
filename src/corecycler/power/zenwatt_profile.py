@@ -60,6 +60,7 @@ class Extras:
     cpu_clock_limit_mhz: int | None = None
     igpu_max_mhz: int | None = None
     os_power_mode: str | None = None
+    igpu_set: bool = True  # False: the file does not set the iGPU clock (no igpu_max_mhz key)
 
 
 def sidecar_path(toml: Path) -> Path:
@@ -88,7 +89,7 @@ def parse_sidecar(text: str) -> Extras:
     mode = data.get("os_power_mode")
     if mode is not None and mode not in os_power_mode.MODES:
         raise ValueError(f"os_power_mode must be one of {', '.join(os_power_mode.MODES)}, or null")
-    return Extras(_mhz(data, "cpu_clock_limit_mhz"), _mhz(data, "igpu_max_mhz"), mode)
+    return Extras(_mhz(data, "cpu_clock_limit_mhz"), _mhz(data, "igpu_max_mhz"), mode, "igpu_max_mhz" in data)
 
 
 def sidecar_text(extras: Extras) -> str:
@@ -189,9 +190,11 @@ def set_boot(
         res.failed = ("ZenWatt settings file", err)
         res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
         return res
-    extras = extras or Extras()
+    extras = extras or Extras(igpu_set=False)  # a plain ZenSMU file sets no iGPU clock
 
     def igpu_step() -> tuple[bool, str]:
+        if not extras.igpu_set:
+            return True, ""  # not set by this profile: an existing startup cap stays
         if extras.igpu_max_mhz is not None:
             return igpu_boot.enable(extras.igpu_max_mhz, keep_minutes)
         if igpu_boot.status().enabled:
@@ -199,17 +202,26 @@ def set_boot(
         return True, ""
 
     def clock_step() -> tuple[bool, str]:
+        igpu_mhz = extras.igpu_max_mhz
+        if not extras.igpu_set:  # the record shows the startup cap left in place
+            st = igpu_boot.status()
+            igpu_mhz = st.mhz if st.enabled else None
         return boot_profile.enable(
             toml.stem,
             toml,
             extras.cpu_clock_limit_mhz,
-            extras.igpu_max_mhz,
+            igpu_mhz,
             python=spec.python,
             pythonpath=spec.pythonpath,
             owner=spec.owner,
         )
 
-    igpu = f"iGPU startup cap {extras.igpu_max_mhz} MHz" if extras.igpu_max_mhz else "iGPU startup cap off"
+    if not extras.igpu_set:
+        igpu = "iGPU startup cap unchanged"
+    elif extras.igpu_max_mhz:
+        igpu = f"iGPU startup cap {extras.igpu_max_mhz} MHz"
+    else:
+        igpu = "iGPU startup cap off"
     cpu = extras.cpu_clock_limit_mhz
     return run_steps(
         [

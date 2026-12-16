@@ -100,17 +100,35 @@ def test_boot_apply_writes_expected_config(tmp_path):
     assert bp.status() == BootProfileStatus("daily", str(toml), 3550, 2600)
 
 
-def test_boot_profile_without_sidecar_turns_the_old_startup_cap_off(tmp_path):
+@pytest.mark.parametrize("side", [None, {"schema": 1, "cpu_clock_limit_mhz": None, "os_power_mode": None}])
+def test_a_boot_profile_that_does_not_set_the_igpu_leaves_its_startup_cap(tmp_path, side):
     toml = _profile(tmp_path / "profiles", "plain")
+    if side is not None:
+        zenwatt_profile.sidecar_path(toml).write_text(json.dumps(side))
+    bp = BootProfile(tmp_path / "root", Runner())
+    igpu_boot = MagicMock()
+    igpu_boot.status.return_value = BootStatus(True, 2600, 5)
+    res = zenwatt_profile.set_boot(toml, lambda: (True, ""), igpu_boot, bp, SPEC)
+    assert res.ok
+    igpu_boot.disable.assert_not_called()
+    igpu_boot.enable.assert_not_called()
+    assert "iGPU startup cap unchanged" in res.applied
+    assert not (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock.service").exists()
+    assert bp.status().name == "plain" and bp.status().cpu_mhz is None and bp.status().igpu_mhz == 2600
+
+
+def test_a_boot_profile_with_automatic_igpu_turns_the_startup_cap_off(tmp_path):
+    toml = _profile(tmp_path / "profiles", "auto", Extras(None, None))
+    from corecycler.gui import zensmu_tab
+
+    assert "iGPU clock automatic" in zensmu_tab._extras_text(Extras(None, None))
+    assert "unchanged" in zensmu_tab._extras_text(Extras(igpu_set=False))
     bp = BootProfile(tmp_path / "root", Runner())
     igpu_boot = MagicMock()
     igpu_boot.status.return_value = BootStatus(True, 2600, 5)
     igpu_boot.disable.return_value = (True, "off")
-    res = zenwatt_profile.set_boot(toml, lambda: (True, ""), igpu_boot, bp, SPEC)
-    assert res.ok
+    assert zenwatt_profile.set_boot(toml, lambda: (True, ""), igpu_boot, bp, SPEC).ok
     igpu_boot.disable.assert_called_once()
-    assert not (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock.service").exists()
-    assert bp.status().name == "plain" and bp.status().cpu_mhz is None
 
 
 def test_boot_stops_at_a_failed_persist(tmp_path):
