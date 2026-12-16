@@ -199,3 +199,60 @@ def test_showing_the_panel_reloads_it(panel):
     panel.show()
     assert any(r.name == "Saved later" for r in panel._results)
     panel.hide()
+
+
+# --- Try now / now labels ----------------------------------------------------------
+
+
+def _profile_files(tmp_path):
+    return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and "clock-caps" not in p.parts}
+
+
+def test_try_now_applies_unsaved_values_without_saving(panel, tmp_path):
+    _select(panel, "Quiet")
+    panel._igpu_auto.setChecked(False)
+    panel._igpu_mhz.setValue(1500)  # not saved
+    before = _profile_files(tmp_path)
+    with patch(Q, return_value=YES) as q:
+        panel._try_now()
+    assert q.called
+    panel._igpu_mock.set_max.assert_called_with(1500)
+    assert wl.get_profile("Quiet", tmp_path).igpu_max_mhz != 1500
+    assert _profile_files(tmp_path) == before  # no profile file written
+    assert "Try now" in panel._try_btn.text() and "without saving" in panel._try_btn.toolTip()
+
+
+def test_try_now_blocked_while_tuning(panel):
+    panel._is_tuning = lambda: True
+    _select(panel, "Quiet")
+    with patch(Q) as q:
+        panel._try_now()
+    q.assert_not_called()
+    panel._zen_mock.run_write.assert_not_called()
+    assert "tuning" in panel._status.text()
+
+
+def test_try_now_declined_writes_nothing(panel):
+    _select(panel, "Quiet")
+    with patch(Q, return_value=NO):
+        panel._try_now()
+    panel._zen_mock.run_write.assert_not_called()
+
+
+def test_try_now_goes_through_the_clock_guard(panel):
+    seen = []
+    panel._clock_guard = lambda apply, **kw: seen.append(kw) or False
+    _select(panel, "Quiet")
+    panel._fmax.setValue(5000)
+    with patch(Q) as q:
+        panel._try_now()
+    assert seen and seen[0]["new_fmax"] == 5000
+    q.assert_not_called()
+    panel._zen_mock.run_write.assert_not_called()
+
+
+def test_now_labels_show_values_and_question_mark(panel):
+    assert panel._now["stapm"].text() == "now ?"
+    panel.set_now(stapm="55 W", fmax=None)
+    assert panel._now["stapm"].text() == "now 55 W"
+    assert panel._now["fmax"].text() == "now ?"

@@ -374,6 +374,9 @@ def main() -> int:
     from corecycler.gui.widgets import wheel_guard
 
     app._wheel_guard = wheel_guard.install(app)
+    from corecycler.gui.widgets import special_text
+
+    app._special_text = special_text.install(app)
 
     # One instance only — two engines would fight over the SMU.
     from PySide6.QtCore import QLockFile

@@ -122,6 +122,10 @@ _PBO_FIELDS = (
 )
 
 
+def _watts(v: float | None) -> str | None:
+    return f"{round(v)} W" if v is not None else None
+
+
 def _fmt_pair(now: float | None, limit: float | None) -> str:
     if now is None and limit is None:
         return "N/A"
@@ -725,6 +729,7 @@ class ZenSmuTab(QWidget):
         if st is None:
             self._igpu_clk_lbl.setText("iGPU max clock: not available (no supported iGPU)")
             self._show_igpu_enforced(None)
+            self._workload_panel.set_now(igpu=None)
             return
         note = ""
         want = self._boot.mhz
@@ -757,6 +762,7 @@ class ZenSmuTab(QWidget):
             f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode}){note}"
         )
         self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
+        self._workload_panel.set_now(igpu="automatic" if st.level != "manual" else f"{st.od_max} MHz")
 
     def _refresh_igpu_fill(self, range_max: float | None) -> None:
         _set_fill(self._igpu_stock_btn, self._igpu_clk, "factory", stock_values.stock("igpu_clk"), " MHz")
@@ -1120,11 +1126,15 @@ class ZenSmuTab(QWidget):
         if reading is None:
             for lab in self._lbl.values():
                 lab.setText("N/A")
+            self._workload_panel.set_now(stapm=None, slow=None, fast=None)
             return
         self._lbl["stapm"].setText(_fmt_pair(reading.stapm_w, reading.stapm_limit_w))
         self._lbl["fast"].setText(_fmt_pair(reading.fast_w, reading.fast_limit_w))
         self._lbl["slow"].setText(_fmt_pair(reading.slow_w, reading.slow_limit_w))
         self._lbl["tctl"].setText(f"{reading.tctl_c:.1f} C" if reading.tctl_c is not None else "N/A")
+        self._workload_panel.set_now(
+            stapm=_watts(reading.stapm_limit_w), slow=_watts(reading.slow_limit_w), fast=_watts(reading.fast_limit_w)
+        )
         # Every reading: untouched boxes follow the limits in force.
         self._prefilled = True
         for key, lim in (
@@ -1146,6 +1156,14 @@ class ZenSmuTab(QWidget):
         self._show_igpu_clock(data.get("igpu_clock"), heal=True)
         self._show_os_mode(data.get("os_power_mode"))
         pbo: PboInfo | None = data.get("pbo")
+        # A Linux clock limit holds Fmax when the SMU sits at the floor; that limit is the clock in force.
+        limit = data.get("fmax_limit")
+        fmax = limit if limit is not None else (pbo.fmax_mhz if pbo is not None else None)
+        mode = data.get("os_power_mode")
+        self._workload_panel.set_now(
+            fmax=f"{round(fmax)} MHz" if fmax is not None else None,
+            os_mode=os_power_mode.LABELS.get(mode) if mode else None,
+        )
         self._pbo_view.setText(_describe_pbo(pbo, data.get("fmax_limit")))
         if pbo is not None:
             self._pbo_prefilled = True

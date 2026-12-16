@@ -171,3 +171,38 @@ def test_unreadable_pbo_edc_is_shown(remembered):
     tab._on_slow({"pbo": PboInfo(ppt_w=155, tdc_a=176, edc_a=None, tctl_c=95, scalar=1, fmax_mhz=4450)})
     assert tab._pbo_form.isRowVisible(tab._pbo_row["edc"])
     assert tab._pbo["edc"].text() == "not readable"
+
+
+# --- "now" labels in the profile editor ------------------------------------------
+
+
+def _now(tab):
+    return {k: lab.text() for k, lab in tab._workload_panel._now.items()}
+
+
+def test_now_labels_follow_the_live_limits():
+    tab = _tab()
+    assert _now(tab)["stapm"] == "now ?"
+    tab._on_sample(_reading())
+    assert _now(tab)["stapm"] == "now 132 W"
+    tab._on_sample(_reading(stapm=125.0))
+    now = _now(tab)
+    assert (now["stapm"], now["slow"], now["fast"]) == ("now 125 W", "now 142 W", "now 155 W")
+
+
+def test_now_labels_show_question_mark_when_unreadable():
+    tab = _tab()
+    tab._on_sample(_reading())
+    tab._on_sample(None)
+    assert {_now(tab)[k] for k in ("stapm", "slow", "fast")} == {"now ?"}
+    tab._on_slow({"pbo": None, "fmax_limit": None, "igpu_clock": None, "os_power_mode": None})
+    assert {_now(tab)[k] for k in ("fmax", "igpu", "os_mode")} == {"now ?"}
+
+
+def test_now_labels_show_fmax_and_os_mode():
+    tab = _tab()
+    tab._on_slow({"pbo": PboInfo(fmax_mhz=4800)})
+    assert _now(tab)["fmax"] == "now 4800 MHz"
+    tab._on_slow({"pbo": PboInfo(fmax_mhz=3550), "fmax_limit": 3400, "os_power_mode": "performance"})
+    assert _now(tab)["fmax"] == "now 3400 MHz"
+    assert _now(tab)["os_mode"] == "now Performance"
