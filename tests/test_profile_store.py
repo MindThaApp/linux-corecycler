@@ -541,3 +541,61 @@ def test_a_name_with_dots_is_kept(tmp_path):
     path = store.create(tmp_path, wl.WorkloadProfile("Quiet v1.2"), RESULTS, TARGET)
     assert path.name == "Quiet v1.2.toml" and zenwatt_profile.sidecar_path(path).exists()
     assert [e.name for e in store.list_entries(tmp_path)] == ["Quiet v1.2"]
+
+
+# --- file ownership, modes and partial writes -------------------------------------
+
+
+@pytest.fixture
+def as_sudo_root(monkeypatch):
+    import os
+
+    chowned: list = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", lambda p, uid, gid: chowned.append(os.path.basename(p)))
+    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("SUDO_UID", "1000")
+    monkeypatch.setenv("SUDO_GID", "1001")
+    return chowned
+
+
+def test_the_copy_lock_file_is_handed_to_the_user_under_sudo(tmp_path, as_sudo_root):
+    legacy, pdir = _old(tmp_path, [{"name": "A"}])
+    assert "Copied 1" in store.migrate(pdir, legacy, RESULTS, TARGET)
+    assert store.LOCK_NAME in as_sudo_root
+
+
+def test_a_saved_file_keeps_its_mode_and_new_ones_are_readable(tmp_path):
+    path = store.create(tmp_path, wl.WorkloadProfile("a"), RESULTS, TARGET)
+    side = zenwatt_profile.sidecar_path(path)
+    path.chmod(0o640)
+    side.unlink()  # saved anew below: a new file
+    store.save(path, wl.WorkloadProfile("a", fmax_mhz=4000), RESULTS, TARGET)
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert side.stat().st_mode & 0o444 == 0o444  # made anew: readable, not 0600
+    store.save_autoswitch({"enabled": False, "rules": [], "default": None}, tmp_path)
+    auto = tmp_path / store.AUTOSWITCH_NAME
+    auto.chmod(0o604)
+    store.save_autoswitch({"enabled": True, "rules": [], "default": None}, tmp_path)
+    assert auto.stat().st_mode & 0o777 == 0o604
+    fresh = tmp_path / "fresh.json"
+    store._replace(fresh, "{}")
+    assert fresh.stat().st_mode & 0o777 == 0o644
+
+
+def test_create_writes_the_toml_first_and_cleans_up_only_its_own_file(tmp_path, monkeypatch):
+    stray = tmp_path / "a.zenwatt.json"
+    real = store._create_exclusive
+    made = []
+
+    def create_exclusive(path, text):
+        made.append(path.name)
+        if path.name.endswith(".zenwatt.json"):
+            stray.write_text("someone else's")  # appears between the two writes
+        return real(path, text)
+
+    monkeypatch.setattr(store, "_create_exclusive", create_exclusive)
+    with pytest.raises(FileExistsError):
+        store.create(tmp_path, wl.WorkloadProfile("a"), RESULTS, TARGET)
+    assert made == ["a.toml", "a.zenwatt.json"]
+    assert not (tmp_path / "a.toml").exists() and stray.read_text() == "someone else's"

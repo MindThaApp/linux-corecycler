@@ -24,6 +24,7 @@ import fcntl
 import json
 import logging
 import os
+import stat
 import tempfile
 import threading
 import tomllib
@@ -373,7 +374,8 @@ def create(
     extra: dict | None = None,
 ) -> Path:
     """Write a new profile under a unique name ("name (2)" on a clash).
-    Sidecar first, so a TOML never shows up without its settings. Raises
+    The TOML first (exclusive), then its sidecar; when the sidecar cannot be
+    made, the TOML just made is removed again. Raises
     ValueError for bad values or a bad name, OSError when it cannot write."""
     directory = directory or default_dir()
     err = _check_name(prof.name)
@@ -383,17 +385,26 @@ def create(
     mkdir_for_user(directory)
     dest = unique_path(directory, prof.name.strip())
     side = zenwatt_profile.sidecar_path(dest)
-    _create_exclusive(side, side_text)
     _create_exclusive(dest, toml_text)
+    try:
+        _create_exclusive(side, side_text)
+    except BaseException:
+        dest.unlink(missing_ok=True)  # only the TOML this call just created
+        raise
     return dest
 
 
 def _replace(path: Path, text: str) -> None:
     """Swap a profile's own file for new content: a new temp file beside it,
     renamed over it, so the file is never half written."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o644
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".saving")
     tmp = Path(name)
     try:
+        os.fchmod(fd, mode)  # the file's own mode, not mkstemp's 0600
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         fix_sudo_ownership(tmp)  # the temp file just created
@@ -537,7 +548,11 @@ def migrate(
         lock = None
         try:
             mkdir_for_user(legacy)
-            lock = open(legacy / LOCK_NAME, "a")  # noqa: SIM115 - held until the copy is done
+            lock_path = legacy / LOCK_NAME
+            new_lock = not lock_path.exists()
+            lock = open(lock_path, "a")  # noqa: SIM115 - held until the copy is done
+            if new_lock:
+                fix_sudo_ownership(lock_path)  # only a lock file made just now
             fcntl.flock(lock, fcntl.LOCK_EX)
         except OSError as e:
             log.info("profile copy lock not taken: %s", e)
