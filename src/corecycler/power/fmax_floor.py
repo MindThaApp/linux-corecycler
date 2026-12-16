@@ -17,6 +17,7 @@ it is put back at every boot and after sleep.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,6 +61,45 @@ def split(requested: int, floor: int | None) -> tuple[int, int | None]:
     if floor is not None and requested < floor:
         return floor, requested
     return requested, None
+
+
+_SYS_CPU = Path("/sys/devices/system/cpu")
+
+
+def hardware_max_mhz(base: Path | None = None) -> int | None:
+    """The lowest ``cpuinfo_max_freq`` of the CPUs in MHz, or None when unreadable."""
+    tops = []
+    try:
+        dirs = sorted((base or _SYS_CPU).glob("cpu[0-9]*/cpufreq"))
+    except OSError:
+        return None
+    for d in dirs:
+        try:
+            tops.append(int((d / "cpuinfo_max_freq").read_text().strip()) // 1000)
+        except (OSError, ValueError):
+            continue
+    return min(tops) if tops else None
+
+
+def stored_split(fmax: float | None, base: Path | None = None) -> tuple[float | None, int | None]:
+    """(TOML Fmax, Linux clock limit) a profile stores for a requested Fmax.
+
+    Below a known firmware floor the SMU gets the floor; with the floor
+    unknown the limit holds the request too, so boot never runs faster than
+    the profile says. The limit is whole MHz rounded down (never above the
+    request) and at most the CPUs' hardware maximum when that is readable."""
+    if fmax is None:
+        return None, None
+    want = math.floor(fmax)
+    floor = floor_mhz()
+    if floor is None:
+        toml, limit = fmax, want
+    elif want < floor:
+        toml, limit = floor, want
+    else:
+        return fmax, None
+    top = hardware_max_mhz(base)
+    return toml, (min(limit, top) if top is not None else limit)
 
 
 def hint(requested: float, floor: int | None = None) -> str | None:
@@ -107,28 +147,45 @@ class FmaxResult:
     limit_mhz: int | None = None  # the Linux clock limit in force, or None
 
 
-def apply_fmax(zen, requested: float, capper: FreqCapper | None = None, allow_extreme: bool = False) -> FmaxResult:
+def apply_fmax(
+    zen,
+    requested: float,
+    capper: FreqCapper | None = None,
+    allow_extreme: bool = False,
+    stored_limit: int | None = None,
+) -> FmaxResult:
     """Set Fmax to ``requested``: below the floor, SMU at the floor plus the
-    Linux clock limit; at or above it, the SMU alone and no Linux limit."""
+    Linux clock limit; at or above it, the SMU alone and no Linux limit.
+    ``stored_limit`` is the limit a profile stores (what Use at boot sets);
+    it decides when neither the floor nor the read-back is known."""
     requested = round(requested)
-    smu, _limit = split(requested, floor_mhz())
+    floor = floor_mhz()
+    smu, _limit = split(requested, floor)
     ok, msg, back = write_fmax(zen, smu, allow_extreme)
     if not ok:
         return FmaxResult(False, msg)
-    return finish(zen, requested, smu, back, capper)
+    return finish(zen, requested, smu, back, capper, stored_limit if floor is None else None)
 
 
-def finish(zen, requested: int, smu: int, back: float | None, capper: FreqCapper | None = None) -> FmaxResult:
+def finish(
+    zen,
+    requested: int,
+    smu: int,
+    back: float | None,
+    capper: FreqCapper | None = None,
+    fallback_limit: int | None = None,
+) -> FmaxResult:
     """The Linux half, after the SMU took ``smu`` and read back ``back``:
     hold ``requested`` with a clock limit when the SMU sits above it, else
-    lift any limit."""
+    lift any limit. Without a read-back and with the SMU at the request
+    (floor unknown), ``fallback_limit`` decides."""
     if getattr(zen, "dry_run", False) is True:
         return FmaxResult(True, "dry run: nothing changed", back)
     if back is not None:
         # The read-back decides: a floor learned just now, or none after all.
         limit = requested if back > requested + SLACK_MHZ else None
     else:
-        limit = requested if smu > requested else None
+        limit = requested if smu > requested else fallback_limit
     capper = capper or _capper()
     if limit is None:
         if not capper.clear_ceiling():

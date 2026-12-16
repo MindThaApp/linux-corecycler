@@ -247,6 +247,7 @@ def test_round_trip_keeps_every_field_and_unedited_parts(tmp_path):
         scalar=2,
         co_per_core={0: -17, 1: -17},
         co_igpu=-20,
+        clock_limit_mhz=4600,  # floor unknown: the limit holds the Fmax too
     )
     path = store.save(pdir / "x.toml", prof, RESULTS, TARGET)
     back = store.load(path)

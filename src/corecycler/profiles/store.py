@@ -145,6 +145,7 @@ def from_files(name: str, data: dict, side: dict | None) -> wl.WorkloadProfile:
         co_all=_num(co.get("all")),
         co_per_core=per_core or None,
         co_igpu=_num(co.get("igpu")),
+        clock_limit_mhz=limit,
     )
     for attr, key in TOML_APU:
         setattr(prof, attr, _num(apu.get(key)))
@@ -291,16 +292,8 @@ def to_files(
         # The requested Fmax. Below a known firmware floor the SMU gets the floor
         # and a Linux clock limit holds the request; with the floor unknown the
         # limit holds it too, so the profile never runs faster than it says.
-        if prof.fmax_mhz is None:
-            pbo.pop("fmax_mhz", None)
-            side["cpu_clock_limit_mhz"] = None
-        else:
-            floor = fmax_floor.floor_mhz()
-            if floor is None:
-                pbo["fmax_mhz"] = prof.fmax_mhz
-                side["cpu_clock_limit_mhz"] = round(prof.fmax_mhz)  # the boot path takes whole MHz
-            else:
-                pbo["fmax_mhz"], side["cpu_clock_limit_mhz"] = fmax_floor.split(round(prof.fmax_mhz), floor)
+        smu, side["cpu_clock_limit_mhz"] = fmax_floor.stored_split(prof.fmax_mhz)
+        _put(pbo, "fmax_mhz", smu)
     for key, table in (("apu", apu), ("pbo", pbo)):
         if table:
             data[key] = table

@@ -199,3 +199,49 @@ class TestWorkloadProfile:
         rep = wl.apply(prof, zen, igpu, results, is_tuning=lambda: False, capper=capper)
         assert rep.ok, rep.message
         assert set(maxes(sysfs).values()) == {3_550_000}
+
+
+class TestNoReadBackNoFloor:
+    """Floor unknown and the SMU read-back unavailable: Apply keeps the limit
+    the profile stores, the same one Use at boot applies."""
+
+    def _zen(self):
+        zen = FakeZen()
+        zen.pbo_get = lambda: None  # no read-back
+        return zen
+
+    def test_the_stored_limit_is_kept(self, capper, sysfs):
+        r = fmax_floor.apply_fmax(self._zen(), 3550, capper, stored_limit=3550)
+        assert r.ok and r.limit_mhz == 3550
+        assert set(maxes(sysfs).values()) == {3_550_000}
+
+    def test_no_stored_limit_lifts_it(self, capper, sysfs):
+        fmax_floor.apply_fmax(self._zen(), 3550, capper, stored_limit=3550)
+        r = fmax_floor.apply_fmax(self._zen(), 4800, capper, stored_limit=None)
+        assert r.ok and r.limit_mhz is None and set(maxes(sysfs).values()) == {MAX}
+
+    def test_a_known_floor_ignores_the_stored_limit(self, capper, sysfs):
+        fmax_floor.learn(4000, 4150.0)
+        r = fmax_floor.apply_fmax(self._zen(), 4800, capper, stored_limit=3550)
+        assert r.ok and r.limit_mhz is None
+
+    def test_a_profile_apply_passes_its_stored_limit(self, capper, sysfs):
+        prof = wl.WorkloadProfile("p", cpu_result=None, gpu_result=None, fmax_mhz=3550, igpu_set=False)
+        prof.clock_limit_mhz = 3550
+        prof.stapm_w = prof.slow_w = prof.fast_w = None
+        prof.cores = None
+        rep = wl.apply(prof, self._zen(), MagicMock(), [], is_tuning=lambda: False, capper=capper)
+        assert rep.ok, rep.message
+        assert set(maxes(sysfs).values()) == {3_550_000}
+
+
+class TestClockLimitForSaving:
+    def test_never_rounds_up_and_is_clamped_to_the_hardware_maximum(self, sysfs, monkeypatch):
+        monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: None)
+        assert fmax_floor.hardware_max_mhz(sysfs) == MAX // 1000
+        assert fmax_floor.stored_split(4800.6, base=sysfs) == (4800.6, 4800)
+        assert fmax_floor.stored_split(9000, base=sysfs) == (9000, MAX // 1000)
+        assert fmax_floor.stored_split(None, base=sysfs) == (None, None)
+        monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 4150)
+        assert fmax_floor.stored_split(3400.7, base=sysfs) == (4150, 3400)
+        assert fmax_floor.stored_split(4800, base=sysfs) == (4800, None)

@@ -94,6 +94,8 @@ class WorkloadProfile:
     co_all: int | None = None
     co_per_core: dict[int, int] | None = None
     co_igpu: int | None = None
+    # The Linux clock limit the profile file stores for its Fmax (what Use at boot sets).
+    clock_limit_mhz: int | None = None
 
     def limits(self) -> tuple[int | None, int | None, int | None]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
@@ -281,6 +283,7 @@ class Step:
     cores: str | None = None  # a cpu_online mode
     os_mode: str | None = None  # a power-profiles-daemon mode
     fmax: int | None = None  # the requested Fmax (written through fmax_floor)
+    fmax_limit: int | None = None  # the profile's stored clock limit (decides without floor or read-back)
 
 
 @dataclass(frozen=True)
@@ -371,7 +374,9 @@ def plan_apply(
         label = f"Set Fmax to {profile.fmax_mhz} MHz" + (
             f" (firmware floor {smu} MHz plus Linux clock limit {limit} MHz)" if limit else ""
         )
-        fmax_step = Step(label, tuple(pbo_set_args({"fmax": smu})), fmax=profile.fmax_mhz)
+        fmax_step = Step(
+            label, tuple(pbo_set_args({"fmax": smu})), fmax=profile.fmax_mhz, fmax_limit=profile.clock_limit_mhz
+        )
     co_cpu = _cpu_co_step(profile, cpu)
     cpu_raise = _rising(profile.fmax_mhz, cur.fmax_mhz)
     cpu_steps = [co_cpu, fmax_step] if cpu_raise else [fmax_step, co_cpu]
@@ -505,7 +510,7 @@ def apply(
             report.done.append(s.label)
             continue
         if s.fmax is not None:
-            r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme)
+            r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme, stored_limit=s.fmax_limit)
             ok, text = r.ok, r.message
         elif s.argv is not None:
             ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme))
