@@ -408,14 +408,14 @@ def _stop_tuning(abort_engine, state, proc_root, systemctl, kill, sleep, service
     try:
         kill(pid, signal.SIGTERM)
     except OSError as e:
-        return False, f"could not stop CoreCycler process {pid}: {e}"
+        return False, f"could not stop ZenWatt process {pid}: {e}"
     waited = 0.0
     while (proc_root / str(pid)).exists() and waited < KILL_WAIT_S:
         sleep(0.5)
         waited += 0.5
     if (proc_root / str(pid)).exists():
-        return False, f"CoreCycler process {pid} did not exit within {KILL_WAIT_S} s"
-    return True, f"stopped CoreCycler process {pid}"
+        return False, f"ZenWatt process {pid} did not exit within {KILL_WAIT_S} s"
+    return True, f"stopped ZenWatt process {pid}"
 
 
 def _reset_co(zen, smu) -> tuple[bool, str]:

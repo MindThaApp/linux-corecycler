@@ -97,24 +97,24 @@ def _unit(desc: str, body: str) -> str:
 
 
 SERVICE = _unit(
-    "Apply the CoreCycler iGPU clock cap",
+    "Apply the ZenWatt iGPU clock cap",
     f"After=systemd-modules-load.service\n\n[Service]\nType=oneshot\nExecStart={_EXEC}\n\n"
     "[Install]\nWantedBy=multi-user.target\n",
 )
 _SLEEP = "suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
 RESUME_SERVICE = _unit(
-    "Re-apply the CoreCycler iGPU clock cap after sleep",
+    "Re-apply the ZenWatt iGPU clock cap after sleep",
     f"After={_SLEEP}\n\n[Service]\nType=oneshot\nExecStart={_EXEC}\n\n[Install]\nWantedBy={_SLEEP}\n",
 )
 CHECK_SERVICE = _unit(
-    "Re-apply the CoreCycler iGPU clock cap if it drifted",
+    "Re-apply the ZenWatt iGPU clock cap if it drifted",
     f"\n[Service]\nType=oneshot\nExecStart={_EXEC} --check\n",
 )
 
 
 def timer_unit(minutes: int) -> str:
     return _unit(
-        "Periodic CoreCycler iGPU clock check",
+        "Periodic ZenWatt iGPU clock check",
         f"\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec={minutes}min\nAccuracySec=30s\n"
         f"Unit={_CHECK_SVC}\n\n[Install]\nWantedBy=timers.target\n",
     )
@@ -187,7 +187,7 @@ class IgpuBoot(SystemdManaged):
             return False, f"Check interval must be 0 to {MAX_CHECK_MIN} minutes"
         for p in self._all_paths():
             if (p.exists() or p.is_symlink()) and not self._ours(p):
-                return False, f"{p} exists and is not managed by CoreCycler; not overwriting"
+                return False, f"{p} exists and is not managed by ZenWatt; not overwriting"
         conf = f"{MARKER}\nMAX_MHZ={mhz}\nCHECK_MINUTES={check_minutes}\n"
         try:
             self._write(self._p(_CONF), conf, 0o644)

@@ -9,7 +9,7 @@ from corecycler.config import tools
 
 log = logging.getLogger(__name__)
 
-_APP_NAME = "CoreCycler"
+_APP_NAME = "ZenWatt"
 _VALID_URGENCY = ("low", "normal", "critical")
 
 

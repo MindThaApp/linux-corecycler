@@ -100,7 +100,7 @@ class TestWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("CoreCycler")
+        self.setWindowTitle("ZenWatt")
         self.setMinimumSize(1000, 700)
 
         load_all()

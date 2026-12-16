@@ -70,7 +70,7 @@ def unit_text(spec: ServiceSpec) -> str:
     return (
         f"{MARKER}\n"
         "[Unit]\n"
-        "Description=CoreCycler Auto-Tuner (continue tuning after a crash)\n"
+        "Description=ZenWatt Auto-Tuner (continue tuning after a crash)\n"
         "After=systemd-modules-load.service\n"
         "StartLimitIntervalSec=900\n"
         "StartLimitBurst=4\n"
@@ -143,7 +143,7 @@ class TunerService(SystemdManaged):
     def _refuse_foreign(self) -> str | None:
         p = self.unit_path
         if (p.exists() or p.is_symlink()) and not self._ours(p):
-            return f"{p} exists and is not managed by CoreCycler; not overwriting"
+            return f"{p} exists and is not managed by ZenWatt; not overwriting"
         return None
 
     def status(self) -> ServiceStatus:

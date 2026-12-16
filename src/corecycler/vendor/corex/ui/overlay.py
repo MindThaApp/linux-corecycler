@@ -196,7 +196,7 @@ class Art:
         sizes: dict[str, QSizeF] = {}
         if self.style["title"]:
             fm = QFontMetricsF(self._title_font())
-            sizes[TITLE] = QSizeF(fm.horizontalAdvance("CoreCycler"), fm.height())
+            sizes[TITLE] = QSizeF(fm.horizontalAdvance("ZenWatt"), fm.height())
         for e in self.entries:
             sizes[e.id] = self._item_size(e, name_w, val_w)
         if not self.entries:
@@ -262,9 +262,9 @@ class Art:
         for key, r in rects.items():
             if key == TITLE:
                 p.setFont(self._title_font())
-                core_w = QFontMetricsF(p.font()).horizontalAdvance("Core")
-                _text(p, r, Qt.AlignmentFlag.AlignLeft, "Core", theme.ACCENT, halo)
-                _text(p, r.adjusted(core_w, 0, 0, 0), Qt.AlignmentFlag.AlignLeft, "Cycler", theme.TEXT, halo)
+                core_w = QFontMetricsF(p.font()).horizontalAdvance("Zen")
+                _text(p, r, Qt.AlignmentFlag.AlignLeft, "Zen", theme.ACCENT, halo)
+                _text(p, r.adjusted(core_w, 0, 0, 0), Qt.AlignmentFlag.AlignLeft, "Watt", theme.TEXT, halo)
             elif key == "":
                 p.setFont(QApplication.font())
                 _text(p, r, Qt.AlignmentFlag.AlignLeft, _EMPTY, theme.MUTED, halo)
@@ -333,7 +333,7 @@ class Overlay(QWidget):
                          Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setWindowTitle("CoreCycler monitor widget")
+        self.setWindowTitle("ZenWatt monitor widget")
         self.setMouseTracking(True)
         self.art = Art(style)
         self.reading_ids: list[str] = []

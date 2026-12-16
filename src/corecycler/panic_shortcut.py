@@ -53,7 +53,7 @@ def shortcut_help(python: str | None = None) -> str:
     return (
         "To bind it to a key in GNOME: Settings > Keyboard > View and Customise Shortcuts > "
         "Custom Shortcuts > Add Shortcut.\n"
-        "  Name:     CoreCycler panic\n"
+        "  Name:     ZenWatt panic\n"
         f"  Command:  {cmd}\n"
         "  Shortcut: for example Ctrl+Alt+Shift+P"
     )
@@ -107,7 +107,7 @@ class PanicSudoers:
             return False, str(e)
         path = self.path
         if (path.exists() or path.is_symlink()) and not self._ours(path):
-            return False, f"{path} exists and is not managed by CoreCycler; not overwriting"
+            return False, f"{path} exists and is not managed by ZenWatt; not overwriting"
         if not path.parent.is_dir():
             return False, f"{path.parent} does not exist; sudo is not set up for drop-in files"
         tmp = path.with_name(f".{path.name}.tmp")
@@ -134,7 +134,7 @@ class PanicSudoers:
         if not path.exists() and not path.is_symlink():
             return True, "Not installed"
         if not self._ours(path):
-            return False, f"{path} is not managed by CoreCycler; not removing"
+            return False, f"{path} is not managed by ZenWatt; not removing"
         try:
             path.unlink()
         except OSError as e:

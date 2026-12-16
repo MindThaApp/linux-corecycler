@@ -365,7 +365,7 @@ def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     app = QApplication(sys.argv)
-    app.setApplicationName("CoreCycler")
+    app.setApplicationName("ZenWatt")
     app.setOrganizationName("corecycler")
     # Wayland matches the window to corecycler.desktop by this id (dock icon).
     app.setDesktopFileName("corecycler")

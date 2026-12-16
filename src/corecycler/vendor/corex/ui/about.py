@@ -31,6 +31,7 @@ class AboutDialog(QDialog):
             "The sensor engine, dashboard, history, alerts and floating widget of this tab<br>"
             "come from CoreX by Edewin, used under the MIT License.<br>"
             f"<a style='color:{theme.ACCENT}' href='{UPSTREAM}'>{UPSTREAM.removeprefix('https://')}</a><br><br>"
+            "Not affiliated with or endorsed by AMD. Ryzen is a trademark of Advanced Micro Devices, Inc.<br><br>"
             f"<span style='color:{theme.MUTED}; font-size:9pt'>"
             f"Qt for Python (PySide6 {pyside_version}, LGPLv3)<br>"
             f"Python {platform.python_version()} · {platform.system()} {platform.release()}</span>"

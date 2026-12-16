@@ -652,7 +652,7 @@ class ZenSmuTab(QWidget):
             self._drift_off = False
             self._revert_boot_chk(ok)
         else:
-            text = "Stop applying the iGPU clock cap at startup?\n\nRemoves the CoreCycler startup service files."
+            text = "Stop applying the iGPU clock cap at startup?\n\nRemoves the ZenWatt startup service files."
             if QMessageBox.question(self, "Turn off startup apply", text) != QMessageBox.StandardButton.Yes:
                 self._revert_boot_chk(True)
                 return
@@ -795,7 +795,7 @@ class ZenSmuTab(QWidget):
         )
         self._prof_tuned_btn = self._button(
             "Save tuned CO to profile",
-            "Capture live state (including the current Fmax) and merge CoreCycler's tuned per-core CO "
+            "Capture live state (including the current Fmax) and merge ZenWatt's tuned per-core CO "
             "offsets into a new profile. The offsets are only proven at the Fmax you tuned at, so set "
             "Fmax to that value first. To apply at every boot: Persistence > Save selected profile > Enable.",
             self._save_tuned,

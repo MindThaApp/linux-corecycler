@@ -108,7 +108,7 @@ class TestEnableDisable:
         service.unit_path.parent.mkdir(parents=True)
         service.unit_path.write_text("[Service]\nExecStart=/bin/true\n")
         ok, msg = service.enable(SPEC)
-        assert not ok and "not managed by CoreCycler" in msg
+        assert not ok and "not managed by ZenWatt" in msg
         assert service.unit_path.read_text() == "[Service]\nExecStart=/bin/true\n"
         assert run.calls == []
 
