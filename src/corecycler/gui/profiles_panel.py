@@ -61,6 +61,8 @@ from corecycler.profiles.autoswitch import POLL_SECONDS, AutoSwitcher
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from corecycler.engine.freq_cap import FreqCapper
+
 NOW_UNKNOWN = "now ?"
 NOT_SET = os_power_mode.NOT_SET
 SPIN_NOT_SET = "Not set"
@@ -175,6 +177,7 @@ class ProfilesPanel(QGroupBox):
         directory: Path | None = None,
         boot_source: Callable[[], str | None] | None = None,
         allow_extreme: Callable[[], bool] | None = None,
+        capper: Callable[[], FreqCapper | None] | None = None,
     ) -> None:
         super().__init__("Profiles")
         self._clock_guard = clock_guard
@@ -184,6 +187,7 @@ class ProfilesPanel(QGroupBox):
         self._dir = directory or store.default_dir()
         self._boot_source = boot_source or (lambda: None)
         self._allow_extreme = allow_extreme or (lambda: False)
+        self._capper = capper or (lambda: None)  # holds an Fmax below the firmware floor
         self._rows = snapshot_rows
         self._is_tuning = is_tuning or wl.default_is_tuning
         self._async = async_io
@@ -886,6 +890,7 @@ class ProfilesPanel(QGroupBox):
                 is_tuning=self._is_tuning,
                 current=cur,
                 card_max_mhz=card,
+                capper=self._capper(),
             )
 
         def done(rep) -> None:
@@ -911,6 +916,7 @@ class ProfilesPanel(QGroupBox):
             is_tuning=self._is_tuning,
             current=cur,
             card_max_mhz=card,
+            capper=self._capper(),
         )
         self._after_apply(prof, rep)
         return rep.ok
@@ -1020,7 +1026,14 @@ class ProfilesPanel(QGroupBox):
                 return False
             cur, card = wl.current_state(self._zen, self._igpu)
             rep = wl.apply(
-                p, self._zen, self._igpu, self._results, is_tuning=self._is_tuning, current=cur, card_max_mhz=card
+                p,
+                self._zen,
+                self._igpu,
+                self._results,
+                is_tuning=self._is_tuning,
+                current=cur,
+                card_max_mhz=card,
+                capper=self._capper(),
             )
             self._call.emit(lambda: self._say(f"Auto-switch: {rep.message}"))
             return rep.ok

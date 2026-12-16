@@ -440,8 +440,10 @@ def tab(tmp_path, monkeypatch):
     qt.QApplication.instance() or qt.QApplication([])
     from corecycler.gui import zensmu_tab
     from corecycler.power.igpu_clock import IgpuClockState
+    from corecycler.profiles import store
 
     monkeypatch.setattr(zensmu_tab, "user_home", lambda: tmp_path / "home")
+    monkeypatch.setattr(store, "default_dir", lambda: tmp_path / "profiles")
     zen = MagicMock(spec=ZenSmu)
     zen.available.return_value = True
     zen.telemetry.return_value = None
@@ -467,11 +469,15 @@ def tab(tmp_path, monkeypatch):
 
 
 def _select(t, toml: Path) -> None:
-    t._profile_combo.addItem(toml.stem, str(toml))
-    t._profile_combo.setCurrentIndex(t._profile_combo.count() - 1)
+    panel = t._workload_panel
+    panel._async = False
+    panel.reload()
+    panel.select_path(toml)
+    assert panel.selected_path() == toml
 
 
 YES = "corecycler.gui.zensmu_tab.QMessageBox.question"
+PANEL_YES = "corecycler.gui.profiles_panel.QMessageBox.question"
 
 
 def test_tab_stop_reapplying_turns_the_check_off(tab):
@@ -502,41 +508,47 @@ def test_tab_use_at_boot_sets_every_part(tab, tmp_path):
     assert tab._boot_profile.status() == BootProfileStatus("daily", str(toml), 3550, 2600)
 
 
-def test_tab_apply_sets_the_clock_limit_and_igpu(tab, tmp_path):
+def test_tab_apply_sets_the_clock_limit_and_igpu(tab, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 4150)
     toml = _profile(tmp_path / "profiles", "daily", Extras(3550, 2500))
     _select(tab, toml)
-    with patch(YES, return_value=QMessageBox.StandardButton.Yes):
-        tab._apply_profile()
-    assert ["profile", "apply", str(toml)] in [c.args[0] for c in tab._zen.run_write.call_args_list]
+    panel = tab._workload_panel
+    with patch(PANEL_YES, return_value=QMessageBox.StandardButton.Yes):
+        panel._apply()
+    writes = [c.args[0] for c in tab._zen.run_write.call_args_list]
+    assert ["pbo", "set", "--fmax", "4150"] in writes  # the firmware floor; the limit holds 3550
+    assert ["apu", "set", "--stapm", "132", "--slow", "146"] in writes
     tab._capper.set_ceiling.assert_called_once_with(3550_000)
     tab._igpu_clock.set_max.assert_called_once_with(2500)
-    assert "Done: ZenSMU profile" in tab._status.text()
+    assert panel._status.text().startswith("Applied")
 
 
 def test_tab_delete_refuses_the_boot_profile(tab, tmp_path):
     toml = _profile(tmp_path / "profiles", "daily")
     _select(tab, toml)
     tab._boot_prof = BootProfileStatus("daily", str(toml), None, None)
-    with patch.object(zenwatt_profile, "trash") as trash, patch(YES) as ask:
-        tab._delete_profile()
+    with patch.object(zenwatt_profile, "trash") as trash, patch(PANEL_YES) as ask:
+        tab._workload_panel._delete()
     trash.assert_not_called()
     ask.assert_not_called()
-    assert "used at boot" in tab._status.text() and toml.exists()
+    assert "used at boot" in tab._workload_panel._status.text() and toml.exists()
 
 
 def test_tab_buttons_have_tooltips_and_no_text_under_them(tab):
+    panel = tab._workload_panel
     for btn in (
-        tab._prof_apply_btn,
+        panel._apply_btn,
         tab._prof_boot_btn,
         tab._prof_noboot_btn,
-        tab._prof_rename_btn,
-        tab._prof_dup_btn,
-        tab._prof_delete_btn,
-        tab._prof_export_btn,
-        tab._prof_import_btn,
-        tab._prof_save_btn,
+        panel._rename_btn,
+        panel._dup_btn,
+        panel._delete_btn,
+        panel._export_btn,
+        panel._import_btn,
+        panel._save_btn,
+        panel._try_btn,
         tab._summary_change_btn,
         tab._summary_stop_btn,
     ):

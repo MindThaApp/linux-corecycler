@@ -70,10 +70,12 @@ class TestStartupCapText:
 
 
 class TestZenSmuTab:
-    def test_live_groups_are_titled_live(self, qapp):
+    def test_one_profile_editor_says_what_it_does(self, qapp):
         tab = zensmu_tab()
-        assert tab._groups["advanced"].title() == "Live on the chip (applies now)"
-        assert tab._workload_panel._editor_box.title() == "Saved in profile (applies when the profile is applied)"
+        assert "advanced" not in tab._groups
+        box = tab._workload_panel._editor_box
+        assert box.title() == "Profile settings"
+        assert "Try now" in box.toolTip() and "Not set" in box.toolTip()
 
     def test_startup_cap_follows_the_boot_profile_and_shows_the_conflict(self, qapp):
         tab = zensmu_tab(BootStatus(True, 2600, 5), live=2650)
@@ -86,47 +88,43 @@ class TestZenSmuTab:
         assert "iGPU max 2600 MHz (re-checked every 5 min, set before boot profiles)" in tab._boot_summary.text()
         assert tab._summary_stop_btn.isEnabled()
 
-    def test_pbo_fmax_below_the_floor_is_red_with_the_floor(self, qapp):
+    def test_profile_fmax_below_the_floor_is_red_with_the_floor(self, qapp):
         fmax_floor.learn(4000, 4150.0)
-        tab = zensmu_tab()
-        row = tab._pbo_row["fmax"]
-        tab._pbo["fmax"].setValue(3550)
+        panel = zensmu_tab()._workload_panel
+        row = panel._stock_rows["fmax"]
+        panel._fmax.setValue(3550)
         assert not row.hint.isHidden()
         assert row.hint.text() == "Firmware floor 4150 MHz; Linux clock limit used for 3550"
-        tab._pbo["fmax"].setValue(4500)
+        panel._fmax.setValue(4500)
+        assert row.hint.isHidden()
+        panel._fmax.set_opt(None)  # "Not set": nothing to judge
         assert row.hint.isHidden()
 
-    def test_live_fmax_shows_the_linux_limit_in_force(self, qapp):
+    def test_fmax_now_shows_the_linux_limit_in_force(self, qapp):
         tab = zensmu_tab()
         tab._on_slow({"pbo": PboInfo(fmax_mhz=4150.0), "fmax_limit": 3550})
-        assert tab._pbo["fmax"].value() == 3550
-        assert "Linux clock limit 3550 MHz" in tab._pbo_view.text()
+        assert tab._workload_panel._now["fmax"].text() == "now 3550 MHz"
+        assert "Linux clock limit 3550 MHz" in tab._workload_panel._sections["pbo"].toggle.toolTip()
 
-    def test_reset_pbo_lifts_the_linux_limit(self, qapp):
-        tab = zensmu_tab()
-        tab._capper = MagicMock()
-        tab._capper.clear_ceiling.return_value = True
-        with patch.object(tab, "_run_confirmed", return_value=True):
-            tab._reset_pbo()
-        tab._capper.clear_ceiling.assert_called_once()
+    def test_try_fmax_below_the_floor_writes_the_floor_and_sets_the_limit(self, qapp):
+        from PySide6.QtWidgets import QMessageBox
 
-    def test_pbo_fmax_below_the_floor_writes_the_floor_and_sets_the_limit(self, qapp):
         fmax_floor.learn(4000, 4150.0)
         tab = zensmu_tab()
+        tab._zen.run_write.return_value = (True, "ok")
         tab._capper = MagicMock()
         tab._capper.set_ceiling.return_value = None
-        tab._pbo["fmax"].setValue(3550)
-        seen = []
-
-        def confirmed(title, args, extra="", **_kw):
-            seen.append((args, extra))
-            return True
-
-        with patch.object(tab, "_run_confirmed", side_effect=confirmed):
-            tab._apply_pbo()
-        args, extra = seen[0]
-        assert args[args.index("--fmax") + 1] == "4150"
-        assert "Linux clock limit of 3550 MHz" in extra
+        panel = tab._workload_panel
+        panel._async = False
+        panel._fmax.setValue(3550)
+        for key in ("stapm", "slow", "fast"):
+            panel._spins[key].set_opt(None)
+        panel._cpu.setCurrentIndex(0)
+        panel._gpu.setCurrentIndex(0)
+        with patch("corecycler.gui.profiles_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            panel._try_now()
+        writes = [c.args[0] for c in tab._zen.run_write.call_args_list]
+        assert ["pbo", "set", "--fmax", "4150"] in writes
         tab._capper.set_ceiling.assert_called_once_with(3_550_000)
 
 

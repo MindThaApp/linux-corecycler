@@ -510,6 +510,7 @@ class ZenSmuTab(QWidget):
             directory=self._profile_dir,
             boot_source=self._boot_source,
             allow_extreme=lambda: self._extreme.isChecked(),
+            capper=self._clock_capper,
         )
         self._groups["profiles"] = self._workload_panel
         self._workload_panel.applied.connect(self._after_profile_apply)

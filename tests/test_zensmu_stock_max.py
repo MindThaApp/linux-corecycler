@@ -1,4 +1,4 @@
-"""ZenSMU boxes show "Stock X · Max Y" beside the value, learned only from untouched reads."""
+"""Profile editor boxes show "Stock X · Max Y" beside the value, learned only from untouched reads."""
 
 from unittest.mock import MagicMock, patch
 
@@ -54,15 +54,24 @@ FUSED = {
 }
 
 
+def _rows(tab):
+    return tab._workload_panel._stock_rows
+
+
+def _spin(tab, key):
+    return tab._workload_panel._spins[key]
+
+
 def test_stock_comes_from_fused_and_board_cap_is_max(isolated):
     board_limits.remember("stapm", 150)
     tab = _tab()
     tab._on_slow({"persist": {}, "pbo": PboInfo(ppt_w=152.0, fused=FUSED)})
-    assert tab._apu_row["stapm"].note.text() == "Stock 55 W · Max 150 W"
-    assert tab._pbo_row["ppt"].note.text() == "Stock 160 W"
-    assert tab._apu_row["tdc_soc"].note.text() == "Stock 55 A"
-    assert tab._pbo_row["edc"].note.text() == "Stock ?"  # null in fused
-    assert tab._pbo_row["fmax"].note.text() == "Stock ?"
+    rows = _rows(tab)
+    assert rows["stapm"].note.text() == "Stock 55 W · Max 150 W"
+    assert rows["ppt"].note.text() == "Stock 160 W"
+    assert rows["tdc_soc"].note.text() == "Stock 55 A"
+    assert rows["edc"].note.text() == "Stock ?"  # null in fused
+    assert rows["fmax"].note.text() == "Stock ?"
 
 
 def test_nothing_is_written_to_board_limits(isolated):
@@ -75,36 +84,42 @@ def test_nothing_is_written_to_board_limits(isolated):
 def test_stock_button_fills_box_without_writing():
     tab = _tab()
     tab._on_slow({"persist": {}, "pbo": PboInfo(ppt_w=152.0, fused=FUSED)})
-    row = tab._pbo_row["ppt"]
+    row = _rows(tab)["ppt"]
     assert row.stock_btn.isEnabled()
+    assert _spin(tab, "ppt").unset
     row.stock_btn.click()
-    assert tab._pbo["ppt"].value() == 160
-    assert tab._pbo["ppt"].editing
+    assert _spin(tab, "ppt").value() == 160
     tab._zen.run_write.assert_not_called()
     assert "160 W" in row.stock_btn.toolTip()
 
 
 def test_buttons_disabled_when_unknown():
     tab = _tab()
-    row = tab._pbo_row["edc"]
+    row = _rows(tab)["edc"]
     assert not row.stock_btn.isEnabled()
     assert not row.max_btn.isEnabled()
     assert "not known" in row.stock_btn.toolTip()
 
 
 def test_igpu_stock_button_fills():
+    from corecycler.power.igpu_clock import IgpuClockState
+
     tab = _tab()
-    tab._igpu_clk.setRange(600, 2900)
-    tab._igpu_clk.setValue(1000)
-    tab._igpu_stock_btn.click()
-    assert tab._igpu_clk.value() == 2900
+    tab._show_igpu_clock(IgpuClockState("auto", 600, 2900, 600, 2900, 800))
+    panel = tab._workload_panel
+    panel._igpu_auto.setChecked(False)
+    panel._igpu_mhz.setValue(1000)
+    panel._igpu_stock.stock_btn.click()
+    assert panel._igpu_mhz.value() == 2900
+    assert panel._igpu_stock.max_btn.isEnabled()
     tab._zen.run_write.assert_not_called()
 
 
-def test_stock_beside_not_readable_cell(isolated):
+def test_stock_beside_not_set_box(isolated):
     tab = _tab()
     tab._on_slow({"persist": {}, "pbo": PboInfo(ppt_w=None, fused=FUSED)})
-    assert tab._pbo["ppt"].specialValueText() == "not readable"
-    assert tab._pbo_row["ppt"].note.text() == "Stock 160 W"
-    assert tab._apu_row["stapm_time"].note.text() == "Stock ?"
-    assert tab._pbo_row["scalar"].note.text() == "Stock 1x"
+    assert _spin(tab, "ppt").specialValueText() == "Not set"
+    rows = _rows(tab)
+    assert rows["ppt"].note.text() == "Stock 160 W"
+    assert rows["stapm_time"].note.text() == "Stock ?"
+    assert rows["scalar"].note.text() == "Stock 1x"

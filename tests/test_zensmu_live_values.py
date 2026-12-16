@@ -1,4 +1,4 @@
-"""ZenSMU tab: boxes show the values in force, follow them, and no box says "unchanged"."""
+"""ZenSMU tab: the profile editor's "now" labels show the values in force; no box says "unchanged"."""
 
 from unittest.mock import MagicMock, patch
 
@@ -30,47 +30,13 @@ def _reading(stapm=132.0, slow=142.0, fast=155.0, apu_slow=154.0):
     return PowerReading(stapm_limit_w=stapm, slow_limit_w=slow, fast_limit_w=fast, apu_slow_limit_w=apu_slow)
 
 
-def test_power_boxes_follow_the_live_limits():
-    tab = _tab()
-    tab._on_sample(_reading())
-    assert tab._apu["stapm"].value() == 132
-    tab._on_sample(_reading(stapm=120.0))  # set elsewhere (profile, boot)
-    assert tab._apu["stapm"].value() == 120
-
-
-def test_a_box_being_edited_is_not_overwritten():
-    tab = _tab()
-    tab._on_sample(_reading())
-    tab._apu["stapm"].setValue(110)  # the user's edit, not applied yet
-    tab._on_sample(_reading())
-    assert tab._apu["stapm"].value() == 110
-
-
-def test_after_apply_the_boxes_follow_again():
-    tab = _tab()
-    tab._on_sample(_reading())
-    tab._apu["stapm"].setValue(110)
-    with patch.object(tab, "_run_confirmed", return_value=True):
-        tab._apply_apu()
-    tab._on_sample(_reading(stapm=110.0))
-    tab._on_sample(_reading(stapm=125.0))
-    assert tab._apu["stapm"].value() == 125
-
-
-def test_pbo_boxes_follow_the_live_values():
-    tab = _tab()
-    tab._on_slow({"pbo": PboInfo(ppt_w=155, tdc_a=176, edc_a=200, tctl_c=95, scalar=1, fmax_mhz=4800)})
-    assert tab._pbo["fmax"].value() == 4800
-    tab._on_slow({"pbo": PboInfo(ppt_w=155, tdc_a=176, edc_a=200, tctl_c=95, scalar=1, fmax_mhz=4500)})
-    assert tab._pbo["fmax"].value() == 4500
-
-
 def _visible_texts(tab):
     from PySide6.QtWidgets import QAbstractSpinBox, QComboBox
 
     tab.resize(1200, 3000)
     tab.show()
-    tab._show_advanced(True)
+    for sec in tab._workload_panel._sections.values():
+        sec.toggle.setChecked(True)
     QApplication.processEvents()
     texts = []
     for w in tab.findChildren(QAbstractSpinBox):
@@ -112,65 +78,52 @@ def remembered(tmp_path, monkeypatch):
     return f
 
 
-def _row_shown(tab, key):
-    return not tab._apu_row[key].isHidden() and tab._apu_form.isRowVisible(tab._apu_row[key])
+def _apply(panel, prof, ok=True):
+    from corecycler.profiles import workload as wl
+
+    panel._after_apply(prof, wl.ApplyReport(ok, "Applied" if ok else "failed"))
 
 
-def test_unreadable_boxes_are_shown_as_not_readable(remembered):
+def test_unreadable_values_show_not_readable(remembered):
+    now = _now(_tab())
+    for key in ("stapm_time", "slow_time", "tdc_soc", "edc_soc", "apu_skin", "dgpu_skin", "mode"):
+        assert now[key] == "now not readable", key
+
+
+def test_applied_values_are_remembered_for_this_boot(remembered):
+    from corecycler.profiles import workload as wl
+
     tab = _tab()
-    for key in ("stapm_time", "slow_time", "tdc_soc", "edc_soc", "apu_skin"):
-        assert tab._apu_form.isRowVisible(tab._apu_row[key]), key
-        assert tab._apu[key].text() == "not readable"
-    assert tab._apu_form.isRowVisible(tab._apu_mode)
-    assert tab._apu_mode.currentText() == "not readable"
-
-
-def test_an_untouched_unreadable_box_sends_nothing(remembered):
-    tab = _tab()
-    tab._on_sample(_reading())
-    tab._apu["stapm"].setValue(120)
-    with patch.object(tab, "_run_confirmed", return_value=True) as run:
-        tab._apply_apu()
-    args = run.call_args.args[1]
-    assert "--stapm-time" not in " ".join(args) and "--mode" not in args
-
-
-def test_set_values_are_remembered_for_this_boot(remembered):
-    tab = _tab()
-    tab._apu["stapm_time"].setValue(300)
-    tab._apu_mode.setCurrentText("max-performance")
-    with patch.object(tab, "_run_confirmed", return_value=True):
-        tab._apply_apu()
-    again = _tab()
-    assert again._apu["stapm_time"].value() == 300
-    assert again._apu_mode.currentText() == "max-performance"
-    assert again._apu["slow_time"].text() == "not readable"
+    _apply(tab._workload_panel, wl.WorkloadProfile("p", stapm_time_s=300, mode="max-performance"))
+    again = _now(_tab())
+    assert again["stapm_time"] == "now 300 s (set this boot)"
+    assert again["mode"] == "now max-performance (set this boot)"
+    assert again["slow_time"] == "now not readable"
 
 
 def test_a_failed_apply_remembers_nothing(remembered):
+    from corecycler.profiles import workload as wl
+
     tab = _tab()
-    tab._apu["stapm_time"].setValue(300)
-    with patch.object(tab, "_run_confirmed", return_value=False):
-        tab._apply_apu()
-    assert _tab()._apu["stapm_time"].text() == "not readable"
+    _apply(tab._workload_panel, wl.WorkloadProfile("p", stapm_time_s=300), ok=False)
+    assert _now(_tab())["stapm_time"] == "now not readable"
 
 
 def test_values_from_another_boot_are_forgotten(remembered, monkeypatch):
     import corecycler.gui.zensmu_tab as zt
+    from corecycler.profiles import workload as wl
 
-    tab = _tab()
-    tab._apu["stapm_time"].setValue(300)
-    with patch.object(tab, "_run_confirmed", return_value=True):
-        tab._apply_apu()
+    _apply(_tab()._workload_panel, wl.WorkloadProfile("p", stapm_time_s=300))
     monkeypatch.setattr(zt, "_boot_id", lambda: "boot-b")
-    assert _tab()._apu["stapm_time"].text() == "not readable"
+    assert _now(_tab())["stapm_time"] == "now not readable"
 
 
-def test_unreadable_pbo_edc_is_shown(remembered):
+def test_pbo_values_show_as_now_and_unreadable_ones_as_question_mark(remembered):
     tab = _tab()
     tab._on_slow({"pbo": PboInfo(ppt_w=155, tdc_a=176, edc_a=None, tctl_c=95, scalar=1, fmax_mhz=4450)})
-    assert tab._pbo_form.isRowVisible(tab._pbo_row["edc"])
-    assert tab._pbo["edc"].text() == "not readable"
+    now = _now(tab)
+    assert (now["ppt"], now["tdc"], now["tctl"], now["scalar"]) == ("now 155 W", "now 176 A", "now 95 C", "now 1x")
+    assert now["edc"] == "now ?"
 
 
 # --- "now" labels in the profile editor ------------------------------------------
@@ -206,3 +159,27 @@ def test_now_labels_show_fmax_and_os_mode():
     tab._on_slow({"pbo": PboInfo(fmax_mhz=3550), "fmax_limit": 3400, "os_power_mode": "performance"})
     assert _now(tab)["fmax"] == "now 3400 MHz"
     assert _now(tab)["os_mode"] == "now Performance"
+
+
+def test_fmax_now_says_no_limit_when_unreadable_and_cpus_run_at_their_maximum():
+    tab = _tab()
+    tab._on_slow({"pbo": None, "fmax_limit": None, "cpu_at_max": True})
+    assert _now(tab)["fmax"] == "now no limit"
+    tab._on_slow({"pbo": None, "fmax_limit": None, "cpu_at_max": False})
+    assert _now(tab)["fmax"] == "now ?"
+    tab._on_slow({"pbo": None, "fmax_limit": 3400, "cpu_at_max": False})
+    assert _now(tab)["fmax"] == "now 3400 MHz"
+
+
+def test_cpus_at_hardware_max_is_read_from_cpufreq(tmp_path):
+    from corecycler.power import fmax_floor
+
+    assert fmax_floor.at_hardware_max(tmp_path) is None
+    for n, cur in ((0, 5150000), (1, 5150000)):
+        d = tmp_path / f"cpu{n}" / "cpufreq"
+        d.mkdir(parents=True)
+        (d / "scaling_max_freq").write_text(f"{cur}\n")
+        (d / "cpuinfo_max_freq").write_text("5150000\n")
+    assert fmax_floor.at_hardware_max(tmp_path) is True
+    (tmp_path / "cpu1" / "cpufreq" / "scaling_max_freq").write_text("3400000\n")
+    assert fmax_floor.at_hardware_max(tmp_path) is False
