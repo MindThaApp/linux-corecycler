@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import tomllib
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +15,7 @@ from corecycler.engine import freq_cap
 from corecycler.power import boot_profile, fmax_floor, zenwatt_profile
 from corecycler.power.boot_profile import BootProfile, BootProfileStatus, summary_text
 from corecycler.power.igpu_boot import BootStatus
-from corecycler.power.zensmu import PboInfo, ZenSmu, merge_live
+from corecycler.power.zensmu import PboInfo, ZenSmu
 from corecycler.power.zenwatt_profile import Extras
 from corecycler.systemd_files import MARKER
 
@@ -63,52 +62,6 @@ def test_no_sidecar_and_bad_sidecar(tmp_path):
     assert extras is None and "cpu_clock_limit_mhz" in err
 
 
-def _fake_save(argv, **kw):
-    Path(argv[argv.index("save") + 1]).write_text((FIX / "zensmu_profile.toml").read_text())
-    return MagicMock(returncode=0, stdout="", stderr="")
-
-
-def test_save_writes_toml_with_fast_and_all_core_and_sidecar(tmp_path):
-    side = zenwatt_profile.sidecar_text(Extras(3550, 2600))
-    with patch(RUN, side_effect=_fake_save):
-        ok, _, path = ZenSmu(binary=EXE).save_profile(
-            tmp_path, "full", {c: -20 for c in range(16)}, fast_w=152.0, cores=16, sidecar=side
-        )
-    assert ok and path.name == "full.toml"
-    data = tomllib.loads(path.read_text())
-    assert data["apu"]["fast_w"] == data["pbo"]["ppt_w"] == 154  # zensmu: they must agree on an APU
-    assert data["curve_optimizer"]["all"] == -20 and "per_core" not in data["curve_optimizer"]
-    assert zenwatt_profile.load_sidecar(path) == (Extras(3550, 2600), None)
-
-
-def test_save_never_overwrites_either_file(tmp_path):
-    (tmp_path / "p.toml").write_text("keep toml")
-    (tmp_path / "p (2).zenwatt.json").write_text("keep stray sidecar")
-    side = zenwatt_profile.sidecar_text(Extras(3550, None))
-    with patch(RUN, side_effect=_fake_save):
-        ok, _, path = ZenSmu(binary=EXE).save_profile(tmp_path, "p", sidecar=side)
-    assert ok and path.name == "p (3).toml"
-    assert (tmp_path / "p (3).zenwatt.json").exists()
-    assert (tmp_path / "p.toml").read_text() == "keep toml"
-    assert (tmp_path / "p (2).zenwatt.json").read_text() == "keep stray sidecar"
-
-
-def test_merge_live_uses_telemetry_fast_without_ppt():
-    data = {"apu": {"stapm_w": 60}}
-    merge_live(data, None, 151.6)
-    assert data["apu"]["fast_w"] == 152
-
-
-def test_merge_live_keeps_per_core_when_values_differ_and_never_replaces_fast():
-    data = {"apu": {"fast_w": 90}}
-    merge_live(data, {0: -10, 1: -20}, 152.0, cores=2)
-    assert data["curve_optimizer"]["per_core"] == {"0": -10, "1": -20}
-    assert data["apu"]["fast_w"] == 90
-
-
-# --- apply now ---------------------------------------------------------------------
-
-
 def _zen(fmax=4150.0):
     zen = MagicMock()
     zen.dry_run = False
@@ -122,66 +75,6 @@ def _capper():
     c.clear_ceiling.return_value = True
     c.ceiling_khz.return_value = None
     return c
-
-
-def test_profile_without_sidecar_applies_as_before(tmp_path):
-    toml = _profile(tmp_path)
-    order = []
-    igpu = MagicMock()
-    with patch.object(fmax_floor, "sync", side_effect=lambda *a: order.append("sync") or True) as sync:
-        res = zenwatt_profile.apply_now(toml, lambda: order.append("toml") or True, _zen(), _capper(), igpu)
-    assert res.ok and order == ["toml", "sync"] and sync.called
-    igpu.set_max.assert_not_called()
-    igpu.reset.assert_not_called()
-
-
-def test_apply_runs_every_part_in_order(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(3550, 2600))
-    order = []
-    capper = _capper()
-    capper.set_ceiling.side_effect = lambda khz: order.append(("clock", khz))
-    igpu = MagicMock()
-    igpu.set_max.side_effect = lambda mhz: order.append(("igpu", mhz)) or (True, "ok")
-    res = zenwatt_profile.apply_now(toml, lambda: order.append("toml") or True, _zen(), capper, igpu)
-    assert res.ok, res.message()
-    assert order == ["toml", ("clock", 3550_000), ("igpu", 2600)]
-    assert res.applied == ["ZenSMU profile", "CPU clock limit 3550 MHz", "iGPU clock 2600 MHz"]
-
-
-def test_apply_reports_a_partial_failure_and_stops(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(3550, 2600))
-    capper = _capper()
-    capper.set_ceiling.return_value = "cpu0 scaling_max_freq is not writable"
-    igpu = MagicMock()
-    res = zenwatt_profile.apply_now(toml, lambda: True, _zen(), capper, igpu)
-    assert not res.ok
-    assert res.applied == ["ZenSMU profile"]
-    assert res.failed[0] == "CPU clock limit 3550 MHz" and "not writable" in res.failed[1]
-    assert res.skipped == ["iGPU clock 2600 MHz"]
-    igpu.set_max.assert_not_called()
-    assert "Done: ZenSMU profile" in res.message() and "Not done: iGPU clock 2600 MHz" in res.message()
-
-
-def test_apply_cancelled_toml_writes_nothing_else(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(3550, 2600))
-    capper, igpu = _capper(), MagicMock()
-    res = zenwatt_profile.apply_now(toml, lambda: False, _zen(), capper, igpu)
-    assert res.failed[0] == "ZenSMU profile" and not res.applied
-    capper.set_ceiling.assert_not_called()
-    igpu.set_max.assert_not_called()
-
-
-def test_apply_without_limit_lifts_it_and_resets_igpu(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(None, None))
-    capper, igpu = _capper(), MagicMock()
-    igpu.reset.return_value = (True, "auto")
-    res = zenwatt_profile.apply_now(toml, lambda: True, _zen(), capper, igpu)
-    assert res.ok
-    capper.clear_ceiling.assert_called_once()
-    igpu.reset.assert_called_once()
-
-
-# --- use at boot ---------------------------------------------------------------------
 
 
 def test_boot_apply_writes_expected_config(tmp_path):
@@ -449,7 +342,6 @@ def tab(tmp_path, monkeypatch):
     zen.telemetry.return_value = None
     zen.pbo_get.return_value = PboInfo(fmax_mhz=4150.0)
     zen.persist_status.return_value = None
-    zen.profile_list.return_value = []
     zen.profile_check.return_value = (True, "Profile is valid")
     zen.run_write.return_value = (True, "planned")
     clock = MagicMock()
@@ -606,8 +498,10 @@ def test_new_files_are_handed_to_the_user_and_existing_ones_are_not(tmp_path, as
     zenwatt_profile.duplicate(toml)
     assert sorted(as_sudo_root) == [("a (2).toml", 1000, 1001), ("a (2).zenwatt.json", 1000, 1001)]
     as_sudo_root.clear()
-    with patch(RUN, side_effect=_fake_save):
-        ZenSmu(binary=EXE).save_profile(tmp_path / "profiles", "a", sidecar=zenwatt_profile.sidecar_text(Extras()))
+    from corecycler.profiles import store
+    from corecycler.profiles.workload import WorkloadProfile
+
+    store.create(tmp_path / "profiles", WorkloadProfile("a"))
     assert sorted(n for n, *_ in as_sudo_root) == ["a (3).toml", "a (3).zenwatt.json"]
     as_sudo_root.clear()
     ok, _, new = zenwatt_profile.import_profile(toml, tmp_path / "new" / "dir", _checker())

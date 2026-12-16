@@ -1042,7 +1042,6 @@ class TestGate:
         zen.telemetry.return_value = None
         zen.pbo_get.return_value = None
         zen.persist_status.return_value = None
-        zen.profile_list.return_value = []
         with patch("corecycler.gui.zensmu_tab.threading.Thread"):
             tab = ZenSmuTab(zen, capabilities=frozenset())
         assert tab._run_confirmed("APU limits", zs.CO_RESET) is False

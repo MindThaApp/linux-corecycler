@@ -889,14 +889,29 @@ def _hardware_access_assumed(monkeypatch):
         return
     monkeypatch.setattr(ad, "ensure_access", lambda parent, reason: True)
 
+
 # Tests must never reach real hardware. On a machine where hardware access is
 # set up, the system's privileged tools work without a password, so starting
 # one of them (or writing under /sys or /dev) is refused here; code under test
 # sees a missing tool or a permission error. Fakes in test folders still run.
-_REAL_TOOLS = frozenset({
-    "pkexec", "sudo", "zensmu", "zenwatt-hw", "zenwatt-admin", "zenwatt-extreme", "ryzenadj",
-    "powerprofilesctl", "systemctl", "cpupower", "modprobe", "rmmod", "notify-send", "gio",
-})
+_REAL_TOOLS = frozenset(
+    {
+        "pkexec",
+        "sudo",
+        "zensmu",
+        "zenwatt-hw",
+        "zenwatt-admin",
+        "zenwatt-extreme",
+        "ryzenadj",
+        "powerprofilesctl",
+        "systemctl",
+        "cpupower",
+        "modprobe",
+        "rmmod",
+        "notify-send",
+        "gio",
+    }
+)
 _SYSTEM_DIRS = ("/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/snap/")
 _real_popen_init = subprocess.Popen.__init__
 _real_open = builtins.open

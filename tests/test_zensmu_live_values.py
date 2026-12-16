@@ -18,7 +18,6 @@ def _tab(caps=frozenset({"apu_dptc", "pbo_limits", "pbo_scalar", "fmax_boost_lim
     zen.telemetry.return_value = None
     zen.pbo_get.return_value = None
     zen.persist_status.return_value = None
-    zen.profile_list.return_value = []
     clock = MagicMock()
     clock.read.return_value = None
     with patch("corecycler.gui.zensmu_tab.threading.Thread"):

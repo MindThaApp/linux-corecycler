@@ -119,16 +119,6 @@ def load_sidecar(toml: Path) -> tuple[Extras | None, str | None]:
         return None, f"{path.name}: {e}"
 
 
-def capture_extras(capper, igpu_clock) -> Extras:
-    """The live values: the Linux clock limit in force and a manual iGPU cap."""
-    from corecycler.power import fmax_floor
-
-    limit = fmax_floor.limit_mhz(capper)
-    st = igpu_clock.read() if igpu_clock is not None else None
-    igpu = st.od_max if st is not None and st.level == "manual" else None
-    return Extras(limit, igpu, os_power_mode.get())
-
-
 def files(toml: Path) -> list[Path]:
     """The profile's files that exist: the TOML and, when present, its sidecar."""
     return [p for p in (toml, sidecar_path(toml)) if p.exists()]
@@ -176,76 +166,6 @@ def run_steps(steps: list[tuple[str, Callable[[], tuple[bool, str]]]], res: Step
             return res
         res.applied.append(name)
     return res
-
-
-# --- apply now ----------------------------------------------------------------
-
-
-def apply_now(
-    toml: Path,
-    apply_toml: Callable[[], bool],
-    zen,
-    capper,
-    igpu_clock,
-) -> Steps:
-    """Apply every part of a profile, in order: the ZenSMU TOML (its own
-    preview and confirm in ``apply_toml``), then the CPU clock limit, then the
-    iGPU clock, then the OS power mode when the profile has one. Stops at the first failure and says what went through.
-
-    A failed clock limit leaves the CPUs uncapped (FreqCapper undoes itself)
-    and a failed iGPU write resets it to automatic (IgpuClock); the ZenSMU
-    part stays and can be undone with Undo > Roll back.
-    """
-    from corecycler.power import fmax_floor
-    from corecycler.power.zensmu import profile_fmax
-
-    extras, err = load_sidecar(toml)
-    res = Steps()
-    if err:
-        res.failed = ("ZenWatt settings file", err)
-        res.skipped = ["ZenSMU profile", "CPU clock limit", "iGPU clock", "OS power mode"]
-        return res
-
-    def toml_step() -> tuple[bool, str]:
-        return (True, "") if apply_toml() else (False, "not applied")
-
-    if extras is None:
-        # A plain ZenSMU profile: exactly the old path.
-        def sync() -> tuple[bool, str]:
-            if fmax_floor.sync(zen, capper):
-                return True, ""
-            return False, "the Linux clock limit could not be lifted; it is retried at the next start"
-
-        return run_steps([("ZenSMU profile", toml_step), ("clock limit check", sync)])
-
-    def clock_step() -> tuple[bool, str]:
-        limit = extras.cpu_clock_limit_mhz
-        if limit is None:
-            return (True, "") if fmax_floor.lift(capper) else (False, "the Linux clock limit could not be lifted")
-        back = fmax_floor.read_fmax(zen)
-        smu = profile_fmax(toml) or back or limit
-        r = fmax_floor.finish(zen, int(limit), int(smu), back, capper)
-        return r.ok, r.message
-
-    def igpu_step() -> tuple[bool, str]:
-        mhz = extras.igpu_max_mhz
-        if mhz is None:
-            if igpu_clock.read() is None:
-                return True, ""  # no iGPU: nothing to set back to automatic
-            return igpu_clock.reset()
-        return igpu_clock.set_max(mhz)
-
-    limit = extras.cpu_clock_limit_mhz
-    igpu = extras.igpu_max_mhz
-    steps = [
-        ("ZenSMU profile", toml_step),
-        (f"CPU clock limit {limit} MHz" if limit else "CPU clock limit off", clock_step),
-        (f"iGPU clock {igpu} MHz" if igpu else "iGPU clock automatic", igpu_step),
-    ]
-    mode = extras.os_power_mode
-    if mode is not None:  # not set: leave the OS mode alone, no step
-        steps.append((f"OS power mode {os_power_mode.LABELS[mode]}", lambda: os_power_mode.set_mode(mode)))
-    return run_steps(steps)
 
 
 # --- use at boot ----------------------------------------------------------------

@@ -25,7 +25,6 @@ def _tab():
     zen.telemetry.return_value = None
     zen.pbo_get.return_value = None
     zen.persist_status.return_value = None
-    zen.profile_list.return_value = []
     clock = MagicMock()
     clock.read.return_value = None
     with patch("corecycler.gui.zensmu_tab.threading.Thread"):

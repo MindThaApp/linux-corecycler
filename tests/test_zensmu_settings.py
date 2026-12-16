@@ -161,7 +161,6 @@ def test_app_dry_run_never_calls_subprocess():
     with patch(RUN) as run:
         assert z.run_write(["rollback"])[0] is True
         assert z.run_write(["rollback"], preview=True)[0] is True
-        assert z.save_profile(Path("/nonexistent/x"), "a")[0] is True
         run.assert_not_called()
 
 
@@ -204,14 +203,6 @@ def test_profile_check_validate_and_diff():
         assert _zen().profile_check("diff", Path("/p.toml"))[0] is True
 
 
-def test_profile_list_parses(tmp_path):
-    out = json.dumps({"dir": "x", "profiles": [{"name": "a.toml", "path": "/x/a.toml", "valid": True}]})
-    with patch(RUN, return_value=_ok(out)) as run:
-        rows = _zen().profile_list(tmp_path)
-    assert rows[0]["name"] == "a.toml"
-    assert run.call_args.args[0] == [EXE, "profile", "list", "--dir", str(tmp_path), "--json"]
-
-
 def test_unique_path_never_overwrites(tmp_path):
     (tmp_path / "p.toml").write_text("x")
     assert unique_path(tmp_path, "p").name == "p (2).toml"
@@ -223,29 +214,6 @@ def test_dump_toml_roundtrip():
     data = tomllib.loads((FIX / "zensmu_profile.toml").read_text())
     data["curve_optimizer"]["per_core"] = {"0": -15, "3": -20}
     assert tomllib.loads(dump_toml(data)) == data
-
-
-def _fake_save(captured):
-    def run(argv, **kw):
-        captured.append(argv)
-        Path(argv[argv.index("save") + 1]).write_text((FIX / "zensmu_profile.toml").read_text())
-        return _ok()
-
-    return run
-
-
-def test_save_profile_merges_tuned_co_and_keeps_existing(tmp_path):
-    (tmp_path / "tuned.toml").write_text("keep me")
-    calls: list = []
-    with patch(RUN, side_effect=_fake_save(calls)):
-        ok, _, path = _zen().save_profile(tmp_path, "tuned", {2: -18, 0: -10})
-    assert ok and path is not None and path.name == "tuned (2).toml"
-    assert (tmp_path / "tuned.toml").read_text() == "keep me"
-    data = tomllib.loads(path.read_text())
-    assert data["curve_optimizer"]["per_core"] == {"0": -10, "2": -18}
-    assert data["curve_optimizer"]["igpu"] == 0
-    assert data["pbo"]["ppt_w"] == 154
-    assert calls[0][:3] == [EXE, "profile", "save"] and calls[0][-2:] == ["-y", "-q"]
 
 
 # --- tab ---------------------------------------------------------------------
@@ -268,7 +236,6 @@ def _tab(app, caps, zen=None, igpu_clock=None, igpu_boot=None):
     zen.telemetry.return_value = None
     zen.pbo_get.return_value = None
     zen.persist_status.return_value = None
-    zen.profile_list.return_value = []
     with patch("corecycler.gui.zensmu_tab.threading.Thread"):
         tab = ZenSmuTab(zen, capabilities=caps, igpu_clock=igpu_clock, igpu_boot=igpu_boot)
     tab._set_co_bounds(ZenInfo(caps=caps, physical_cores=4, co_soft_min=-35))
