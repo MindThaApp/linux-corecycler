@@ -170,6 +170,17 @@ class TestClockGuard:
 
 
 class TestZenSmuTab:
+    def test_pbo_fmax_goes_through_the_guard(self):
+        from tests.test_zensmu_settings import _tab as zen_tab
+
+        tab, zen = zen_tab(_qapp(), frozenset({"pbo_limits", "fmax_boost_limit"}))
+        seen = []
+        tab._clock_guard = lambda apply, **kw: seen.append(kw) or False
+        tab._pbo["fmax"].setValue(5300)
+        tab._apply_pbo()
+        assert seen == [{"new_fmax": 5300.0}]
+        zen.run_write.assert_not_called()
+
     def test_panic_checkbox_installs_after_confirm_and_removes(self, monkeypatch):
         from corecycler import panic_shortcut as ps
         from corecycler.gui import zensmu_tab as zt

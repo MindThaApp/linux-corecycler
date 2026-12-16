@@ -210,12 +210,14 @@ class ProfilesPanel(QGroupBox):
         ):
             form.addRow(label, w)
         # These values only reach the chip when the profile is applied or tried
-        # (Try now); the "now" labels show what the chip is running.
+        # (Try now); the "now" labels show what the chip is running. The live
+        # boxes further down (Live on the chip) change other settings at once.
         self._editor_box = QGroupBox(EDITOR_TITLE)
         self._editor_box.setToolTip(
             "Editing these values only changes the saved profile. Press Save, then Apply above to send "
             'the profile to the chip, or Try now to send these values without saving. The grey "now" '
-            "labels show what the chip runs right now."
+            "labels show what the chip runs right now. Settings this editor lacks (STAPM time, PBO limits, "
+            "and so on) are in Live on the chip further down."
         )
         ev = QVBoxLayout(self._editor_box)
         ev.addLayout(form)
