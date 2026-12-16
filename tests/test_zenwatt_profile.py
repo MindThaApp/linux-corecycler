@@ -576,6 +576,9 @@ def test_tab_use_at_boot_with_built_in_stock(tab, tmp_path):
     writes = [c.args[0] for c in tab._zen.run_write.call_args_list]
     assert ["persist", "save", "--from", str(path), "--enable"] in writes
     assert tab._boot_profile.status().name == "Stock"
+    from corecycler.profiles import board_defaults
+
+    assert not board_defaults.profile_sets_power(path)  # Stock at boot writes no power values
     tab._boot_prof = tab._boot_profile.status()
     panel.reload()
     assert "(at boot)" in panel._list.item(0).text()
@@ -594,6 +597,6 @@ def test_tab_use_at_boot_with_stock_writes_files_only_after_confirm(tab, tmp_pat
     with patch(YES, return_value=QMessageBox.StandardButton.No) as ask:
         tab._use_at_boot()
     text = ask.call_args.args[2]
-    assert "Left at the firmware default:" in text and "SoC EDC" in text and "STAPM" in text  # fused not read
+    assert "makes no power writes" in text and "firmware default" in text
     assert not path.exists()
     assert not [c for c in tab._zen.run_write.call_args_list if "--enable" in c.args[0] and not c.kwargs.get("preview")]

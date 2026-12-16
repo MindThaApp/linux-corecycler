@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
+import tempfile
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -55,7 +56,7 @@ from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode,
 from corecycler.power.igpu_clock import IgpuClock
 from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ
 from corecycler.power.zensmu import APU_MODES, ZenSmu
-from corecycler.profiles import builtin, store
+from corecycler.profiles import board_defaults, builtin, store
 from corecycler.profiles import results as res
 from corecycler.profiles import workload as wl
 from corecycler.profiles.autoswitch import POLL_SECONDS, AutoSwitcher
@@ -224,6 +225,7 @@ class ProfilesPanel(QGroupBox):
         allow_extreme: Callable[[], bool] | None = None,
         capper: Callable[[], FreqCapper | None] | None = None,
         cpu_sysfs: Path | None = None,
+        defaults_base: Path | None = None,
     ) -> None:
         super().__init__("Profiles")
         self._cpu_sysfs = cpu_sysfs  # None: the real /sys (tests give a fake tree)
@@ -240,8 +242,9 @@ class ProfilesPanel(QGroupBox):
         self._async = async_io
         self._results: list[res.TuningResult] = []
         self._entries: list[store.Entry] = []
-        self._fused: dict | None = None  # the chip's factory values, once read
-        self._builtin = builtin.entry(builtin.stock_profile(None), self._dir)
+        self._defaults_base = defaults_base  # None: the app's own data folder
+        self._defaults: dict | None = board_defaults.load(defaults_base)  # this PC's recorded firmware defaults
+        self._builtin = builtin.entry(builtin.stock_profile(self._defaults), self._dir)
         self._at_note_shown = False
         self._ready_said: str | None = None
         self._tips: dict[str, str] = {}  # button tooltips, restored when Stock is not selected
@@ -682,15 +685,20 @@ class ProfilesPanel(QGroupBox):
         """Stock and Max hints from the chip's factory values and the iGPU range."""
         for row in self._stock_rows.values():
             row.refresh(fused=fused)
-        if fused is not None and fused != self._fused:
-            self._fused = fused
-            self._builtin = builtin.entry(builtin.stock_profile(fused), self._dir)
-            if self._list.count() and self._list.item(0).data(Qt.ItemDataRole.UserRole) == builtin.STOCK_KEY:
-                self._list.item(0).setText(self._stock_text())  # the out-of-date label follows the values
-            if self._is_stock():
-                self._load_editor()
         if igpu_max is not None:
             self._igpu_stock.refresh(max_v=igpu_max)
+
+    def reload_defaults(self) -> None:
+        """Re-read this PC's recorded defaults (after a clean boot reading was stored) and rebuild Stock."""
+        defaults = board_defaults.load(self._defaults_base)
+        if defaults == self._defaults:
+            return
+        self._defaults = defaults
+        self._builtin = builtin.entry(builtin.stock_profile(defaults), self._dir)
+        if self._list.count() and self._list.item(0).data(Qt.ItemDataRole.UserRole) == builtin.STOCK_KEY:
+            self._list.item(0).setText(self._stock_text())  # the out-of-date label follows the values
+        if self._is_stock():
+            self._load_editor()
 
     def set_caps(self, caps: frozenset[str]) -> None:
         """Grey out fields this CPU cannot set (unknown capabilities: all stay on)."""
@@ -803,7 +811,7 @@ class ProfilesPanel(QGroupBox):
         boot = boot if boot is not None else self._boot_source()
         at_boot = ""
         if zenwatt_profile.same_file(boot, self._builtin.path):
-            current = builtin.is_current(self._builtin.profile, self._dir, self._results)
+            current = builtin.is_current(builtin.for_boot(self._builtin.profile), self._dir, self._results)
             at_boot = " (at boot)" if current else " (at boot, out of date: press Use at boot again)"
         return f"[Proven] {builtin.label(e.name for e in self._entries)}{at_boot}"
 
@@ -829,8 +837,12 @@ class ProfilesPanel(QGroupBox):
         return self._is_stock()
 
     def stock_snapshot(self) -> wl.WorkloadProfile:
-        """Stock as it is now; Use at boot validates, shows and writes this one object."""
+        """Stock as it is now (Apply, Export)."""
         return copy.deepcopy(self._builtin.profile)
+
+    def stock_boot_snapshot(self) -> wl.WorkloadProfile:
+        """Stock as the boot profile, no power writes; Use at boot validates, shows and writes this one object."""
+        return builtin.for_boot(self._builtin.profile)
 
     def stock_files(self, into: Path | None = None, prof: wl.WorkloadProfile | None = None) -> Path | None:
         """Write the built-in Stock's files: beside the profiles folder, or into a scratch
@@ -842,7 +854,7 @@ class ProfilesPanel(QGroupBox):
             return None
 
     def stock_refusal(self) -> str | None:
-        return builtin.refusal(self._builtin.profile, self._fused)
+        return builtin.refusal(self._builtin.profile, self._defaults)
 
     def select_path(self, path: str | Path | None) -> None:
         for i in range(self._list.count()):
@@ -918,7 +930,7 @@ class ProfilesPanel(QGroupBox):
         self._show_core_limits(p.core_max_mhz, p.fmax_mhz)
         if p.core_max_error:
             self._say(p.core_max_error)
-        if stock and (note := builtin.unknown_note(p, self._fused)):
+        if stock and (note := builtin.unknown_note(p, self._defaults)):
             self._say(note)
         self._name.setText(p.name)
         for combo, rid in ((self._cpu, p.cpu_result), (self._gpu, p.gpu_result)):
@@ -1147,9 +1159,12 @@ class ProfilesPanel(QGroupBox):
         dest, _ = QFileDialog.getSaveFileName(
             self, "Export profile", suggested, "ZenWatt profile (*.zenwatt-profile.zip)"
         )
-        if dest:
-            if stock and self.stock_files() is None:  # written only now the user has chosen a file
-                return
+        if dest and stock:  # written only now the user has chosen a file, to a scratch folder
+            with tempfile.TemporaryDirectory(prefix="zenwatt-stock-") as tmp:
+                scratch = self.stock_files(Path(tmp))
+                if scratch is not None:
+                    self._say(zenwatt_profile.export_bundle(scratch, Path(dest), overwrite=True)[1])
+        elif dest:
             self._say(zenwatt_profile.export_bundle(path, Path(dest), overwrite=True)[1])
 
     def _import(self) -> None:
@@ -1452,7 +1467,7 @@ class ProfilesPanel(QGroupBox):
             return rep.ok
 
         def ready(name: str) -> bool:
-            why = builtin.refusal(self._builtin.profile, self._fused) if name == builtin.STOCK_ID else None
+            why = builtin.refusal(self._builtin.profile, self._defaults) if name == builtin.STOCK_ID else None
             if why is None:
                 self._ready_said = None
             elif self._ready_said != name:  # once per wanted profile, like the switcher's own log

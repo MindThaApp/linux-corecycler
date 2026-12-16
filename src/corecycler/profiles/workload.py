@@ -522,11 +522,12 @@ def _write_step(
 ) -> tuple[bool, str]:
     """One zensmu write. A factory-valued step goes without ``--allow-extreme`` first (no admin
     password); only a refusal by the soft-limit guard retries it with the flag, for that step alone."""
+    kw = {"preview": True} if preview else {}
     use = _extreme(s.argv, allow_extreme) or i in escalated
-    ok, text = zensmu.run_write(list(s.argv), allow_extreme=use, preview=preview)
+    ok, text = zensmu.run_write(list(s.argv), allow_extreme=use, **kw)
     if not ok and s.extreme and not use and _guard_refused(text):
         escalated.add(i)
-        ok, text = zensmu.run_write(list(s.argv), allow_extreme=True, preview=preview)
+        ok, text = zensmu.run_write(list(s.argv), allow_extreme=True, **kw)
     return ok, text
 
 

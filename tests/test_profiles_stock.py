@@ -18,17 +18,29 @@ from corecycler.profiles.results import STOCK_CPU, STOCK_GPU, list_results
 Q = "corecycler.gui.profiles_panel.QMessageBox.question"
 YES = QMessageBox.StandardButton.Yes
 NO = QMessageBox.StandardButton.No
-FUSED = {
-    "tdp_w": 120,
-    "slow_w": 140,
-    "fast_w": 160,
-    "ppt_w": 160,
-    "apu_slow_w": 80,
-    "vdd_tdc_a": 200,
-    "soc_tdc_a": 30,
-    "tjmax_c": 100,
-    "edc_a": 300,
+DEF = {
+    "stapm": 120,
+    "slow": 140,
+    "fast": 160,
+    "apu_slow": 80,
+    "ppt": 160,
+    "tdc": 200,
+    "edc": 300,
+    "tctl": 100,
+    "scalar": 1,
 }
+REC = {"values": DEF, "recorded_at": "2026-12-16T10:00:00+00:00", "boot_id": "b1"}
+# What the chip's fused data reports; Stock no longer uses it for power values.
+FUSED = {"tdp_w": 55, "slow_w": 70, "fast_w": 80, "ppt_w": 80, "edc_a": None}
+
+
+def _record(p, values, boot="b1"):
+    """Store a board-defaults record where the panel reads it, then let the panel pick it up."""
+    base = p._defaults_base
+    base.mkdir(parents=True, exist_ok=True)
+    rec = {"schema": 1, "boot_id": boot, "recorded_at": "2026-12-16T10:00:00+00:00", "values": values}
+    (base / "board-defaults.json").write_text(json.dumps(rec))
+    p.reload_defaults()
 
 
 def _mk(tmp_path):
@@ -42,7 +54,7 @@ def _mk(tmp_path):
     ig.set_max.return_value = (True, "ok")
     return ProfilesPanel(
         zen, ig, base=tmp_path, snapshot_rows=lambda: [], is_tuning=lambda: False, async_io=False,
-        directory=tmp_path / "profiles",
+        directory=tmp_path / "profiles", defaults_base=tmp_path / "data",
     )  # fmt: skip
 
 
@@ -51,7 +63,7 @@ def panel(tmp_path, monkeypatch):
     monkeypatch.setattr(fmax_floor, "hardware_max_mhz", lambda base=None: 5100)
     monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 4150)
     p = _mk(tmp_path)
-    p.refresh_stock(fused=FUSED)
+    _record(p, DEF)
     return p
 
 
@@ -97,7 +109,7 @@ def test_user_profile_named_stock_coexists(tmp_path, monkeypatch):
 
 
 def test_stock_plan_lifts_everything(panel, monkeypatch, tmp_path):
-    prof = builtin.stock_profile(FUSED)
+    prof = builtin.stock_profile(REC)
     assert (prof.stapm_w, prof.slow_w, prof.fast_w) == (120, 140, 160)
     assert (prof.cpu_result, prof.gpu_result) == (STOCK_CPU, STOCK_GPU)
     assert prof.fmax_mhz == 5100 and prof.igpu_max_mhz == stock_values.stock("igpu_clk") == 2900
@@ -118,14 +130,16 @@ def test_stock_plan_lifts_everything(panel, monkeypatch, tmp_path):
 
 
 def test_stock_resets_every_field_with_a_known_stock_value():
-    prof = builtin.stock_profile(FUSED)
+    prof = builtin.stock_profile(REC)
     assert (prof.ppt_w, prof.tdc_a, prof.edc_a, prof.tctl_c) == (160, 200, 300, 100)
-    assert (prof.apu_slow_w, prof.tdc_soc_a, prof.scalar) == (80, 30, 1)
-    assert builtin.refusal(prof, FUSED) is None
+    assert (prof.apu_slow_w, prof.scalar) == (80, 1)
+    assert prof.tdc_soc_a is None  # zensmu cannot read it back, so it is not recorded
+    assert builtin.refusal(prof, REC) is None
     # No stock value exists for these: they stay Not set, and the note names them.
     for attr in ("stapm_time_s", "slow_time_s", "edc_soc_a", "apu_skin_c", "dgpu_skin_c", "mode"):
         assert getattr(prof, attr) is None
-    assert "SoC EDC" in builtin.unknown_note(prof, FUSED)
+    note = builtin.unknown_note(prof, REC)
+    assert "SoC EDC" in note and "SoC TDC" in note and "recorded 2026-12-16" in note
     labels = [s.label for s in _plan(prof, list_results(rows=[])).steps]
     assert any("Set PBO" in t and "ppt 160" in t and "scalar 1" in t for t in labels)
     assert any("Set APU" in t and "apu_slow 80" in t for t in labels)
@@ -134,18 +148,17 @@ def test_stock_resets_every_field_with_a_known_stock_value():
 def test_unknown_fused_refuses_apply_try_and_says_why(unfed):
     assert builtin.stock_profile(None).stapm_w is None
     _select(unfed, builtin.STOCK_KEY)
-    assert "Factory values not read yet" in unfed._status.text()
+    assert "default power limits aren't recorded yet" in unfed._status.text()
     with patch(Q) as q:
         for action in (unfed._apply, unfed._try_now):
             action()
-            assert "Factory values not read yet" in unfed._status.text()
+            assert "default power limits aren't recorded yet" in unfed._status.text()
     q.assert_not_called()
     unfed._zen.run_write.assert_not_called()
 
 
 def test_a_missing_core_field_after_the_read_refuses(unfed):
-    partial = {k: v for k, v in FUSED.items() if k != "tdp_w"}
-    unfed.refresh_stock(fused=partial)
+    _record(unfed, {k: v for k, v in DEF.items() if k != "stapm"})
     _select(unfed, builtin.STOCK_KEY)
     with patch(Q) as q:
         unfed._apply()
@@ -156,7 +169,7 @@ def test_a_missing_core_field_after_the_read_refuses(unfed):
 def test_unreadable_hardware_max_refuses(tmp_path, monkeypatch):
     monkeypatch.setattr(fmax_floor, "hardware_max_mhz", lambda base=None: None)
     p = _mk(tmp_path)
-    p.refresh_stock(fused=FUSED)
+    _record(p, DEF)
     _select(p, builtin.STOCK_KEY)
     with patch(Q) as q:
         p._apply()
@@ -165,7 +178,7 @@ def test_unreadable_hardware_max_refuses(tmp_path, monkeypatch):
 
 
 def test_fmax_uses_the_same_hardware_max_as_the_clock_limit(panel):
-    prof = builtin.stock_profile(FUSED)
+    prof = builtin.stock_profile(REC)
     assert prof.fmax_mhz == fmax_floor.hardware_max_mhz() and prof.clock_limit_mhz is None
 
 
@@ -179,7 +192,7 @@ def test_auto_switch_skips_stock_until_ready_then_applies(unfed):
     assert sw.poll() is None and sw.current is None
     unfed._zen.run_write.assert_not_called()
     assert sw.poll() is None  # still waiting, and retried each poll
-    unfed.refresh_stock(fused=FUSED)
+    _record(unfed, DEF)
     applied = []
     ok = wl.ApplyReport(True, "ok") if hasattr(wl, "ApplyReport") else None
     with patch("corecycler.gui.profiles_panel.wl.apply", lambda prof, *a, **k: applied.append(prof.name) or ok):
@@ -226,15 +239,19 @@ def test_stock_files_are_written_only_on_confirm_and_once(panel, tmp_path):
         dest = tmp_path / "out.zenwatt-profile.zip"
         with patch("corecycler.gui.profiles_panel.QFileDialog.getSaveFileName", return_value=(str(dest), "")):
             panel._export()
-    assert calls == [1] and path.exists() and dest.exists()
+    assert calls == [1] and dest.exists() and not path.exists()  # exported from a scratch copy
 
 
-def test_stock_at_boot_shows_out_of_date_when_values_change(panel, tmp_path):
-    path = panel.stock_files()
+def test_stock_at_boot_is_current_while_defaults_change_and_stale_when_the_file_differs(panel):
+    path = panel.stock_files(None, panel.stock_boot_snapshot())
     panel._boot_source = lambda: str(path)
     panel._fill_profiles()
     assert panel._list.item(0).text() == "[Proven] Stock (at boot)"
-    panel.refresh_stock(fused={**FUSED, "tdp_w": 110})
+    _record(panel, {**DEF, "stapm": 110})  # boot Stock makes no power writes, so this changes nothing
+    assert panel._list.item(0).text() == "[Proven] Stock (at boot)"
+    path.write_text(path.read_text().replace("balanced", "performance"))
+    sidecar = zenwatt_profile.sidecar_path(path)
+    sidecar.write_text(sidecar.read_text().replace("balanced", "performance"))
     panel._fill_profiles()
     assert "at boot, out of date: press Use at boot again" in panel._list.item(0).text()
 
@@ -248,7 +265,7 @@ def test_rename_references_leaves_the_stock_rule_alone(tmp_path):
 
 def test_fused_values_reach_the_editor(panel):
     _select(panel, builtin.STOCK_KEY)
-    panel.refresh_stock(fused=FUSED)
+    _record(panel, DEF)
     assert panel._stapm.opt() == 120 and panel._fast.opt() == 160 and panel._fmax.opt() == 5100
 
 
@@ -341,13 +358,13 @@ def test_selected_path_for_boot_is_beside_the_folder(panel, tmp_path):
     assert not list((tmp_path / "profiles").glob("Stock*"))
 
 
-NULL_EDC = {**FUSED, "edc_a": None}
+NULL_EDC = {k: v for k, v in DEF.items() if k != "edc"}
 
 
 def test_a_null_edc_does_not_block_stock(unfed):
-    unfed.refresh_stock(fused=NULL_EDC)
+    _record(unfed, NULL_EDC)
     prof = unfed.stock_snapshot()
-    assert prof.edc_a is None and builtin.refusal(prof, NULL_EDC) is None
+    assert prof.edc_a is None and builtin.refusal(prof, REC) is None
     _select(unfed, builtin.STOCK_KEY)
     with patch(Q, return_value=NO) as q:
         unfed._apply()
@@ -359,22 +376,13 @@ def test_a_null_edc_does_not_block_stock(unfed):
 
 
 def test_status_after_apply_names_the_leftovers(unfed):
-    unfed.refresh_stock(fused=NULL_EDC)
+    _record(unfed, NULL_EDC)
     prof = unfed.stock_snapshot()
     unfed._after_apply(prof, wl.ApplyReport(True, "Applied Stock"))
     assert unfed._status.text().startswith("Applied Stock; left as they were: EDC")
     other = wl.WorkloadProfile(name="Mine")
     unfed._after_apply(other, wl.ApplyReport(True, "Applied Mine"))
     assert unfed._status.text() == "Applied Mine"
-
-
-def test_list_label_follows_the_values_when_they_arrive(unfed):
-    path = unfed.stock_files()
-    unfed._boot_source = lambda: str(path)
-    unfed.refresh_stock(fused=FUSED)
-    unfed._fill_profiles()
-    unfed.refresh_stock(fused={**FUSED, "tdp_w": 110})  # no refill: the item itself is updated
-    assert "out of date" in unfed._list.item(0).text()
 
 
 def test_not_ready_is_said_once_per_wanted_profile(unfed, caplog):
@@ -390,8 +398,8 @@ def test_not_ready_is_said_once_per_wanted_profile(unfed, caplog):
         for _ in range(4):
             sw.poll()
     assert len([r for r in caplog.records if "not ready" in r.message]) == 1
-    assert len(says) == 1 and "Factory values not read yet" in says[0]
-    unfed.refresh_stock(fused=FUSED)
+    assert len(says) == 1 and "default power limits aren't recorded yet" in says[0]
+    _record(unfed, DEF)
     with patch("corecycler.gui.profiles_panel.wl.apply", lambda *a, **k: wl.ApplyReport(True, "ok")):
         assert sw.poll() == builtin.STOCK_ID
     assert unfed._ready_said is None
@@ -399,7 +407,7 @@ def test_not_ready_is_said_once_per_wanted_profile(unfed, caplog):
 
 def test_only_stock_plans_carry_the_extreme_flag(tmp_path):
     results = list_results(base=tmp_path, rows=[])
-    stock = builtin.stock_profile(FUSED)
+    stock = builtin.stock_profile(REC)
     user = copy.deepcopy(stock)
     user.factory = False
     limit_steps = lambda plan: [s for s in plan.steps if s.argv and s.fmax is None and s.argv[0] in ("apu", "pbo")]  # noqa: E731
@@ -439,13 +447,13 @@ def _ppt_ext(calls):
 
 def test_stock_applies_without_extreme_when_the_guard_does_not_refuse(tmp_path):
     results = list_results(base=tmp_path, rows=[])
-    rep, calls = _run_apply(builtin.stock_profile(FUSED), results)
+    rep, calls = _run_apply(builtin.stock_profile(REC), results)
     assert rep.ok and _ppt_ext(calls) == [False, False]  # preview and write; no zenwatt-extreme, no password
 
 
 def test_only_the_refused_step_escalates(tmp_path):
     results = list_results(base=tmp_path, rows=[])
-    rep, calls = _run_apply(builtin.stock_profile(FUSED), results, "value exceeds the soft limit; use --allow-extreme")
+    rep, calls = _run_apply(builtin.stock_profile(REC), results, "value exceeds the soft limit; use --allow-extreme")
     assert rep.ok
     assert _ppt_ext(calls) == [False, True, True]  # preview refused, retried with the flag, then written
     # the other steps (e.g. the Fmax step and the APU limits) keep their own rule
@@ -454,14 +462,14 @@ def test_only_the_refused_step_escalates(tmp_path):
 
 def test_another_preview_failure_stays_a_failure(tmp_path):
     results = list_results(base=tmp_path, rows=[])
-    rep, calls = _run_apply(builtin.stock_profile(FUSED), results, "zensmu: device busy")
+    rep, calls = _run_apply(builtin.stock_profile(REC), results, "zensmu: device busy")
     assert not rep.ok and "device busy" in rep.message
     assert _ppt_ext(calls) == [False]  # one preview, no retry with the flag
 
 
 def test_a_user_profile_never_escalates_by_itself(tmp_path):
     results = list_results(base=tmp_path, rows=[])
-    user = copy.deepcopy(builtin.stock_profile(FUSED))
+    user = copy.deepcopy(builtin.stock_profile(REC))
     user.factory = False
     rep, calls = _run_apply(user, results, "exceeds the soft limit; use --allow-extreme")
     assert not rep.ok and _ppt_ext(calls) == [False]
@@ -475,7 +483,154 @@ def test_stock_copy_is_an_ordinary_profile(panel, tmp_path):
 
 def test_boot_writes_the_same_stock_that_was_checked(panel, tmp_path):
     snap = panel.stock_snapshot()
-    panel.refresh_stock(fused={**FUSED, "tdp_w": 99})  # values change after the dialog was built
+    _record(panel, {**DEF, "stapm": 99})  # values change after the dialog was built
     path = panel.stock_files(None, snap)
     assert store.load(path).stapm_w == 120
     assert panel.stock_snapshot().stapm_w == 99
+
+
+# --- recording this PC's defaults -------------------------------------------------------------
+
+
+from corecycler.power import power_writes  # noqa: E402
+from corecycler.profiles import board_defaults  # noqa: E402
+
+PERSIST_OFF = {"service_enabled": False, "active_profile_path": "/etc/zensmu/active.toml"}
+READING = MagicMock(stapm_limit_w=120.0, slow_limit_w=140.0, fast_limit_w=160.0, apu_slow_limit_w=80.0)
+PBO = MagicMock(ppt_w=160.0, tdc_a=200.0, edc_a=None, tctl_c=100.0, scalar=1.0)
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    monkeypatch.setattr(power_writes, "boot_id", lambda: "boot-2")
+    return tmp_path / "data"
+
+
+def _rec(board, **kw):
+    return board_defaults.record_if_clean(READING, PBO, kw.get("persist", PERSIST_OFF), kw.get("src"), base=board)
+
+
+def test_clean_first_read_is_recorded(board):
+    assert _rec(board) is None
+    data = board_defaults.load(board)
+    assert data["boot_id"] == "boot-2" and data["recorded_at"]
+    assert data["values"] == {
+        "stapm": 120.0,
+        "slow": 140.0,
+        "fast": 160.0,
+        "apu_slow": 80.0,
+        "ppt": 160.0,
+        "tdc": 200.0,
+        "tctl": 100.0,
+        "scalar": 1.0,
+    }  # the null EDC is left out
+
+
+def test_an_app_write_this_boot_makes_the_reading_unclean(board):
+    power_writes.mark(board)
+    assert "power write" in _rec(board)
+    assert board_defaults.load(board) is None
+
+
+def test_the_marker_is_per_boot(board, monkeypatch):
+    monkeypatch.setattr(power_writes, "boot_id", lambda: "boot-1")
+    power_writes.mark(board)
+    assert power_writes.written_this_boot(board)
+    monkeypatch.setattr(power_writes, "boot_id", lambda: "boot-2")
+    assert not power_writes.written_this_boot(board)
+    assert _rec(board) is None
+
+
+def test_remembered_values_make_it_unclean(board):
+    assert board_defaults.record_if_clean(READING, PBO, PERSIST_OFF, None, remembered=True, base=board)
+    assert board_defaults.load(board) is None
+
+
+def _boot_toml(tmp_path, body):
+    f = tmp_path / "boot.toml"
+    f.write_text(body)
+    return f
+
+
+def test_a_boot_profile_that_sets_power_makes_it_unclean(board, tmp_path):
+    src = _boot_toml(tmp_path, "[apu]\nstapm_w = 100\n")
+    assert "boot profile" in _rec(board, src=str(src))
+    active = _boot_toml(tmp_path, "[pbo]\nppt_w = 150\n")
+    on = {"service_enabled": True, "active_profile_path": str(active)}
+    assert "boot profile" in _rec(board, persist=on)
+    assert board_defaults.load(board) is None
+
+
+def test_a_boot_profile_without_power_values_is_clean(board, tmp_path):
+    src = _boot_toml(tmp_path, "[pbo]\nfmax_mhz = 5000\n")
+    on = {"service_enabled": True, "active_profile_path": str(src)}
+    assert _rec(board, src=str(src), persist=on) is None
+
+
+def test_unknown_boot_state_is_not_clean(board):
+    assert _rec(board, persist=None)
+    assert board_defaults.load(board) is None
+
+
+def test_the_file_is_replaced_only_on_a_clean_boot(board, monkeypatch):
+    assert _rec(board) is None
+    first = board_defaults.load(board)
+    monkeypatch.setattr(power_writes, "boot_id", lambda: "boot-3")
+    power_writes.mark(board)  # an unclean boot keeps the old file
+    assert _rec(board)
+    assert board_defaults.load(board) == first
+    monkeypatch.setattr(power_writes, "boot_id", lambda: "boot-4")  # a clean boot: newer values win
+    newer = MagicMock(stapm_limit_w=100.0, slow_limit_w=100.0, fast_limit_w=100.0, apu_slow_limit_w=None)
+    assert board_defaults.record_if_clean(newer, PBO, PERSIST_OFF, None, base=board) is None
+    assert board_defaults.load(board)["values"]["stapm"] == 100.0
+    assert board_defaults.load(board)["boot_id"] == "boot-4"
+    assert board_defaults.record_if_clean(READING, PBO, PERSIST_OFF, None, base=board) == "already recorded this boot"
+
+
+def test_zensmu_writes_set_the_marker_before_writing(tmp_path, monkeypatch):
+    from corecycler.power.zensmu import ZenSmu
+
+    seen = []
+    monkeypatch.setattr(power_writes, "mark", lambda base=None: seen.append("mark"))
+    zen = ZenSmu()
+    monkeypatch.setattr(zen, "binary", lambda: "/nonexistent/zensmu")
+    with patch(
+        "corecycler.power.zensmu.subprocess.run",
+        side_effect=lambda *a, **k: seen.append("run") or MagicMock(returncode=0, stderr="", stdout=""),
+    ):
+        zen.run_write(["apu", "set", "--stapm", "50"])
+        zen.run_write(["apu", "set", "--stapm", "50"], preview=True)
+        zen.run_write(["co", "set", "--all", "-5"])
+    assert seen[:2] == ["mark", "run"] and seen.count("mark") == 1  # not for a preview or a CO write
+
+
+def test_stock_refuses_without_a_recording_and_says_how_it_is_recorded(unfed):
+    _select(unfed, builtin.STOCK_KEY)
+    with patch(Q) as q:
+        unfed._apply()
+        unfed._try_now()
+    q.assert_not_called()
+    assert "recorded the first time ZenWatt starts after a boot" in unfed._status.text()
+
+
+def test_stock_plan_uses_the_recorded_values_not_the_fused_ones(panel):
+    prof = panel.stock_snapshot()
+    assert (prof.stapm_w, prof.slow_w, prof.fast_w, prof.ppt_w) == (120, 140, 160, 160)
+    assert builtin.stock_profile({"values": {}, "recorded_at": None}).ppt_w is None
+    # the fused values are not a source for Stock any more
+    panel.refresh_stock(fused={"tdp_w": 55, "slow_w": 70, "fast_w": 80, "ppt_w": 80})
+    assert panel.stock_snapshot().stapm_w == 120
+    labels = [s.label for s in _plan(prof, list_results(rows=[])).steps]
+    assert any("120/140/160" in t for t in labels)
+
+
+def test_editor_note_says_where_the_values_come_from(panel):
+    _select(panel, builtin.STOCK_KEY)
+    assert "This PC's defaults, recorded 2026-12-16" in panel._status.text()
+
+
+def test_stock_at_boot_snapshot_has_no_power_values(panel):
+    boot = panel.stock_boot_snapshot()
+    assert all(getattr(boot, a) is None for a in builtin.POWER_ATTRS)
+    assert boot.cpu_result == STOCK_CPU and boot.os_power_mode == "balanced" and boot.igpu_max_mhz == 2900
+    assert panel.stock_snapshot().stapm_w == 120  # Apply still uses the recorded values

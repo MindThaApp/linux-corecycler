@@ -7,13 +7,14 @@ written beside the folder (see ``materialize``), never into it.
 
 from __future__ import annotations
 
+import copy
 import json
 import tomllib
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import mkdir_for_user
 from corecycler.power import fmax_floor, stock_values
-from corecycler.profiles import store
+from corecycler.profiles import board_defaults, store
 from corecycler.profiles import workload as wl
 from corecycler.profiles.results import STOCK_CPU, STOCK_GPU
 
@@ -28,7 +29,10 @@ STOCK_KEY = "/builtin/stock"  # the list key: holds a '/', so it can never be a 
 STOCK_NAME = "Stock"
 BUILTIN_DIR_NAME = "zensmu-builtin"
 READ_ONLY_TIP = "Stock is built in and read-only. Use Duplicate to make a copy you can edit."
-NOT_READ = "Factory values not read yet; can't apply Stock"
+NOT_READ = (
+    "This PC's default power limits aren't recorded yet. They're recorded the first time ZenWatt "
+    "starts after a boot with no profile applied at boot."
+)
 
 # Profile field -> stock_values key, with the name shown to the user.
 _STOCK_FIELDS = (
@@ -60,11 +64,13 @@ def label(user_names: Iterable[str]) -> str:
     return f"{STOCK_NAME} (built-in)" if taken else STOCK_NAME
 
 
-def stock_profile(fused: dict | None = None) -> wl.WorkloadProfile:
-    """Factory settings: every power value with a known stock value, no Curve Optimizer
-    offsets, iGPU at its stock cap, Fmax at the hardware maximum, Balanced."""
+def stock_profile(defaults: dict | None = None) -> wl.WorkloadProfile:
+    """Stock: this PC's recorded firmware defaults for every power value they cover, no Curve
+    Optimizer offsets, iGPU at its stock cap, Fmax at the hardware maximum, Balanced.
+    ``defaults`` is the board-defaults record; without one the power fields are Not set."""
+    recorded = (defaults or {}).get("values") or {}
     fmax = fmax_floor.hardware_max_mhz()
-    igpu = stock_values.stock("igpu_clk", fused)
+    igpu = stock_values.DOCUMENTED.get("igpu_clk")
     prof = wl.WorkloadProfile(
         factory=True,
         name=STOCK_NAME,
@@ -76,16 +82,18 @@ def stock_profile(fused: dict | None = None) -> wl.WorkloadProfile:
         os_power_mode="balanced",
     )
     for attr, key, _label in _STOCK_FIELDS:
-        v = stock_values.stock(key, fused)
-        setattr(prof, attr, round(v) if v is not None else None)
+        v = recorded.get(key)
+        if v is None and key == "scalar":
+            v = stock_values.DOCUMENTED.get("scalar")  # 1x is stock by definition
+        setattr(prof, attr, round(v) if isinstance(v, int | float) else None)
     if prof.fmax_mhz is not None:
         prof.clock_limit_mhz = fmax_floor.stored_split(prof.fmax_mhz)[1]
     return prof
 
 
-def refusal(prof: wl.WorkloadProfile, fused: dict | None) -> str | None:
+def refusal(prof: wl.WorkloadProfile, defaults: dict | None) -> str | None:
     """Why Stock must not be applied now, or None. Stock is never claimed on guesses."""
-    if fused is None:
+    if defaults is None:
         return NOT_READ
     # Only the three core limits are required (PPT when the chip reports it); the rest stays as it is.
     missing = [name for attr, _k, name in _STOCK_FIELDS[:3] if getattr(prof, attr) is None]
@@ -108,13 +116,14 @@ def left_note(prof: wl.WorkloadProfile) -> str:
     return "left as they were: " + ", ".join(left) if left else ""
 
 
-def unknown_note(prof: wl.WorkloadProfile, fused: dict | None) -> str | None:
-    """The editor's note: why Stock cannot be applied, or what it leaves alone."""
-    why = refusal(prof, fused)
+def unknown_note(prof: wl.WorkloadProfile, defaults: dict | None) -> str | None:
+    """The editor's note: where the values come from, and why Stock cannot be applied or what it leaves alone."""
+    why = refusal(prof, defaults)
     if why:
         return why
+    note = f"This PC's defaults, recorded {board_defaults.recorded_on(defaults)}."
     left = default_fields(prof)
-    return "Stock leaves these at the chip's value (no stock value is known): " + ", ".join(left) if left else None
+    return note + (" Not recorded, so left as they are: " + ", ".join(left) + "." if left else "")
 
 
 def entry(prof: wl.WorkloadProfile, directory: Path | None = None) -> store.Entry:
@@ -161,3 +170,16 @@ def is_current(prof: wl.WorkloadProfile, directory: Path | None, results: Iterab
     have.pop("target", None)
     want.pop("target", None)
     return have == want and have_side == json.loads(side_text)
+
+
+POWER_ATTRS = tuple(a for a, _k, _n in _STOCK_FIELDS) + tuple(a for a, _n in _NO_STOCK)
+
+
+def for_boot(prof: wl.WorkloadProfile) -> wl.WorkloadProfile:
+    """Stock as the boot profile: no power writes at boot (the firmware default is stock), only
+    the clock limit, Curve Optimizer, iGPU and OS-mode resets."""
+    boot = copy.deepcopy(prof)
+    for attr in POWER_ATTRS:
+        setattr(boot, attr, None)
+    boot.flat_power = False
+    return boot

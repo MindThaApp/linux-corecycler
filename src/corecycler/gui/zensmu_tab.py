@@ -60,7 +60,7 @@ from corecycler.power.zensmu import (
     profile_fmax,
     shaper_set_args,
 )
-from corecycler.profiles import builtin, store
+from corecycler.profiles import board_defaults, store
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -341,6 +341,10 @@ class ZenSmuTab(QWidget):
         self._boot = BootStatus(False, None, 5)
         self._boot_profile = boot_profile or BootProfile()
         self._boot_prof = BootProfileStatus()
+        self._last_reading: PowerReading | None = None
+        self._last_pbo: PboInfo | None = None
+        self._last_persist: dict | None = None
+        self._defaults_done = False
         self._zensmu_on: bool | None = None
         self._drift_off = False  # the user chose a value that differs from the startup one
         self._zen = zen or ZenSmu()
@@ -851,6 +855,8 @@ class ZenSmuTab(QWidget):
 
     def _on_sample(self, reading: PowerReading | None) -> None:
         self._polling = False
+        self._last_reading = reading
+        self._maybe_record_defaults()
         if reading is None:
             for lab in self._lbl.values():
                 lab.setText("N/A")
@@ -895,6 +901,8 @@ class ZenSmuTab(QWidget):
                 scalar=num(pbo.scalar, "x"),
             )
             self._workload_panel.refresh_stock(fused=pbo.fused)
+        self._last_pbo = pbo
+        self._last_persist = data.get("persist")
         self._workload_panel.set_pbo_details(_describe_pbo(pbo, data.get("fmax_limit")))
         self._persist_view.setText(_describe_persist(data.get("persist")))
         persist = data.get("persist")
@@ -906,6 +914,27 @@ class ZenSmuTab(QWidget):
             # Mark the profile used at boot in the list.
             self._shown_boot_source = self._boot_prof.source
             self._workload_panel.reload(self._workload_panel._current_name())
+        self._maybe_record_defaults()
+
+    def _maybe_record_defaults(self) -> None:
+        """Record this PC's firmware defaults from the first clean reading of this boot (once)."""
+        if self._defaults_done or self._last_reading is None or self._last_pbo is None:
+            return
+        why = board_defaults.record_if_clean(
+            self._last_reading,
+            self._last_pbo,
+            self._last_persist,
+            self._boot_prof.source,
+            remembered=bool(_load_remembered()),
+        )
+        if why == "the power limits could not be read":
+            return  # try again with the next reading
+        self._defaults_done = True
+        if why is None:
+            log.info("this PC's default power limits recorded")
+            self._workload_panel.reload_defaults()
+        else:
+            log.info("this PC's default power limits not recorded: %s", why)
 
     # --- write flow ------------------------------------------------------------
 
@@ -986,7 +1015,7 @@ class ZenSmuTab(QWidget):
             return
         # The built-in Stock has no file: check it from a scratch copy, and write its real
         # files only once the user has confirmed.
-        stock = panel.stock_snapshot()  # one Stock for the check, the dialog and the real files
+        stock = panel.stock_boot_snapshot()  # one Stock for the check, the dialog and the real files
         with tempfile.TemporaryDirectory(prefix="zenwatt-stock-") as tmp:
             scratch = panel.stock_files(Path(tmp), stock)
             if scratch is not None:
@@ -1014,11 +1043,9 @@ class ZenSmuTab(QWidget):
         else:
             text += f"From its ZenWatt settings: {_extras_text(extras)}, kept at boot and after sleep.\n\n"
         if stock_panel is not None:
-            left = builtin.default_fields(stock_panel[1])
             text += (
-                "Stock sets the factory values. Left at the firmware default: "
-                + (", ".join(left) if left else "nothing")
-                + ".\n\n"
+                "Stock at boot makes no power writes: this PC's firmware default stays in force. "
+                "It resets only the clock limit, Curve Optimizer, iGPU cap and OS power mode.\n\n"
             )
         if self._boot_prof.name and self._boot_prof.name != path.stem:
             text += f"Replaces the boot profile {self._boot_prof.name}.\n\n"

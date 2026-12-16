@@ -16,6 +16,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from corecycler.power import power_writes
+
 log = logging.getLogger(__name__)
 
 BIN_ENV = "CORECYCLER_ZENSMU_BIN"
@@ -166,6 +168,8 @@ class ZenSmu:
         if self.dry_run:
             log.info("dry run: %s", " ".join(argv))
             return True, "dry run: nothing changed"
+        if not preview and (args[:1] or [""])[0] not in power_writes.NOT_POWER:
+            power_writes.mark()  # before the write: the firmware defaults can no longer be read this boot
         try:
             kw = {"input": stdin} if stdin is not None else {}
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, **kw)
