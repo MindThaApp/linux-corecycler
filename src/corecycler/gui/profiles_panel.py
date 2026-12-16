@@ -1022,8 +1022,8 @@ class ProfilesPanel(QGroupBox):
         self._auto.setChecked(bool(auto.get("enabled")))
         self._auto.blockSignals(False)
         self._default.clear()
-        self._default.addItems(["", *self._names()])
-        self._default.setCurrentText(str(auto.get("default") or ""))
+        self._default.addItem("", None)
+        self._fill_names(self._default, auto.get("default") or None)
         self._rules.setRowCount(0)
         for r in auto.get("rules", []):
             self._add_rule_row(str(r.get("pattern", "")), str(r.get("profile", "")))
@@ -1034,9 +1034,25 @@ class ProfilesPanel(QGroupBox):
         self._rules.insertRow(i)
         self._rules.setItem(i, 0, QTableWidgetItem(pattern))
         combo = QComboBox()
-        combo.addItems(self._names())
-        combo.setCurrentText(profile)
+        self._fill_names(combo, profile or None)
         self._rules.setCellWidget(i, 1, combo)
+
+    def _fill_names(self, combo: QComboBox, current: str | None) -> None:
+        """Profile names as choices; a name that is missing or unreadable is
+        shown as "name (missing)" and kept as it is."""
+        for name in self._names():
+            combo.addItem(name, name)
+        if current is None:
+            combo.setCurrentIndex(0)
+            return
+        i = combo.findData(current)
+        if i < 0:
+            combo.addItem(f"{current} (missing)", current)
+            i = combo.count() - 1
+            combo.setItemData(
+                i, f"No readable profile named {current}; auto-switch never applies it.", Qt.ItemDataRole.ToolTipRole
+            )
+        combo.setCurrentIndex(i)
 
     def _remove_rule(self) -> None:
         r = self._rules.currentRow()
@@ -1048,14 +1064,15 @@ class ProfilesPanel(QGroupBox):
         for i in range(self._rules.rowCount()):
             pat = self._rules.item(i, 0)
             combo = self._rules.cellWidget(i, 1)
-            if pat and pat.text().strip() and combo and combo.currentText():
-                out.append({"pattern": pat.text().strip(), "profile": combo.currentText()})
+            name = combo.currentData() if combo else None
+            if pat and pat.text().strip() and name:
+                out.append({"pattern": pat.text().strip(), "profile": name})
         return out
 
     def _save_rules(self) -> None:
         auto = store.load_autoswitch(self._dir)
         auto["rules"] = self._rules_from_table()
-        auto["default"] = self._default.currentText() or None
+        auto["default"] = self._default.currentData() or None
         try:
             store.save_autoswitch(auto, self._dir)
         except (OSError, ValueError) as e:

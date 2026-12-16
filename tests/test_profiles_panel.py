@@ -442,3 +442,27 @@ def test_untouched_boxes_save_the_file_values_exactly(panel, tmp_path):
     panel._stapm.setValue(120.5)
     panel._save()
     assert tomllib.loads(path.read_text())["apu"]["stapm_w"] == 120.5
+
+
+def test_rules_naming_a_missing_profile_show_it_and_keep_it(panel, tmp_path):
+    pdir = tmp_path / "profiles"
+    (pdir / "Broken.toml").write_text("not [valid")
+    store.save_autoswitch(
+        {
+            "enabled": False,
+            "rules": [{"pattern": "a", "profile": "Gone"}, {"pattern": "b", "profile": "Broken"}],
+            "default": "Gone",
+        },
+        pdir,
+    )
+    panel.reload()
+    texts = [panel._rules.cellWidget(i, 1).currentText() for i in range(panel._rules.rowCount())]
+    assert texts == ["Gone (missing)", "Broken (missing)"]
+    assert panel._default.currentText() == "Gone (missing)"
+    panel._save_rules()
+    auto = store.load_autoswitch(pdir)
+    assert [r["profile"] for r in auto["rules"]] == ["Gone", "Broken"] and auto["default"] == "Gone"
+    sw = panel._make_switcher()
+    applied = []
+    sw._apply = lambda name: applied.append(name) or True
+    assert not sw._proven("Gone") and not sw._proven("Broken")
