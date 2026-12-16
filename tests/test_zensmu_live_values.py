@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 from PySide6.QtWidgets import QApplication
 
 from corecycler.power.zensmu import PboInfo, PowerReading, ZenSmu
@@ -96,3 +97,77 @@ def test_unsupported_shaper_is_hidden():
     QApplication.processEvents()
     assert not tab._groups["shaper"].isVisible()
     tab.hide()
+
+
+# --- boxes ZenSMU cannot read back --------------------------------------------
+
+
+@pytest.fixture
+def remembered(tmp_path, monkeypatch):
+    import corecycler.gui.zensmu_tab as zt
+
+    f = tmp_path / "zensmu-set.json"
+    monkeypatch.setattr(zt, "_remembered_path", lambda: f)
+    monkeypatch.setattr(zt, "_boot_id", lambda: "boot-a")
+    return f
+
+
+def _row_shown(tab, key):
+    return not tab._apu_row[key].isHidden() and tab._apu_form.isRowVisible(tab._apu_row[key])
+
+
+def test_unreadable_boxes_are_shown_as_not_readable(remembered):
+    tab = _tab()
+    for key in ("stapm_time", "slow_time", "tdc_soc", "edc_soc", "apu_skin"):
+        assert tab._apu_form.isRowVisible(tab._apu_row[key]), key
+        assert tab._apu[key].text() == "not readable"
+    assert tab._apu_form.isRowVisible(tab._apu_mode)
+    assert tab._apu_mode.currentText() == "not readable"
+
+
+def test_an_untouched_unreadable_box_sends_nothing(remembered):
+    tab = _tab()
+    tab._on_sample(_reading())
+    tab._apu["stapm"].setValue(120)
+    with patch.object(tab, "_run_confirmed", return_value=True) as run:
+        tab._apply_apu()
+    args = run.call_args.args[1]
+    assert "--stapm-time" not in " ".join(args) and "--mode" not in args
+
+
+def test_set_values_are_remembered_for_this_boot(remembered):
+    tab = _tab()
+    tab._apu["stapm_time"].setValue(300)
+    tab._apu_mode.setCurrentText("max-performance")
+    with patch.object(tab, "_run_confirmed", return_value=True):
+        tab._apply_apu()
+    again = _tab()
+    assert again._apu["stapm_time"].value() == 300
+    assert again._apu_mode.currentText() == "max-performance"
+    assert again._apu["slow_time"].text() == "not readable"
+
+
+def test_a_failed_apply_remembers_nothing(remembered):
+    tab = _tab()
+    tab._apu["stapm_time"].setValue(300)
+    with patch.object(tab, "_run_confirmed", return_value=False):
+        tab._apply_apu()
+    assert _tab()._apu["stapm_time"].text() == "not readable"
+
+
+def test_values_from_another_boot_are_forgotten(remembered, monkeypatch):
+    import corecycler.gui.zensmu_tab as zt
+
+    tab = _tab()
+    tab._apu["stapm_time"].setValue(300)
+    with patch.object(tab, "_run_confirmed", return_value=True):
+        tab._apply_apu()
+    monkeypatch.setattr(zt, "_boot_id", lambda: "boot-b")
+    assert _tab()._apu["stapm_time"].text() == "not readable"
+
+
+def test_unreadable_pbo_edc_is_shown(remembered):
+    tab = _tab()
+    tab._on_slow({"pbo": PboInfo(ppt_w=155, tdc_a=176, edc_a=None, tctl_c=95, scalar=1, fmax_mhz=4450)})
+    assert tab._pbo_form.isRowVisible(tab._pbo["edc"])
+    assert tab._pbo["edc"].text() == "not readable"

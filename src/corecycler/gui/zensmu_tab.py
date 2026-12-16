@@ -8,6 +8,7 @@ dialog, and only then runs the real command.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import threading
 from pathlib import Path
@@ -122,6 +123,48 @@ def _fmt_pair(now: float | None, limit: float | None) -> str:
 
 
 _POWER_KEYS = ("stapm", "slow", "fast", "apu_slow")
+_NOT_READABLE = "not readable"
+
+
+def _remembered_path() -> Path:
+    """Values set here that ZenSMU cannot read back, kept for the current boot."""
+    return user_home() / ".local" / "share" / "corecycler" / "zensmu-set.json"
+
+
+def _boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+def _load_remembered() -> dict:
+    """{"apu": {...}, "pbo": {...}} set during this boot; empty for another boot or a bad file."""
+    try:
+        data = json.loads(_remembered_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not data.get("boot_id") or data.get("boot_id") != _boot_id():
+        return {}
+    return {k: v for k, v in data.items() if k in ("apu", "pbo") and isinstance(v, dict)}
+
+
+def _remember(group: str, values: dict) -> None:
+    """Add values the firmware accepted; firmware resets them at reboot, so they are keyed by boot."""
+    values = {k: v for k, v in values.items() if v is not None}
+    if not values:
+        return
+    from corecycler.config.paths import atomic_write
+
+    data = _load_remembered()
+    data.setdefault(group, {}).update(values)
+    data["boot_id"] = _boot_id()
+    path = _remembered_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps(data, indent=2, sort_keys=True))
+    except OSError as e:
+        log.info("ZenSMU values not remembered: %s", e)
 
 
 class _Spin(QDoubleSpinBox):
@@ -146,7 +189,7 @@ class _Spin(QDoubleSpinBox):
         self.blockSignals(True)
         self.setRange(self._unset, hi)
         if self._has_unset:
-            self.setSpecialValueText("unchanged")
+            self.setSpecialValueText(_NOT_READABLE)
             self.setValue(self._unset)
         self.blockSignals(False)
         self._dirty = False
@@ -397,13 +440,30 @@ class ZenSmuTab(QWidget):
             row_w = limit_hint.with_hint(sp, key) if key in _POWER_KEYS else sp
             self._apu_row[key] = row_w
             form.addRow(label, row_w)
-            # Shown once its value in force has been read: a box never says "unchanged".
-            form.setRowVisible(row_w, False)
+            if key in _POWER_KEYS:
+                # Readable: shown once the value in force has been read.
+                form.setRowVisible(row_w, False)
+            else:
+                sp.setToolTip(
+                    f"{tip} The firmware does not report this value; it shows what was set here "
+                    f"since boot, or '{_NOT_READABLE}'. {_RESET_NOTE}"
+                )
         self._apu_mode = QComboBox()
-        self._apu_mode.addItems(["unchanged", *APU_MODES])
-        self._apu_mode.setToolTip("Firmware policy bias: max performance or power saving.")
+        self._apu_mode.addItems([_NOT_READABLE, *APU_MODES])
+        self._apu_mode.setToolTip(
+            "Firmware policy bias: max performance or power saving. The firmware does not report the "
+            "mode in force; this shows the one set here since boot."
+        )
         form.addRow("Mode", self._apu_mode)
-        form.setRowVisible(self._apu_mode, False)  # the mode in force cannot be read
+        self._mode_known = ""
+        known = _load_remembered()
+        for key, val in known.get("apu", {}).items():
+            if key in self._apu and key not in _POWER_KEYS and isinstance(val, (int, float)):
+                self._apu[key].prefill(val)
+        mode = known.get("apu", {}).get("mode")
+        if mode in APU_MODES:
+            self._apu_mode.setCurrentText(mode)
+            self._mode_known = mode
         row = QHBoxLayout()
         self._apu_btn = self._button("Apply", "Write the changed APU limits. " + _RESET_NOTE, self._apply_apu, row)
         row.addStretch()
@@ -427,6 +487,9 @@ class ZenSmuTab(QWidget):
             self._pbo_cap[key] = cap
             form.addRow(label, sp)
             form.setRowVisible(sp, False)  # shown once read
+        for key, val in _load_remembered().get("pbo", {}).items():
+            if key in self._pbo and isinstance(val, (int, float)):
+                self._pbo[key].prefill(val)
         row = QHBoxLayout()
         self._pbo_btn = self._button("Apply", "Write the changed PBO values.", self._apply_pbo, row)
         self._pbo_reset_btn = self._button(
@@ -884,8 +947,8 @@ class ZenSmuTab(QWidget):
                 sp = self._pbo[key]
                 if val is not None and not sp.editing:
                     sp.prefill(round(val))
-                if val is not None:
-                    self._pbo_form.setRowVisible(sp, True)
+                # Unreadable (None) still shows: "not readable" or the value set here this boot.
+                self._pbo_form.setRowVisible(sp, True)
         self._persist_view.setText(_describe_persist(data.get("persist")))
         self._profiles = data.get("profiles") or []
         current = self._profile_combo.currentData()
@@ -924,13 +987,16 @@ class ZenSmuTab(QWidget):
     def _apply_apu(self) -> None:
         values: dict = {k: sp.sent() for k, sp in self._apu.items()}
         mode = self._apu_mode.currentText()
-        values["mode"] = mode if mode in APU_MODES else None
+        values["mode"] = mode if mode in APU_MODES and mode != self._mode_known else None
         if all(v is None for v in values.values()):
             self._say("Nothing changed")
             return
         if self._run_confirmed("Apply APU power", apu_set_args(values), _RESET_NOTE):
             for sp in self._apu.values():
                 sp.settle()
+            if values["mode"]:
+                self._mode_known = values["mode"]
+            _remember("apu", {k: v for k, v in values.items() if k not in _POWER_KEYS})
         limit_hint.refresh_all()  # the write may have taught a new ceiling
 
     def _apply_pbo(self) -> None:
@@ -945,6 +1011,7 @@ class ZenSmuTab(QWidget):
             if ok:
                 for sp in self._pbo.values():
                     sp.settle()
+                _remember("pbo", values)
             return ok
 
         self._guarded(write, new_fmax=values.get("fmax"))
