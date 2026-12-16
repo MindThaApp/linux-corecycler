@@ -1081,8 +1081,40 @@ def apply_perms(root: Path, gid: int | None = None, restore: bool = False) -> in
 # --- SMU mailbox ---------------------------------------------------------
 
 
-def cpu_generation(root: Path) -> str | None:
-    """The CPU generation from /proc/cpuinfo, the same routing as the app."""
+# ryzen_smu's enum smu_processor_codename (smu.h), as the root-owned
+# /sys/kernel/ryzen_smu_drv/codename reports it, to the generations whose SMU
+# commands may be sent. Every other codename (Renoir, Picasso, Lucienne,
+# Van Gogh, ...) is refused: family/model IDs alone overlap across products.
+CODENAME_GENERATIONS: dict[int, tuple[str, ...]] = {
+    4: ("ZEN2_MATISSE",),
+    6: ("ZEN2_CASTLE_PEAK",),
+    11: ("ZEN3_REMBRANDT",),
+    12: ("ZEN3_VERMEER", "ZEN3D_WARHOL"),
+    14: ("ZEN3_CEZANNE",),
+    15: ("ZEN3_CHAGALL",),  # Milan
+    19: ("ZEN3_CHAGALL",),
+    20: ("ZEN4_RAPHAEL", "ZEN4_DRAGON_RANGE"),
+    21: ("ZEN4_PHOENIX", "ZEN4_PHOENIX2"),
+    22: ("ZEN5_STRIX_POINT",),
+    23: ("ZEN5_GRANITE_RIDGE",),
+    24: ("ZEN4_PHOENIX", "ZEN4_PHOENIX2"),  # Hawk Point
+    25: ("ZEN4_STORM_PEAK",),
+    26: ("ZEN5_STRIX_HALO",),
+    27: ("ZEN5_SHIMADA_PEAK",),
+}
+_CODENAME = re.compile(r"[0-9]{1,3}\n?")
+
+
+def smu_codename(root: Path) -> int | None:
+    try:
+        text = (root / SMU / "codename").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    return int(text) if _CODENAME.fullmatch(text) else None
+
+
+def cpuinfo_generation(root: Path) -> str | None:
+    """The generation from /proc/cpuinfo, the same routing as the app."""
     fields: dict[str, str] = {}
     try:
         text = (root / "proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
@@ -1104,6 +1136,17 @@ def cpu_generation(root: Path) -> str | None:
     if gen == "ZEN3_VERMEER" and "x3d" in name:
         return "ZEN3D_WARHOL"
     return gen
+
+
+def cpu_generation(root: Path) -> str | None:
+    """The generation whose allowlist applies: the driver's codename decides
+    the family of commands, /proc/cpuinfo only picks among its variants (the
+    app routes by cpuinfo). Unknown codename or a mismatch: None (refused)."""
+    candidates = CODENAME_GENERATIONS.get(smu_codename(root) or -1)
+    if not candidates:
+        return None
+    gen = cpuinfo_generation(root)
+    return gen if gen in candidates else None
 
 
 def _int16(v: int) -> int:

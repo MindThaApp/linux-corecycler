@@ -291,12 +291,48 @@ class TestSmu:
             want = None if cs.core_fuse_addr is None else (cs.core_fuse_addr, cs.core_fuse_die_wide)
             assert (None if fuse is None else tuple(fuse)) == want
 
-    def test_generation_from_cpuinfo(self, tmp_path):
-        (tmp_path / "proc").mkdir()
-        (tmp_path / "proc/cpuinfo").write_text(VERMEER_CPUINFO.replace("5950X", "5800X3D"))
+    def _cpu(self, root, codename, cpuinfo=VERMEER_CPUINFO):
+        (root / "proc").mkdir(exist_ok=True)
+        (root / "proc/cpuinfo").write_text(cpuinfo)
+        (root / h.SMU).mkdir(parents=True, exist_ok=True)
+        (root / h.SMU / "codename").write_text(f"{codename}\n")
+
+    def test_generation_needs_a_known_driver_codename(self, tmp_path):
+        self._cpu(tmp_path, 12, VERMEER_CPUINFO.replace("5950X", "5800X3D"))
         assert h.cpu_generation(tmp_path) == "ZEN3D_WARHOL"
-        (tmp_path / "proc/cpuinfo").write_text(VERMEER_CPUINFO)
+        self._cpu(tmp_path, 12)
         assert h.cpu_generation(tmp_path) == "ZEN3_VERMEER"
+        self._cpu(tmp_path, 2)  # Renoir: cpuinfo IDs would say Matisse
+        assert h.cpu_generation(tmp_path) is None
+        self._cpu(tmp_path, 26)  # codename and cpuinfo disagree
+        assert h.cpu_generation(tmp_path) is None
+        (tmp_path / h.SMU / "codename").write_text("12; x")
+        assert h.cpu_generation(tmp_path) is None
+        renoir = "cpu family\t: 23\nmodel\t\t: 96\nmodel name\t: AMD Ryzen 7 4800U\n\n"
+        self._cpu(tmp_path, 2, renoir)
+        assert h.cpuinfo_generation(tmp_path) == "ZEN2_MATISSE" and h.cpu_generation(tmp_path) is None
+
+    def test_codenames_map_to_known_generations(self):
+        from corecycler.smu.commands import COMMAND_SETS
+
+        names = {g.name for g in COMMAND_SETS}
+        assert all(set(gens) <= names for gens in h.CODENAME_GENERATIONS.values())
+        assert h.CODENAME_GENERATIONS[26] == ("ZEN5_STRIX_HALO",)
+
+    @pytest.mark.skipif(not Path("/sys/kernel/ryzen_smu_drv/codename").exists(), reason="no ryzen_smu here")
+    def test_this_machine_matches_what_the_app_uses(self):
+        from corecycler.smu.commands import detect_generation
+
+        info = h.cpuinfo_generation(Path("/"))
+        assert info is not None and h.cpu_generation(Path("/")) == info
+        fields = dict(
+            line.split(":", 1)
+            for line in Path("/proc/cpuinfo").read_text().split("\n\n")[0].splitlines()
+            if ":" in line
+        )
+        fields = {k.strip(): v.strip() for k, v in fields.items()}
+        app = detect_generation(int(fields["cpu family"]), int(fields["model"]), fields["model name"])
+        assert app.name == info
 
     def test_co_and_limit_commands_are_range_checked(self):
         from corecycler.smu.commands import CPUGeneration, encode_co_arg, get_commands
@@ -331,8 +367,7 @@ class TestSmu:
         ppt = get_commands(CPUGeneration.ZEN3_VERMEER).set_ppt_cmd
         _sysfs(tmp_path)
         (tmp_path / "run").mkdir()
-        (tmp_path / "proc").mkdir()
-        (tmp_path / "proc/cpuinfo").write_text(VERMEER_CPUINFO)
+        self._cpu(tmp_path, 12)
         assert h.cmd_smu(["rsmu", hex(ppt), "100000", "0", "0", "0", "0", "0"], tmp_path) == 0
         assert capsys.readouterr().out.split()[1:] == ["100000", "0", "0", "0", "0", "0"]  # fake file echoes
         with pytest.raises(h.HelperError):
