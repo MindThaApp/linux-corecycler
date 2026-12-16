@@ -265,7 +265,7 @@ class MainWindow(QMainWindow):
         self._zensmu_tab = ZenSmuTab(
             shadow_provider=shadow, is_tuning=self._tuning_active, clock_guard=self._clock_guard
         )
-        self._tabs.addTab(self._zensmu_tab, "Power & Clocks")
+        self._tabs.addTab(self._zensmu_tab, "Power && Clocks")
         self._tabs.setTabToolTip(
             self._tabs.indexOf(self._zensmu_tab),
             "Power limits, PBO, boost clock, iGPU clock and boot profiles (via ZenSMU)",

@@ -655,7 +655,7 @@ class TestTabOrderAndSafetyButtons:
     def test_monitor_is_first_and_power_tab_is_named(self, window):
         assert window._tabs.tabText(0) == "Monitor"
         assert window._tabs.currentWidget() is window._hw_monitor_tab
-        assert window._tabs.tabText(window._tabs.indexOf(window._zensmu_tab)) == "Power & Clocks"
+        assert window._tabs.tabText(window._tabs.indexOf(window._zensmu_tab)) == "Power && Clocks"
         assert window._tabs.tabBar().isMovable()
 
     def test_saved_order_is_applied(self, monkeypatch, tmp_path, db):
