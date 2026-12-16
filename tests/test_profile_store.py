@@ -608,3 +608,27 @@ def test_a_decimal_fmax_with_an_unknown_floor_still_stores_a_clock_limit(tmp_pat
     monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: None)
     path = store.create(tmp_path, wl.WorkloadProfile("d", fmax_mhz=3400.4), RESULTS, TARGET)
     assert zenwatt_profile.load_sidecar(path)[0].cpu_clock_limit_mhz == 3400
+
+
+def test_a_copy_cut_off_after_its_toml_gets_its_sidecar_not_a_duplicate(tmp_path):
+    legacy, pdir = _old(tmp_path, [{"name": "A", "fmax_mhz": 4000}, {"name": "B"}])
+    pdir.mkdir()
+    old = wl.read_legacy(legacy)[0][0]
+    toml_text, _side = store.to_files(old, None, {"migrated_from": "A"}, RESULTS, TARGET)
+    orphan = pdir / "A.toml"
+    orphan.write_text(toml_text)  # the run before stopped here
+    before = orphan.read_bytes()
+    assert "Copied 2" in store.migrate(pdir, legacy, RESULTS, TARGET)
+    assert sorted(e.name for e in store.list_entries(pdir)) == ["A", "B"]
+    assert orphan.read_bytes() == before
+    assert json.loads(zenwatt_profile.sidecar_path(orphan).read_text())["migrated_from"] == "A"
+
+
+def test_a_users_own_toml_with_the_same_name_is_never_taken_over(tmp_path):
+    legacy, pdir = _old(tmp_path, [{"name": "A", "fmax_mhz": 4000}])
+    pdir.mkdir()
+    mine = pdir / "A.toml"
+    mine.write_text(BOOT_TOML)
+    store.migrate(pdir, legacy, RESULTS, TARGET)
+    assert mine.read_text() == BOOT_TOML and not zenwatt_profile.sidecar_path(mine).exists()
+    assert sorted(e.name for e in store.list_entries(pdir)) == ["A", "A (2)"]

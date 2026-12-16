@@ -24,6 +24,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -559,6 +560,27 @@ def migrate(
                 lock.close()
 
 
+def _cut_off_copy(
+    orphans: list[Path], prof: wl.WorkloadProfile, results: list[TuningResult], target: dict | None, src: str
+) -> Path | None:
+    """The TOML an earlier copy of ``prof`` wrote before it stopped: same
+    name (or a numbered one) and exactly the content the copy writes. A
+    user's own file never matches, so it is never taken over."""
+    names = re.compile(re.escape(prof.name) + r"( \(\d+\))?")
+    want = None
+    for path in sorted(orphans):
+        if not names.fullmatch(path.stem):
+            continue
+        if want is None:
+            want = tomllib.loads(to_files(prof, None, {"migrated_from": src}, results, target)[0])
+        try:
+            if tomllib.loads(_read_text(path)) == want:
+                return path
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _migrate(
     directory: Path | None,
     legacy: Path,
@@ -604,6 +626,10 @@ def _migrate(
                 continue
             if isinstance(src, str):
                 strays.setdefault(src, toml)
+    # TOMLs without a sidecar: a copy cut off between its two files, or the user's own.
+    orphans: list[Path] = []
+    with contextlib.suppress(OSError):
+        orphans = [p for p in directory.glob("*.toml") if not zenwatt_profile.sidecar_path(p).exists()]
     copied = 0
     skipped: dict[str, str] = {}
     for prof in profiles:
@@ -613,14 +639,21 @@ def _migrate(
             bad = wl._bad_number(prof)
             if bad:
                 raise ValueError(bad)
-            if prof.name in strays:
+            copy_ = copy.copy(prof)
+            copy_.name = _safe_name(prof.name)
+            orphan = _cut_off_copy(orphans, copy_, results, target, prof.name)
+            if orphan is not None:
+                # The run before stopped between the TOML and its sidecar: finish it.
+                _toml, side_text = to_files(copy_, None, {"migrated_from": prof.name}, results, target)
+                _create_exclusive(zenwatt_profile.sidecar_path(orphan), side_text)
+                orphans.remove(orphan)
+                done[prof.name] = orphan.stem
+            elif prof.name in strays:
                 # The run before stopped between the sidecar and the TOML: finish it.
                 toml_text, _side = to_files(prof, None, {"migrated_from": prof.name}, results, target)
                 _create_exclusive(strays[prof.name], toml_text)
                 done[prof.name] = strays[prof.name].stem
             else:
-                copy_ = copy.copy(prof)
-                copy_.name = _safe_name(prof.name)
                 path = create(directory, copy_, results, target, {"migrated_from": prof.name})
                 done[prof.name] = path.stem
             copied += 1
