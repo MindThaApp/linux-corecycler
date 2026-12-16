@@ -59,6 +59,7 @@ class ClockMover:
         self._motion = motion
         self._rng = rng or random.Random(motion.seed)
         self._stop = threading.Event()
+        self._cancelled = False
         self._thread: threading.Thread | None = None
         self._base = 100
         # The sweep walks on across segments; it starts at the top.
@@ -79,10 +80,12 @@ class ClockMover:
     def interval(self) -> float:
         return self._rng.uniform(MIN_INTERVAL_S, MAX_INTERVAL_S)
 
-    def step(self) -> str | None:
+    def step(self, stop: threading.Event | None = None) -> str | None:
         """Re-target once; None when the cap is live, else the reason."""
         pct = self.next_pct()
-        reason = self._capper.retarget(self._cpus, pct)
+        # The stop event goes with the write: once stop() is asked for, the
+        # capper refuses under its lock, so nothing lands after the restore.
+        reason = self._capper.retarget(self._cpus, pct, cancel=stop or self._stop)
         if reason is None:
             self.current_pct = pct
         return reason
@@ -90,26 +93,37 @@ class ClockMover:
     def start(self, base_pct: int) -> str | None:
         """First cap for a segment, then the mover thread. A refusal leaves
         the segment running at whatever the caller restores to."""
+        if self._cancelled:
+            return "stopped"
         self._base = base_pct
-        self._stop.clear()
+        # A fresh event per segment: a thread from an earlier segment that
+        # outlived its join keeps its own (set) event and can never re-arm.
+        self._stop = threading.Event()
         reason = self.step()
         if reason:
             return reason
-        self._thread = threading.Thread(target=self._loop, name="clock-motion", daemon=True)
+        self._thread = threading.Thread(target=self._loop, args=(self._stop,), name="clock-motion", daemon=True)
         self._thread.start()
         return None
+
+    def cancel(self) -> None:
+        """Stop for good without waiting (any thread): the run is ending."""
+        self._cancelled = True
+        self._stop.set()
 
     def stop(self) -> None:
         """Stop moving; the caller restores the original limit afterwards."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
+            if self._thread.is_alive():
+                log.warning("clock motion thread still busy after stop; its next write is refused")
             self._thread = None
 
-    def _loop(self) -> None:
-        while not self._stop.wait(self.interval()):
+    def _loop(self, stop: threading.Event) -> None:
+        while not stop.wait(self.interval()):
             try:
-                reason = self.step()
+                reason = self.step(stop)
             except Exception as e:  # never let the mover end the slot
                 reason = f"unexpected error ({e})"
             if reason:

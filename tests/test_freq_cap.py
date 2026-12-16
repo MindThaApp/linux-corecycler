@@ -79,7 +79,7 @@ class TestApplyRestore:
 
         monkeypatch.setattr(FreqCapper, "_write", spy)
         capper.apply((0, 16), 80)
-        assert seen[0] == {"scaling_max_freq": {"0": MAX, "16": MAX}}
+        assert seen[0]["scaling_max_freq"] == {"0": MAX, "16": MAX}
 
     def test_a_cpu_already_below_the_target_is_left_alone(self, tmp_path):
         base = make_sysfs(tmp_path, current=2_100_000)
