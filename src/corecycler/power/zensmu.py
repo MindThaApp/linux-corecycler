@@ -157,6 +157,8 @@ class ZenSmu:
         argv = [exe, *args, "-y", "--dry-run" if preview else "-q"]
         if allow_extreme:
             argv.append("--allow-extreme")
+        if not preview:  # a dry run needs no root; a real write as a normal user goes through the helper
+            argv = helper_write_argv(argv[1:]) or argv
         if self.dry_run:
             log.info("dry run: %s", " ".join(argv))
             return True, "dry run: nothing changed"
@@ -262,15 +264,30 @@ class ZenSmu:
         if self.dry_run:
             log.info("dry run: profile save %s/%s", directory, name)
             return True, "dry run: nothing saved", None
-        with tempfile.TemporaryDirectory(prefix="corecycler-zensmu-") as tmp:
-            tmp_file = Path(tmp) / "capture.toml"
-            ok, msg = self.run_write(["profile", "save", str(tmp_file)])
-            if not ok:
-                return False, msg, None
+        from corecycler import access
+
+        if access.use_helper() is not None:
+            # Root must not write into a user path: the helper captures into its
+            # own private dir and prints the TOML.
+            from corecycler.access.setup import run_helper
+
+            code, out, err = run_helper(["zensmu-capture"])
+            if code != 0:
+                return False, (err or out).strip() or f"capture failed with code {code}", None
             try:
-                data = tomllib.loads(tmp_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
+                data = tomllib.loads(out)
+            except ValueError as exc:
                 return False, f"could not read captured profile: {exc}", None
+        else:
+            with tempfile.TemporaryDirectory(prefix="corecycler-zensmu-") as tmp:
+                tmp_file = Path(tmp) / "capture.toml"
+                ok, msg = self.run_write(["profile", "save", str(tmp_file)])
+                if not ok:
+                    return False, msg, None
+                try:
+                    data = tomllib.loads(tmp_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    return False, f"could not read captured profile: {exc}", None
         merge_live(data, per_core, fast_w, cores)
         from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user
 
@@ -289,6 +306,25 @@ class ZenSmu:
         except OSError as exc:
             return False, f"could not write profile: {exc}", None
         return True, f"Saved {dest}", dest
+
+
+def helper_write_argv(args: list[str]) -> list[str] | None:
+    """``zensmu <args>`` as the root helper command, or None when not needed.
+
+    None when running as root or when the hardware access setup is not done
+    (then zensmu runs directly and refuses a write by itself, as before).
+    """
+    from corecycler import access
+    from corecycler.access.setup import helper_argv
+
+    if access.use_helper() is None:
+        return None
+    flags = [a for a in args if a in ("-y", "-q", "--allow-extreme")]
+    if args[:2] == ["profile", "apply"] and len(args) > 2:
+        return helper_argv("zensmu-profile-apply", args[2], *flags)
+    if args[:1] == ["persist"] and len(args) > 1:
+        return helper_argv("zensmu-persist", args[1])
+    return helper_argv("zensmu", *args)
 
 
 # --- parsing helpers ----------------------------------------------------

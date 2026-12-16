@@ -141,15 +141,10 @@ class ErrorDetector:
             # No --level filter: AMD decoded corrected-error lines are logged
             # below err/warn and a level filter silently hides them; the line
             # classifier is the filter.
-            result = subprocess.run(
-                [tools.command_name("dmesg"), "--time-format=raw"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode != 0:
+            lines = read_kernel_log()
+            if lines is None:
                 return []
-            for line in result.stdout.splitlines():
+            for line in lines:
                 ts_match = re.match(r"\s*\[?\s*([\d.]+)\]?\s?", line)
                 if not ts_match:
                     continue
@@ -353,20 +348,62 @@ def _is_kernel_error_line(line_lower: str) -> bool:
     return any(ind in line_lower for ind in indicators)
 
 
+_JOURNAL_KERNEL_TAG = re.compile(r"^(\s*\[\s*[\d.]+\])\s+kernel: ")
+JOURNAL_LINES = 5000
+
+
+def _run_log(argv: list[str]) -> str | None:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError, PermissionError) as exc:
+        log.debug("%s failed: %s", argv[0], exc)
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def read_kernel_log() -> list[str] | None:
+    """Kernel log lines as ``[monotonic] message``, or None when unreadable.
+
+    ``dmesg`` first. A normal user cannot read it where kernel.dmesg_restrict=1
+    (Ubuntu's default), so fall back to the journal's kernel messages
+    (readable to groups adm / systemd-journal). Baseline and polls use the
+    same reader, so their timestamps always compare like with like.
+    """
+    out = _run_log([tools.command_name("dmesg"), "--time-format=raw"])
+    if out is not None:
+        return out.splitlines()
+    out = _run_log(
+        [
+            tools.command_name("journalctl"),
+            "-k",
+            "-q",
+            "--no-pager",
+            "--no-hostname",
+            "-o",
+            "short-monotonic",
+            "-n",
+            str(JOURNAL_LINES),
+        ]
+    )
+    if out is None:
+        return None
+    return [_JOURNAL_KERNEL_TAG.sub(r"\1 ", line) for line in out.splitlines()]
+
+
+def kernel_log_readable() -> bool:
+    """Whether hardware-error (MCE) detection can see the kernel log at all."""
+    return read_kernel_log() is not None
+
+
 def _get_dmesg_raw_timestamp() -> float:
-    """Get the latest dmesg raw monotonic timestamp for baseline filtering."""
+    """Get the latest kernel log raw monotonic timestamp for baseline filtering."""
     with contextlib.suppress(subprocess.TimeoutExpired, FileNotFoundError, OSError, PermissionError):
-        result = subprocess.run(
-            [tools.command_name("dmesg"), "--time-format=raw"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        lines = result.stdout.strip().splitlines()
+        lines = [ln for ln in (read_kernel_log() or []) if ln.strip()]
         if lines:
-            ts_str = lines[-1].split()[0] if lines[-1] else ""
+            # Same pattern as the poll: "[   5.1] msg" (padded) parses too.
+            m = re.match(r"\s*\[?\s*([\d.]+)\]?", lines[-1])
             try:
-                return float(ts_str.strip("[]"))
+                return float(m.group(1)) if m else 0.0
             except ValueError:
                 return 0.0
     return 0.0

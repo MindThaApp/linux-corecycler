@@ -127,18 +127,7 @@ class TunerService(SystemdManaged):
 
     def _write(self, text: str) -> None:
         path = self.unit_path
-        if self._dry:
-            log.info("dry-run: write %s", path)
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.tmp")
-        try:
-            with open(tmp, "w") as f:
-                f.write(text)
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        self._write_file(path, text, 0o644)
 
     def _refuse_foreign(self) -> str | None:
         p = self.unit_path
@@ -255,10 +244,7 @@ class TunerService(SystemdManaged):
             if not ok:
                 problems.append(err)
             try:
-                if self._dry:
-                    log.info("dry-run: remove %s", self.unit_path)
-                else:
-                    self.unit_path.unlink(missing_ok=True)
+                self._remove_ours(self.unit_path)
             except OSError as e:
                 return False, f"Could not remove {self.unit_path}: {e}"
             ok, err = self._systemctl("daemon-reload")

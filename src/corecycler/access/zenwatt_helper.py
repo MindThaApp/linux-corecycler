@@ -17,6 +17,9 @@ Fixed command set, every argument validated:
   zensmu-profile-apply F  apply a zensmu TOML profile owned by the caller
   zensmu-capture          print the live state as a zensmu TOML profile
   zensmu-persist ACTION   zensmu boot service: save/enable/disable/enforce-*
+  system-write REL MODE F install one CoreCycler boot-service file (marker checked)
+  system-remove REL       remove one CoreCycler boot-service file (marker checked)
+  systemctl VERB ARGS     daemon-reload, or enable/disable/start/stop a corecycler-* unit
   power-mode MODE         powerprofilesctl set MODE
 
 The caller is taken from PKEXEC_UID (set by pkexec), never from an argument.
@@ -105,8 +108,8 @@ POLKIT_POLICY_TEXT = f"""\
     <description>Change CPU and GPU power settings with ZenWatt</description>
     <message>ZenWatt needs your password to change system settings for CPU power control</message>
     <defaults>
-      <allow_any>auth_admin</allow_any>
-      <allow_inactive>auth_admin</allow_inactive>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">{HELPER_PATH}</annotate>
@@ -116,7 +119,8 @@ POLKIT_POLICY_TEXT = f"""\
 
 # Members of the group may run the hardware-write commands without a password,
 # in any session (remote desktops have no seat, so "active" is never true there).
-# install, uninstall and zensmu-persist (writes /etc) always ask for the admin.
+# install, uninstall, zensmu-persist and the boot-service commands (write /etc)
+# always ask for the admin password.
 POLKIT_RULES_TEXT = f"""\
 // ZenWatt hardware access for group {GROUP}. {MARKER}; do not edit.
 polkit.addRule(function(action, subject) {{
@@ -195,6 +199,19 @@ TOOL_DIRS = ("/usr/bin", "/usr/local/bin", "/usr/sbin", "/bin")
 PROFILE_MAX_BYTES = 256 * 1024
 
 
+# Boot services (asked with the admin password every time, see the polkit rule).
+APP_MARKER = "# Managed by CoreCycler"
+SYSTEM_FILE = re.compile(
+    r"^(etc/systemd/system/corecycler-[a-z0-9-]{1,60}\.(service|timer)"
+    r"|etc/corecycler/[a-z0-9-]{1,60}\.conf"
+    r"|usr/local/lib/corecycler/[a-z0-9-]{1,60}\.sh)$"
+)
+SYSTEM_MODES = {"644": 0o644, "755": 0o755}
+SYSTEMCTL_VERBS = {"daemon-reload", "enable", "disable", "start", "stop", "restart", "reset-failed"}
+SYSTEMCTL_FLAGS = {"--now", "--no-block"}
+APP_UNIT = re.compile(r"^corecycler-[a-z0-9-]{1,60}\.(service|timer)$")
+
+
 class HelperError(Exception):
     """A refused or failed command; the message goes to stderr."""
 
@@ -225,6 +242,70 @@ def validate_zensmu_args(args: list[str]) -> list[str]:
         out += [tok, val]
         i += 2
     return out
+
+
+def validate_systemctl_args(args: list[str]) -> list[str]:
+    if not args or args[0] not in SYSTEMCTL_VERBS:
+        raise HelperError(f"systemctl verb not allowed: {args[:1]}")
+    rest = args[1:]
+    if args[0] == "daemon-reload" and rest:
+        raise HelperError("daemon-reload takes no arguments")
+    for tok in rest:
+        if tok not in SYSTEMCTL_FLAGS and not APP_UNIT.match(tok):
+            raise HelperError(f"systemctl argument not allowed: {tok!r}")
+    if args[0] != "daemon-reload" and not any(APP_UNIT.match(t) for t in rest):
+        raise HelperError("systemctl needs a CoreCycler unit")
+    return list(args)
+
+
+def _has_app_marker(text: str) -> bool:
+    return any(line.strip() == APP_MARKER for line in text.splitlines())
+
+
+def _app_file_ours(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        return _has_app_marker(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+
+
+def system_write(rel: str, mode: str, src: str, uid: int, root: Path) -> None:
+    """Install one boot-service file the app generated (marker required on both sides)."""
+    if not SYSTEM_FILE.match(rel) or mode not in SYSTEM_MODES:
+        raise HelperError(f"path or mode not allowed: {rel} {mode}")
+    text = read_caller_profile(src, uid).decode("utf-8")
+    if not _has_app_marker(text):
+        raise HelperError("file content lacks the CoreCycler marker line")
+    dest = root / rel
+    if dest.is_symlink() or (dest.exists() and not _app_file_ours(dest)):
+        raise HelperError(f"/{rel} exists and was not written by ZenWatt; left alone")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".zenwatt-", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, SYSTEM_MODES[mode])
+        os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def system_remove(rel: str, root: Path) -> bool:
+    if not SYSTEM_FILE.match(rel):
+        raise HelperError(f"path not allowed: {rel}")
+    dest = root / rel
+    if not _app_file_ours(dest):
+        return False
+    dest.unlink()
+    return True
 
 
 def find_tool(name: str, root: Path) -> str:
@@ -477,6 +558,14 @@ def main(argv: list[str]) -> int:
             return cmd_zensmu_capture(root)
         if cmd == "zensmu-persist" and len(rest) == 1 and rest[0] in PERSIST_ACTIONS:
             return _exec([find_tool("zensmu", root), "persist", rest[0], "-y"])
+        if cmd == "system-write" and len(rest) == 3:
+            system_write(rest[0], rest[1], rest[2], caller().pw_uid, root)
+            return 0
+        if cmd == "system-remove" and len(rest) == 1:
+            system_remove(rest[0], root)
+            return 0
+        if cmd == "systemctl":
+            return _exec([find_tool("systemctl", root), *validate_systemctl_args(rest)])
         if cmd == "power-mode" and len(rest) == 1 and rest[0] in POWER_MODES:
             return _exec([find_tool("powerprofilesctl", root), "set", rest[0]])
         raise HelperError(f"command not allowed: {' '.join(argv)[:200]}")

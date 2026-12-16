@@ -1,4 +1,4 @@
-"""Shared base for the systemd files CoreCycler installs (root only).
+"""Shared base for the systemd files CoreCycler installs (root, or the access helper).
 
 Every file it writes carries the marker line; files without it are never
 overwritten or removed. systemctl runs with a list argv and a timeout, and
@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 
 MARKER = "# Managed by CoreCycler"
 SYSTEMCTL_TIMEOUT = 30
+_MUTATING = {"daemon-reload", "enable", "disable", "start", "stop", "restart", "reset-failed"}
 
 
 class SystemdManaged:
@@ -41,8 +42,25 @@ class SystemdManaged:
         except OSError:
             return False
 
+    def _via_helper(self) -> bool:
+        """A normal user with the hardware access setup: root work goes through
+        the helper (pkexec asks for the admin password; boot services only)."""
+        if self._dry or self._root != Path("/") or os.geteuid() == 0:
+            return False
+        from corecycler import access
+
+        return access.use_helper() is not None
+
+    def _helper(self, *args: str) -> tuple[bool, str]:
+        from corecycler.access.setup import PKEXEC_TIMEOUT_S, run_helper
+
+        code, out, err = run_helper(list(args), self._run, timeout=PKEXEC_TIMEOUT_S)
+        return code == 0, (err or out).strip() or ("" if code == 0 else f"exit {code}")
+
     def _systemctl(self, *args: str) -> tuple[bool, str]:
         argv = ["systemctl", *args]
+        if args and args[0] in _MUTATING and self._via_helper():
+            return self._helper("systemctl", *args)
         if self._dry:
             log.info("dry-run: %s", " ".join(argv))
             return True, ""
@@ -59,6 +77,9 @@ class SystemdManaged:
         if self._dry:
             log.info("dry-run: write %s", path)
             return
+        if self._via_helper():
+            self._write_via_helper(path, text, mode)
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.tmp")
         try:
@@ -69,10 +90,26 @@ class SystemdManaged:
         finally:
             tmp.unlink(missing_ok=True)
 
+    def _write_via_helper(self, path: Path, text: str, mode: int) -> None:
+        import tempfile
+
+        rel = str(path.relative_to(self._root))
+        with tempfile.TemporaryDirectory(prefix="corecycler-unit-") as tmp:
+            src = Path(tmp) / "content"
+            with open(src, "x") as f:
+                f.write(text)
+            ok, err = self._helper("system-write", rel, f"{mode:o}", str(src))
+        if not ok:
+            raise OSError(f"could not install /{rel}: {err}")
+
     def _remove_ours(self, path: Path) -> None:
         """Remove ``path`` only when it carries the marker line."""
         if self._ours(path):
             if self._dry:
                 log.info("dry-run: remove %s", path)
+            elif self._via_helper():
+                ok, err = self._helper("system-remove", str(path.relative_to(self._root)))
+                if not ok:
+                    raise OSError(f"could not remove {path}: {err}")
             else:
                 path.unlink(missing_ok=True)
