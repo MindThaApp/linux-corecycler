@@ -169,5 +169,5 @@ def test_values_from_another_boot_are_forgotten(remembered, monkeypatch):
 def test_unreadable_pbo_edc_is_shown(remembered):
     tab = _tab()
     tab._on_slow({"pbo": PboInfo(ppt_w=155, tdc_a=176, edc_a=None, tctl_c=95, scalar=1, fmax_mhz=4450)})
-    assert tab._pbo_form.isRowVisible(tab._pbo["edc"])
+    assert tab._pbo_form.isRowVisible(tab._pbo_row["edc"])
     assert tab._pbo["edc"].text() == "not readable"
