@@ -111,7 +111,10 @@ class BootProfile(SystemdManaged):
         python: str,
         pythonpath: str,
         owner: str,
+        core_limits: bool = False,
     ) -> tuple[bool, str]:
+        """``core_limits``: the source profile also holds per-core limits, which
+        the same units apply (read from the profile's own sidecar at boot)."""
         if not name or "\n" in name or "\n" in str(source):
             return False, "Invalid profile name"
         if cpu_mhz is not None and (
@@ -123,17 +126,17 @@ class BootProfile(SystemdManaged):
                 return False, f"{p} exists and is not managed by ZenWatt; not overwriting"
         try:
             conf_text(name, source, cpu_mhz, igpu_mhz)
-            if cpu_mhz is not None:
+            if cpu_mhz is not None or core_limits:
                 units(python, pythonpath, owner)
         except ValueError as e:
             return False, str(e)
         try:
             self._install("boot-conf", name, str(source), _num(cpu_mhz), _num(igpu_mhz))
-            if cpu_mhz is not None:
+            if cpu_mhz is not None or core_limits:
                 self._install("cpu-clock", owner, python, pythonpath)
         except OSError as e:
             return False, f"Could not write startup files: {e}"
-        if cpu_mhz is None:
+        if cpu_mhz is None and not core_limits:
             self._systemctl("disable", _SVC, _RESUME)  # absent when no limit was set before
             for unit in (_SVC, _RESUME):
                 self._remove_ours(self._unit_p(unit))
@@ -143,6 +146,8 @@ class BootProfile(SystemdManaged):
             ok, err = self._systemctl(*args)
             if not ok:
                 return False, f"systemctl {args[0]} failed: {err}"
+        if cpu_mhz is None:
+            return True, "Per-core CPU clock limits at boot and after sleep"
         return True, f"CPU clock limit {cpu_mhz} MHz at boot and after sleep"
 
     def disable(self) -> tuple[bool, str]:
@@ -186,6 +191,18 @@ def summary_text(boot: BootProfileStatus, igpu=None, zensmu_on: bool | None = No
     return "At boot: " + " \u00b7 ".join(bits)
 
 
+def _boot_core_limits(boot: BootProfileStatus) -> dict[int, int]:
+    """The per-core limits in the boot profile's sidecar ({} when none or unreadable)."""
+    if boot.name is None or not boot.source:
+        return {}
+    from corecycler.power import zenwatt_profile
+
+    extras, err = zenwatt_profile.load_sidecar(Path(boot.source))
+    if err:
+        log.error("per-core clock limits not read: %s", err)
+    return dict(extras.core_max_mhz) if extras else {}
+
+
 def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> int:
     """``apply`` (boot) or ``resume``: hold the boot profile's CPU clock limit."""
     from corecycler.engine import freq_cap
@@ -194,7 +211,8 @@ def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> 
         print("usage: python -m corecycler.power.boot_profile apply|resume", file=sys.stderr)
         return 2
     boot = boot or BootProfile().status()
-    if boot.name is None or boot.cpu_mhz is None:
+    per_core = _boot_core_limits(boot)
+    if boot.name is None or (boot.cpu_mhz is None and not per_core):
         log.info("no CPU clock limit in the boot profile")
         return 0
     capper = capper or freq_cap.FreqCapper()
@@ -204,11 +222,20 @@ def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> 
         note = freq_cap.restore_stale(capper)
         if note:
             log.info("%s", note)
-    reason = capper.set_ceiling(boot.cpu_mhz * 1000)
-    if reason:
-        log.error("CPU clock limit %d MHz not applied: %s", boot.cpu_mhz, reason)
-        return 1
-    log.info("CPU clock limit %d MHz from boot profile %s", boot.cpu_mhz, boot.name)
+    if boot.cpu_mhz is not None:
+        reason = capper.set_ceiling(boot.cpu_mhz * 1000)
+        if reason:
+            log.error("CPU clock limit %d MHz not applied: %s", boot.cpu_mhz, reason)
+            return 1
+        log.info("CPU clock limit %d MHz from boot profile %s", boot.cpu_mhz, boot.name)
+    if per_core:
+        from corecycler.power import core_limits
+
+        ok, msg = core_limits.apply(per_core, capper)
+        if not ok:
+            log.error("%s", msg)
+            return 1
+        log.info("%s from boot profile %s", msg, boot.name)
     return 0
 
 

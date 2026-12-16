@@ -81,6 +81,7 @@ class _Record:
     tests: dict[int, int] = field(default_factory=dict)  # live test cap targets
     driver: dict[int, int] = field(default_factory=dict)  # what the driver set last
     ceiling: int | None = None  # clock ceiling in kHz (Fmax below the floor)
+    core_caps: dict[int, int] = field(default_factory=dict)  # per-CPU limit in kHz from a profile
     boot_id: str = ""
 
     def effective(self, cpu: int) -> int:
@@ -89,6 +90,8 @@ class _Record:
             vals.append(self.ceiling)
         if cpu in self.tests:
             vals.append(self.tests[cpu])
+        if cpu in self.core_caps:
+            vals.append(self.core_caps[cpu])
         return min(vals)
 
 
@@ -115,6 +118,10 @@ class FreqCapper:
         self._sleep = sleep
         self.settle_s = SETTLE_S
         self.poll_s = POLL_S
+
+    @property
+    def base(self) -> Path:
+        return self._base
 
     @property
     def state_file(self) -> Path:
@@ -204,6 +211,7 @@ class FreqCapper:
             originals=_int_map(raw.get("scaling_max_freq")),
             tests=_int_map(raw.get("test_caps")),
             driver=_int_map(raw.get("driver_set")),
+            core_caps=_int_map(raw.get("core_caps_khz")),
             boot_id=str(raw.get("boot_id") or ""),
         )
         ceiling = raw.get("ceiling_khz")
@@ -212,6 +220,7 @@ class FreqCapper:
         # A cap without its original cannot be undone, so it is not trusted.
         rec.tests = {c: v for c, v in rec.tests.items() if c in rec.originals}
         rec.driver = {c: v for c, v in rec.driver.items() if c in rec.originals}
+        rec.core_caps = {c: v for c, v in rec.core_caps.items() if c in rec.originals}
         return rec
 
     def _save(self, rec: _Record) -> None:
@@ -226,6 +235,8 @@ class FreqCapper:
             data["test_caps"] = {str(c): v for c, v in sorted(rec.tests.items())}
         if rec.ceiling:
             data["ceiling_khz"] = rec.ceiling
+        if rec.core_caps:
+            data["core_caps_khz"] = {str(c): v for c, v in sorted(rec.core_caps.items())}
         if rec.driver:
             data["driver_set"] = {str(c): v for c, v in sorted(rec.driver.items())}
         if rec.boot_id:
@@ -372,6 +383,7 @@ class FreqCapper:
             failed = self._undo(rec, todo)
             if not rec.originals:
                 rec.ceiling = None
+                rec.core_caps = {}
             try:
                 self._save(rec)
             except OSError as e:
@@ -428,11 +440,65 @@ class FreqCapper:
             log.info("clock ceiling lifted")
             return True
 
+    # --- per-core limits --------------------------------------------------
+
+    def set_core_limits(self, khz_by_cpu: dict[int, int]) -> str | None:
+        """Hold each listed CPU at or below its own limit, on top of any
+        ceiling (the lower one wins). The set replaces the earlier one: CPUs
+        no longer listed go back. None when live, else the reason (then no
+        per-core limit stays)."""
+        cpus = sorted(khz_by_cpu)
+        reason = self.refusal(cpus) if cpus else None
+        if reason:
+            return reason
+        with self._locked():
+            rec = self._load()
+            dropped = sorted(set(rec.core_caps) - set(cpus))
+            for cpu in cpus:
+                if cpu not in rec.originals:
+                    rec.originals[cpu] = self._read(cpu, "scaling_max_freq")
+            rec.core_caps = {cpu: max(int(khz_by_cpu[cpu]), self._floor(cpu)) for cpu in cpus}
+            rec.boot_id = _boot_id()
+            try:
+                self._save(rec)
+            except OSError as e:
+                return f"cannot record original clock limits ({e})"
+            reason = self._enforce(rec, cpus)
+            if not reason and (undone := self._undo(rec, dropped)):
+                reason = f"cpu{undone[0]} scaling_max_freq could not be restored"
+            with contextlib.suppress(OSError):
+                self._save(rec)
+        if reason:
+            self.clear_core_limits()
+        elif cpus:
+            log.info("per-core clock limits on cpu %s", ",".join(map(str, cpus)))
+        return reason
+
+    def clear_core_limits(self) -> bool:
+        """Lift every per-core limit; the ceiling and test caps stay. True when none stays."""
+        with self._locked():
+            rec = self._load()
+            if not rec.core_caps:
+                return True
+            rec.core_caps = {}
+            failed = self._undo(rec, sorted(rec.originals))
+            try:
+                self._save(rec)
+            except OSError as e:
+                log.error("cannot update clock-cap record %s: %s", self.state_file, e)
+            return not failed
+
+    def core_limits(self) -> dict[int, int]:
+        """The per-CPU limits (kHz) in force."""
+        with self._locked():
+            return dict(self._load().core_caps)
+
     def restore_all(self) -> bool:
         """Undo every test cap and the ceiling (panic, reset, stale record)."""
         with self._locked():
             rec = self._load()
-            if rec.ceiling:
+            if rec.ceiling or rec.core_caps:
+                rec.core_caps = {}
                 rec.ceiling = None
                 with contextlib.suppress(OSError):
                     self._save(rec)
@@ -466,6 +532,10 @@ def restore_stale(capper: FreqCapper | None = None, keep_ceiling: Callable[[int]
     if not rec.originals:
         return None
     failed = f"CPU clock limits left capped by an earlier run could not be restored; see {capper.state_file}."
+    if rec.core_caps and rec.boot_id != _boot_id():  # a limit from an earlier boot is not live any more
+        if capper.restore_all():
+            return "Lifted the per-core CPU clock limits left over from an earlier boot."
+        return failed
     if rec.ceiling:
         keep = False
         if rec.boot_id == _boot_id():

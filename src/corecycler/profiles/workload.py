@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from corecycler.power import cpu_online, fmax_floor, os_power_mode
+from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode
 from corecycler.power.zensmu import (
     APU_MODES,
     CO_RESET,
@@ -96,6 +96,8 @@ class WorkloadProfile:
     co_igpu: int | None = None
     # The Linux clock limit the profile file stores for its Fmax (what Use at boot sets).
     clock_limit_mhz: int | None = None
+    # Per-core Linux clock limits (core number -> MHz); a core listed here only ever runs lower.
+    core_max_mhz: dict[int, int] | None = None
 
     def limits(self) -> tuple[int | None, int | None, int | None]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
@@ -284,6 +286,7 @@ class Step:
     os_mode: str | None = None  # a power-profiles-daemon mode
     fmax: int | None = None  # the requested Fmax (written through fmax_floor)
     fmax_limit: int | None = None  # the profile's stored clock limit (decides without floor or read-back)
+    core_mhz: tuple[tuple[int, int], ...] | None = None  # per-core clock limits (core, MHz)
 
 
 @dataclass(frozen=True)
@@ -414,6 +417,13 @@ def plan_apply(
     body = [s for s in (*cpu_steps, *gpu_steps) if s is not None]
     steps = [*body, *limit_steps] if limits_raise else [*limit_steps, *body]
     cbase = cpu_base or cpu_online.SYS_CPU
+    if profile.core_max_mhz:
+        wanted = core_limits.clean(profile.core_max_mhz)
+        if len(wanted) != len(profile.core_max_mhz):
+            return Plan(
+                refused=f"Per-core limits must be whole MHz, {core_limits.MIN_MHZ}-{core_limits.MAX_MHZ}", proof=proof
+            )
+        steps.append(Step(core_limits.label(wanted), core_mhz=tuple(sorted(wanted.items()))))
     if profile.cores is not None and (profile.cores != "all" or not cpu_online.current_state(cbase).all_online):
         steps.append(Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores))
     if profile.os_power_mode is not None:
@@ -506,6 +516,14 @@ def apply(
             if not cr.ok:
                 report.ok = False
                 report.message = f"{s.label} failed: {cr.message}"
+                return report
+            report.done.append(s.label)
+            continue
+        if s.core_mhz is not None:
+            ok, text = core_limits.apply(dict(s.core_mhz), capper)
+            if not ok:
+                report.ok = False
+                report.message = f"{s.label} failed: {text}"
                 return report
             report.done.append(s.label)
             continue

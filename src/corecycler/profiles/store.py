@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user, user_home
-from corecycler.power import cpu_online, fmax_floor, os_power_mode, zenwatt_profile
+from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode, zenwatt_profile
 from corecycler.power.zensmu import APU_MODES, dump_toml, unique_path
 from corecycler.profiles import workload as wl
 from corecycler.profiles.results import TuningResult, find_result, profiles_dir
@@ -147,6 +147,7 @@ def from_files(name: str, data: dict, side: dict | None) -> wl.WorkloadProfile:
         co_per_core=per_core or None,
         co_igpu=_num(co.get("igpu")),
         clock_limit_mhz=limit,
+        core_max_mhz=core_limits.clean(side.get("core_max_mhz")) or None,
     )
     for attr, key in TOML_APU:
         setattr(prof, attr, _num(apu.get(key)))
@@ -330,6 +331,12 @@ def to_files(
     for attr in ("cpu_result", "gpu_result", "cores"):
         if changed(attr):
             _put(side, attr, getattr(prof, attr))
+    if changed("core_max_mhz"):
+        _put(
+            side,
+            "core_max_mhz",
+            {str(c): v for c, v in sorted(prof.core_max_mhz.items())} if prof.core_max_mhz else None,
+        )
     if changed("flat_power"):
         _put(side, "flat_power", True if prof.flat_power else None)
     side_text = json.dumps(side, indent=2) + "\n"
