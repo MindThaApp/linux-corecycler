@@ -48,6 +48,16 @@ def user_home() -> Path:
     return Path.home()
 
 
+def monitor_config_dir() -> Path:
+    """Settings of the Monitor tab (``~/.config/corecycler/monitor``)."""
+    return user_home() / ".config" / "corecycler" / "monitor"
+
+
+def monitor_data_dir() -> Path:
+    """Recorded sensor history of the Monitor tab (``~/.local/share/corecycler/monitor``)."""
+    return user_home() / ".local" / "share" / "corecycler" / "monitor"
+
+
 def atomic_write(path: Path, content: str) -> None:
     """Write via temp file + rename, then hand the file back to the user."""
     tmp = path.with_suffix(".tmp")
