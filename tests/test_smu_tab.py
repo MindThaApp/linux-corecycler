@@ -174,3 +174,19 @@ class TestTrustOptions:
         assert tab.trust_writes is True and tab.reapply_minutes == 5
         assert tab._smu.trust_writes is True
         assert seen == []
+
+
+class TestLoadTuningResult:
+    def test_menu_lists_saved_cpu_results_and_loads_one(self, tmp_path):
+        from corecycler.profiles import results as res
+
+        rid = res.add_user_cpu_result("My values", {0: -50, 1: -45}, 4450, "t", base=tmp_path)
+        tab = _tab()
+        with patch("corecycler.gui.smu_tab.list_results", lambda: res.list_results(rows=[], base=tmp_path)):
+            menu = tab._build_result_menu()
+            names = [a.text() for a in menu.actions()]
+            assert any("My values" in n for n in names)
+            tab._load_result(rid)
+        assert tab._spinboxes[0].value() == -50
+        assert tab._spinboxes[1].value() == -45
+        assert "My values" in tab._profile_banner.text()

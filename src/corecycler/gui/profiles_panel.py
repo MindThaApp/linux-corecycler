@@ -90,6 +90,12 @@ class ProfilesPanel(QGroupBox):
         self._timer.timeout.connect(self._poll_switch)
         self.reload()
 
+    def showEvent(self, event) -> None:
+        """Re-read results and profiles whenever the panel comes into view,
+        so ones saved elsewhere (another tab, the tuner, the command line) appear."""
+        super().showEvent(event)
+        self.reload(self._editing)
+
     # --- background helper ---------------------------------------------------
 
     def _bg(self, work: Callable[[], object], done: Callable[[object], None]) -> None:

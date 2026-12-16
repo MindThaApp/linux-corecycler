@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -26,6 +27,7 @@ from corecycler.config.settings import trust_forced_by_env
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.gui.widgets.folded_table import FoldedTable
+from corecycler.profiles.results import find_result, list_results
 from corecycler.smu.commands import SMUCommandSet, detect_generation, get_commands
 from corecycler.smu.driver import RyzenSMU, core_map_blocked
 
@@ -172,6 +174,13 @@ class SMUTab(QWidget):
         load_co_btn.setToolTip("Load CO values from a JSON file into the New CO column")
         load_co_btn.clicked.connect(self._load_co_profile)
         profile_layout.addWidget(load_co_btn)
+
+        result_btn = QPushButton("Load tuning result")
+        result_btn.setToolTip("Fill the New CO column from a saved tuning result (nothing is written yet)")
+        result_btn.clicked.connect(
+            lambda: self._build_result_menu().exec(result_btn.mapToGlobal(result_btn.rect().bottomLeft()))
+        )
+        profile_layout.addWidget(result_btn)
 
         co_layout.addLayout(profile_layout)
 
@@ -614,7 +623,26 @@ class SMUTab(QWidget):
         filename = Path(path).name
         self._profile_banner.setText(f"Loaded from {filename} \u2014 click 'Apply All New Values' to write to SMU")
 
-    def set_co_profile(self, profile: dict[int, int]) -> None:
+    def _build_result_menu(self) -> QMenu:
+        """Saved CPU tuning results, read fresh each time the menu opens."""
+        menu = QMenu(self)
+        cpu = [r for r in list_results() if r.kind == "cpu" and not r.stock and not r.hidden and r.offsets]
+        for r in cpu:
+            clock = f" ({int(r.proven_fmax_mhz)} MHz)" if r.proven_fmax_mhz else ""
+            act = menu.addAction(f"{r.name}{clock}")
+            act.setToolTip(r.tests)
+            act.triggered.connect(lambda _=False, rid=r.id: self._load_result(rid))
+        if not cpu:
+            menu.addAction("No saved tuning results").setEnabled(False)
+        return menu
+
+    def _load_result(self, rid: str) -> None:
+        r = find_result(list_results(), rid)
+        if r is None:
+            return
+        self.set_co_profile({int(k): v for k, v in r.offsets.items()}, source=f"tuning result '{r.name}'")
+
+    def set_co_profile(self, profile: dict[int, int], source: str = "tuner session") -> None:
         """Populate CO spinboxes from a profile without applying to hardware."""
         altered: list[str] = []
         for core_id, offset in profile.items():
@@ -627,7 +655,7 @@ class SMUTab(QWidget):
                 altered.append(f"core {core_id}: {offset} clamped to {spin.value()}")
         count = len(profile)
         self._profile_banner.setText(
-            f"Loaded {count} core(s) from tuner session \u2014 click 'Apply All New Values' to write to SMU"
+            f"Loaded {count} core(s) from {source} \u2014 click 'Apply All New Values' to write to SMU"
         )
         self._profile_banner.setVisible(True)
         if altered:

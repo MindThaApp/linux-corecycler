@@ -184,3 +184,12 @@ def test_main_window_tuning_state_feeds_panel(monkeypatch):
     fake._tuner_tab.is_running = False
     monkeypatch.setattr("corecycler.service.service_running", lambda: True)
     assert MainWindow._tuning_active(fake) is True
+
+
+def test_showing_the_panel_reloads_it(panel):
+    from corecycler.profiles import results as res
+
+    res.add_user_cpu_result("Saved later", {0: -40}, 4450, "t", base=panel._base)
+    panel.show()
+    assert any(r.name == "Saved later" for r in panel._results)
+    panel.hide()
