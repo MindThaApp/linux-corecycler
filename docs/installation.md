@@ -173,9 +173,102 @@ nothing and reports no kernel errors, so the sysctl below is part of device acce
 extra. Without access the status bar warns and unavailable data shows "N/A" rather than
 stale values.
 
-### Grant it to your user (no sudo)
+### One-time setup from inside the app (recommended)
 
-The better option: a GUI then runs as your own user, in your own session, with your own
+ZenWatt starts without asking for a password. Without root and without this setup it runs
+read-only: monitoring, sensors and live values work, and the first action that changes
+hardware (Apply, a Curve Optimizer write, a clock limit, a boot service) opens the setup
+dialog, as does **Set up hardware access** in the status bar. The dialog lists what it
+grants and why; **Set up** asks for the administrator password once (pkexec), **Not now**
+stays read-only. The same from a terminal: `corecycler access`, `corecycler access setup`,
+`corecycler access remove`.
+
+The setup installs:
+
+| What | Where |
+|---|---|
+| Group `zenwatt`, your user added to it | `/etc/group` |
+| Three root-owned copies of one helper (the app's own folder is never run as root) | `/usr/local/lib/zenwatt/zenwatt-hw`, `zenwatt-extreme`, `zenwatt-admin` |
+| udev rule (GPU) and boot oneshot that apply the file permissions | `/etc/udev/rules.d/70-zenwatt.rules`, `/etc/systemd/system/zenwatt-perms.service` |
+| polkit actions and rule | `/usr/share/polkit-1/actions/io.github.mindthaapp.zenwatt.policy`, `/etc/polkit-1/rules.d/70-zenwatt.rules` |
+
+Each helper program does one class of work and has its own polkit action:
+
+| Program | Does | Password |
+|---|---|---|
+| `zenwatt-hw` | SMU commands from a fixed list (Curve Optimizer, PPT/TDC/EDC, scalar, boost limit) with range checks per CPU generation; reads the core-fuse SMN addresses only; zensmu writes within its safe limits; the OS power mode | none for group `zenwatt`, in any session |
+| `zenwatt-extreme` | zensmu writes with `--allow-extreme` | administrator, every time |
+| `zenwatt-admin` | boot services, the zensmu boot profile, setup and undo | administrator, every time |
+
+Group `zenwatt` gets write access (owner stays root) to `cpuN/cpufreq/scaling_max_freq`,
+`cpuN/online` (the workload profile's Cores option) and, on amdgpu, `pp_od_clk_voltage` and
+`power_dpm_force_performance_level`. The SMU mailbox (`smu_args`, `rsmu_cmd`, `mp1_smu_cmd`,
+`hsmp_smu_cmd`) and `smn` stay root-only: every SMU command goes through `zenwatt-hw`, so a
+program running as you can send only the listed commands with in-range values. `smt/control`
+stays root-only (SMT off switches the sibling threads off one by one) and so does the RAPL
+energy counter (a power side channel; the package power readout falls back to hwmon).
+
+The helper validates every argument with full-string matches, runs `zensmu` only from
+`/usr/bin` or `/usr/local/bin` when every path component is root-owned and not group- or
+world-writable (no symlinks), and takes zensmu profiles on stdin (root never opens a path you
+name). The SMU allowlist follows the `ryzen_smu` driver's codename; CPUs it does not list get
+no SMU commands. Each installed copy has its role written into it at setup and runs only from
+its own path, so a renamed copy or symlink cannot borrow another role. Every zensmu run and SMU
+command holds one lock, so they never interleave. `zenwatt-hw smu-batch` sends up to 64
+commands in one call, for reading and writing all cores at once.
+
+Boot-service files are never sent as text: the app sends fields (your user name, the app's
+Python and source paths, tool paths, clock values) and the helper builds the files from fixed
+templates. ZenWatt's own boot and crash-resume services always run as you (`User=`,
+`SupplementaryGroups=zenwatt`), never as root; the only root units run the iGPU clock script
+the helper writes itself.
+
+The hardware action is open to group `zenwatt` in any session, local, remote or none: a
+group member can always start a process outside a seat (`systemd-run --user`, a service), so
+a session check would not be a boundary. The group itself is the boundary.
+
+Not covered: `/dev/cpu/*/msr` needs `CAP_SYS_RAWIO` in the kernel, not file permissions,
+so clock-stretch and per-core MSR power stay root-only; `dmidecode` stays root-only. MCE
+detection falls back from `dmesg` to the kernel journal (groups `adm`/`systemd-journal`).
+
+Security: any program running as you can then change CPU power and voltage settings within
+the helper's limits, like with other tuning tools.
+
+Group membership starts at the next login; the app offers to restart itself with `sg
+zenwatt` to use it at once. **Remove setup** in the same dialog undoes everything (rules,
+helper, permissions back to root, your group membership; the group is deleted only if the
+setup created it and nobody else is in it).
+
+Updates: the helper this app would install comes from the app's own folder, which you can
+write to, so ZenWatt never pushes an update. When its copy differs from the installed one,
+the status bar says "helper update available" and the dialog offers **Install update**,
+showing the source path and SHA-256 first; the installed helper keeps working until then.
+Packaged installs (deb, AUR, Nix) are the trusted source for the helper.
+
+A launcher without sudo (`corecycler access launcher APP_DIR PYTHON` prints one):
+
+```bash
+#!/bin/bash
+APP="$HOME/code/linux-corecycler/builds/stable"
+PY="$HOME/code/linux-corecycler/.venv/bin/python"
+if [ -z "${ZENWATT_SG:-}" ] && ! id -nG | tr ' ' '\n' | grep -qx zenwatt \
+   && getent group zenwatt | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
+  export ZENWATT_SG=1
+  exec sg zenwatt -c "$(printf '%q ' "$0" "$@")"
+fi
+cd "$APP" && exec env CORECYCLER_TRUST_CO_WRITES=1 QT_QPA_PLATFORM="xcb;wayland" \
+  CORECYCLER_Y_CRUNCHER_BIN="$HOME/apps/y-cruncher/y-cruncher" \
+  PYTHONPATH="$APP/src" "$PY" src/corecycler/main.py "$@"
+```
+
+Running as root (the old `sudo` launcher) keeps working unchanged. The password-free panic
+sudoers rule (`/etc/sudoers.d/corecycler-panic`) is legacy and can only be installed from a
+root run: it lets your user run the app's own Python as root. With the setup a shortcut can
+run `corecycler panic` as you instead.
+
+### Grant it to your user by hand (no sudo)
+
+The manual route; a GUI then runs as your own user, in your own session, with your own
 settings and file ownership.
 
 On NixOS the module does it -- set `deviceAccess = true` (the default) and

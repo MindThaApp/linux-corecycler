@@ -46,6 +46,8 @@ def _smu(**kw):
     smu.has_backup.return_value = kw.get("has_backup", True)
     smu.backup_co_offsets.return_value = kw.get("backup", {0: -10, 1: -5})
     smu.restore_co_offsets.return_value = kw.get("restore", (True, []))
+    smu.get_co_offsets.side_effect = lambda ids: {c: smu.get_co_offset(c) for c in ids}
+    smu.set_co_offsets.side_effect = lambda vals: [c for c, v in vals.items() if not smu.set_co_offset(c, v)]
     return smu
 
 

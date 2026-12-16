@@ -6,117 +6,31 @@ import logging
 import re
 from typing import TYPE_CHECKING, NamedTuple
 
-from corecycler.systemd_files import MARKER, SystemdManaged
+from corecycler.access import zenwatt_helper as templates
+from corecycler.systemd_files import MARKER as MARKER  # re-exported
+from corecycler.systemd_files import SystemdManaged
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-_LIB = "usr/local/lib/corecycler"
-_SCRIPT = f"{_LIB}/igpu-clock-apply.sh"
-_CONF = "etc/corecycler/igpu-clock.conf"
-_UNIT_DIR = "etc/systemd/system"
-_SVC = "corecycler-igpu-clock.service"
-_RESUME = "corecycler-igpu-clock-resume.service"
-_CHECK_SVC = "corecycler-igpu-clock-check.service"
-_TIMER = "corecycler-igpu-clock-check.timer"
-_EXEC = "/" + _SCRIPT
-MIN_MHZ, MAX_MHZ, MAX_CHECK_MIN = 100, 10000, 1440
+_SCRIPT = templates.IGPU_SCRIPT
+_CONF = templates.IGPU_CONF
+_UNIT_DIR = templates.UNIT_DIR
+_SVC = templates.IGPU_UNIT
+_RESUME = templates.IGPU_RESUME_UNIT
+_CHECK_SVC = templates.IGPU_CHECK_UNIT
+_TIMER = templates.IGPU_TIMER
+MIN_MHZ, MAX_MHZ, MAX_CHECK_MIN = templates.IGPU_MHZ_MIN, templates.IGPU_MHZ_MAX, templates.MINUTES_MAX
 
-APPLY_SCRIPT = (
-    """#!/bin/sh
-"""
-    + MARKER
-    + r"""
-# Usage: igpu-clock-apply.sh [--check]
-# Reads MAX_MHZ from the config and caps the amdgpu iGPU clock. With --check it
-# only writes when the live setting has drifted from the config.
-SYS="${CORECYCLER_SYSFS_ROOT:-}/sys/class/drm"
-CONF="${CORECYCLER_ETC_ROOT:-}/etc/corecycler/igpu-clock.conf"
-WAIT="${CORECYCLER_WAIT:-30}"
-log() { echo "corecycler-igpu-clock: $*" >&2; }
-wr() {
-    [ -n "$CORECYCLER_TRACE" ] && echo "$(basename "$1") $2" >> "$CORECYCLER_TRACE"
-    echo "$2" > "$1"
-}
-fail() {
-    log "$*; resetting to automatic"
-    if [ -n "$DEV" ]; then
-        wr "$DEV/pp_od_clk_voltage" r 2>/dev/null
-        wr "$DEV/pp_od_clk_voltage" c 2>/dev/null
-        wr "$DEV/power_dpm_force_performance_level" auto 2>/dev/null
-    fi
-    exit 1
-}
-DEV=
-[ -r "$CONF" ] || { log "missing $CONF"; exit 1; }
-MAX=$(sed -n 's/^MAX_MHZ=\([0-9][0-9]*\)$/\1/p' "$CONF" | head -n 1)
-[ -n "$MAX" ] || { log "MAX_MHZ in $CONF is not a whole number"; exit 1; }
-find_dev() {
-    for d in "$SYS"/card[0-9]*/device; do
-        [ -f "$d/pp_od_clk_voltage" ] || continue
-        [ "$(basename "$(readlink -f "$d/driver")")" = amdgpu ] || continue
-        echo "$d"
-        return 0
-    done
-    return 1
-}
-i=0
-while ! D=$(find_dev); do
-    [ "$i" -ge "$WAIT" ] && { log "no amdgpu card with overdrive found"; exit 1; }
-    sleep 1
-    i=$((i + 1))
-done
-OD=$(cat "$D/pp_od_clk_voltage")
-if [ "$1" = "--check" ]; then
-    LEVEL=$(cat "$D/power_dpm_force_performance_level")
-    CUR=$(echo "$OD" | sed -n '/OD_SCLK/,/OD_RANGE/s/^1:[ \t]*\([0-9]*\)[Mm][Hh][Zz].*/\1/p')
-    if [ "$LEVEL" = manual ] && [ "$CUR" = "$MAX" ]; then
-        exit 0
-    fi
-    log "re-applied after drift (was $LEVEL, ${CUR:-unknown} MHz)"
-fi
-DEV=$D
-RANGE=$(echo "$OD" | sed -n '/OD_RANGE/,$s/^SCLK:[ \t]*\([0-9]*\)[Mm][Hh][Zz][ \t]*\([0-9]*\)[Mm][Hh][Zz].*/\1 \2/p')
-LO=${RANGE% *}
-HI=${RANGE#* }
-[ -n "$LO" ] && [ -n "$HI" ] || fail "could not read the overdrive range"
-{ [ "$MAX" -ge "$LO" ] && [ "$MAX" -le "$HI" ]; } || fail "$MAX MHz is outside $LO-$HI MHz"
-wr "$D/power_dpm_force_performance_level" manual || fail "could not set manual mode"
-wr "$D/pp_od_clk_voltage" "s 1 $MAX" || fail "could not set $MAX MHz"
-wr "$D/pp_od_clk_voltage" c || fail "could not commit"
-log "iGPU max clock set to $MAX MHz"
-"""
-)
-
-
-def _unit(desc: str, body: str) -> str:
-    return f"{MARKER}\n[Unit]\nDescription={desc}\n{body}"
-
-
-SERVICE = _unit(
-    "Apply the ZenWatt iGPU clock cap",
-    f"After=systemd-modules-load.service\n\n[Service]\nType=oneshot\nExecStart={_EXEC}\n\n"
-    "[Install]\nWantedBy=multi-user.target\n",
-)
-_SLEEP = "suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
-RESUME_SERVICE = _unit(
-    "Re-apply the ZenWatt iGPU clock cap after sleep",
-    f"After={_SLEEP}\n\n[Service]\nType=oneshot\nExecStart={_EXEC}\n\n[Install]\nWantedBy={_SLEEP}\n",
-)
-CHECK_SERVICE = _unit(
-    "Re-apply the ZenWatt iGPU clock cap if it drifted",
-    f"\n[Service]\nType=oneshot\nExecStart={_EXEC} --check\n",
-)
-
-
-def timer_unit(minutes: int) -> str:
-    return _unit(
-        "Periodic ZenWatt iGPU clock check",
-        f"\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec={minutes}min\nAccuracySec=30s\n"
-        f"Unit={_CHECK_SVC}\n\n[Install]\nWantedBy=timers.target\n",
-    )
+# The root-run files are built by the root helper's templates (the app never
+# sends file text); the same templates are used here when running as root.
+APPLY_SCRIPT = templates.IGPU_APPLY_SCRIPT
+SERVICE = templates.IGPU_SERVICE
+RESUME_SERVICE = templates.IGPU_RESUME_SERVICE
+CHECK_SERVICE = templates.IGPU_CHECK_SERVICE
+timer_unit = templates.igpu_timer_text
 
 
 class BootStatus(NamedTuple):
@@ -166,15 +80,8 @@ class IgpuBoot(SystemdManaged):
         for p in self._all_paths():
             if (p.exists() or p.is_symlink()) and not self._ours(p):
                 return False, f"{p} exists and is not managed by ZenWatt; not overwriting"
-        conf = f"{MARKER}\nMAX_MHZ={mhz}\nCHECK_MINUTES={check_minutes}\n"
         try:
-            self._write_file(self._p(_CONF), conf, 0o644)
-            self._write_file(self._p(_SCRIPT), APPLY_SCRIPT, 0o755)
-            self._write_file(self._unit_p(_SVC), SERVICE, 0o644)
-            self._write_file(self._unit_p(_RESUME), RESUME_SERVICE, 0o644)
-            if check_minutes > 0:
-                self._write_file(self._unit_p(_CHECK_SVC), CHECK_SERVICE, 0o644)
-                self._write_file(self._unit_p(_TIMER), timer_unit(check_minutes), 0o644)
+            self._install("igpu", str(mhz), str(check_minutes))
         except OSError as e:
             return False, f"Could not write startup files: {e}"
         if check_minutes == 0:

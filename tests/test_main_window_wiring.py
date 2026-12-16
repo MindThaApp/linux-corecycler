@@ -685,3 +685,31 @@ class TestTabOrderAndSafetyButtons:
         assert window._restore_good_btn.isHidden()
         window._tabs.setCurrentWidget(window._tuner_tab)
         assert not window._restore_good_btn.isHidden()
+
+
+def test_read_only_status_offers_the_access_setup(window, monkeypatch):
+    """No password at startup: a normal user without the setup sees read-only
+    mode and a button that opens the setup dialog; root sees neither."""
+    import corecycler.access as acc
+    import corecycler.gui.access_dialog as ad
+
+    base = dict(
+        helper_installed=False,
+        helper_current=False,
+        group_exists=False,
+        user_listed=False,
+        process_in_group=False,
+        smu_present=True,
+        cpufreq_writable=False,
+        msr_readable=False,
+    )
+    monkeypatch.setattr(acc, "detect", lambda: acc.AccessState(is_root=False, **base))
+    window._refresh_access_status()
+    assert window._access_label.text().strip() == "Read-only mode"
+    assert window._access_btn.isVisibleTo(window) and window._access_btn.text() == "Set up hardware access"
+    with patch.object(ad.AccessSetupDialog, "exec", return_value=0) as ex:
+        window._access_btn.click()
+    ex.assert_called_once()
+    monkeypatch.setattr(acc, "detect", lambda: acc.AccessState(is_root=True, **base))
+    window._refresh_access_status()
+    assert not window._access_btn.isVisibleTo(window)

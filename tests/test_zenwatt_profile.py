@@ -200,7 +200,7 @@ def test_boot_apply_writes_expected_config(tmp_path):
     unit = (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock.service").read_text()
     assert unit.startswith(MARKER)
     assert 'ExecStart="/opt/venv/bin/python" -m corecycler.power.boot_profile apply' in unit
-    assert 'Environment="CORECYCLER_USER=alice"' in unit and "Before=corecycler-tuner.service" in unit
+    assert "User=alice\nSupplementaryGroups=zenwatt" in unit and "Before=corecycler-tuner.service" in unit
     resume = (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock-resume.service").read_text()
     assert "boot_profile resume" in resume and "WantedBy=suspend.target" in resume
     assert ["systemctl", "enable", "corecycler-cpu-clock.service", "corecycler-cpu-clock-resume.service"] in run.calls

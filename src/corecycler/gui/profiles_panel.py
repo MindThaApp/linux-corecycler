@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
 from corecycler.gui.zensmu_tab import ZenSmuTab
@@ -438,6 +439,8 @@ class ProfilesPanel(QGroupBox):
     # --- apply -----------------------------------------------------------------
 
     def _apply(self) -> None:
+        if not access_dialog.ensure_access(self, "apply a profile"):
+            return
         name = self._current_name()
         prof = wl.get_profile(name, self._base) if name else None
         if prof is None or self._busy:

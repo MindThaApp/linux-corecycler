@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -358,22 +357,40 @@ class MainWindow(QMainWindow):
         self._status_msg = QLabel("Ready")
         self._status_bar.addWidget(self._status_msg)
 
-        missing: list[str] = []
-        try:
-            fd = os.open("/dev/cpu/0/msr", os.O_RDONLY)
-            os.close(fd)
-        except (OSError, PermissionError):
-            missing.append("MSR (clock stretch, per-core power, package power)")
-        if not Path("/sys/kernel/ryzen_smu_drv/smu_args").exists() or not os.access(
-            "/sys/kernel/ryzen_smu_drv/smu_args", os.W_OK
-        ):
-            missing.append("Curve Optimizer (SMU)")
-        if missing:
-            priv_label = QLabel(
-                "  ⚠ " + " and ".join(missing) + " unavailable — check device permissions or run as root"
-            )
-            priv_label.setStyleSheet(f"color: {theme.COLOR_WARN_SOFT}; font: 10px monospace;")
-            self._status_bar.addPermanentWidget(priv_label)
+        # No password at startup: without root or the one-time setup the app is
+        # read-only, and this button (or the first privileged action) offers the setup.
+        self._access_label = QLabel("")
+        self._access_label.setStyleSheet(f"color: {theme.COLOR_WARN_SOFT}; font: 10px monospace;")
+        self._status_bar.addPermanentWidget(self._access_label)
+        self._access_btn = QPushButton("Set up hardware access")
+        self._access_btn.setFlat(True)
+        self._access_btn.clicked.connect(self._open_access_dialog)
+        self._status_bar.addPermanentWidget(self._access_btn)
+        self._refresh_access_status()
+
+    def _refresh_access_status(self) -> None:
+        from corecycler import access
+
+        st = access.detect()
+        if st.ready:
+            note = "" if st.msr_readable else "  \u26a0 MSR (clock stretch, per-core power) unavailable"
+            if st.update_available:
+                note += "  helper update available"
+            self._access_label.setText(note)
+            self._access_label.setToolTip("MSR registers need root (CAP_SYS_RAWIO); everything else works")
+        else:
+            self._access_label.setText("  Read-only mode")
+            self._access_label.setToolTip(st.summary)
+        self._access_btn.setVisible(not st.is_root)
+        self._access_btn.setText("Hardware access" if st.ready else "Set up hardware access")
+        self._access_btn.setToolTip(st.summary)
+
+    def _open_access_dialog(self) -> None:
+        from corecycler import access
+        from corecycler.gui.access_dialog import AccessSetupDialog
+
+        AccessSetupDialog(access.detect(), "", self).exec()
+        self._refresh_access_status()
 
     def _init_trust_mode(self) -> None:
         """Apply the saved trust-CO-writes options to the shared SMU driver."""

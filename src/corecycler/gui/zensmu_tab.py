@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 from corecycler.config.paths import mkdir_for_user, user_home
 from corecycler.config.settings import load_settings
 from corecycler.engine.freq_cap import FreqCapper
+from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
 from corecycler.power import fmax_floor, os_power_mode, stock_values, zenwatt_profile
@@ -788,6 +789,8 @@ class ZenSmuTab(QWidget):
         self._igpu_check.setFocus()
 
     def _stop_igpu_recheck(self) -> None:
+        if not access_dialog.ensure_access(self, "change a boot service"):
+            return
         boot = self._boot
         if not boot.enabled or boot.mhz is None or not boot.check_minutes:
             return
@@ -819,6 +822,8 @@ class ZenSmuTab(QWidget):
         self._guarded(lambda: self._set_igpu_clock(mhz), new_igpu=mhz)
 
     def _set_igpu_clock(self, mhz: int) -> bool:
+        if not access_dialog.ensure_access(self, "set the iGPU clock"):
+            return False
         text = f"Set the iGPU maximum clock to {mhz} MHz?\n\nThis resets on reboot. Idle down-clocking still works."
         if self._boot.enabled and self._boot.mhz is not None and mhz != self._boot.mhz:
             text += "\n\n" + _boot_cap_warning(self._boot)
@@ -1187,6 +1192,8 @@ class ZenSmuTab(QWidget):
 
     def _run_confirmed(self, title: str, args: list[str], extra: str = "", refresh_telemetry: bool = True) -> bool:
         """Preview with zensmu --dry-run, confirm with the user, then write."""
+        if not access_dialog.ensure_access(self, "change hardware settings"):
+            return False
         extreme = self._extreme.isChecked()
         ok, plan = self._zen.run_write(args, allow_extreme=extreme, preview=True)
         if not ok:
@@ -1318,6 +1325,8 @@ class ZenSmuTab(QWidget):
             self._say(self._zen.profile_check("diff", path, self._extreme.isChecked())[1])
 
     def _apply_profile(self) -> None:
+        if not access_dialog.ensure_access(self, "apply a profile"):
+            return
         path = self._selected_profile()
         if path is None or not self._validate_profile():
             return
@@ -1454,6 +1463,8 @@ class ZenSmuTab(QWidget):
         self._guarded(write, new_fmax=new_fmax, new_igpu=extras.igpu_max_mhz if extras else None)
 
     def _stop_at_boot(self) -> None:
+        if not access_dialog.ensure_access(self, "change boot services"):
+            return
         text = (
             "Apply nothing at boot?\n\nDisables zensmu-apply.service and removes the iGPU startup cap and the "
             "CPU clock limit service. The profile files and the live settings stay."

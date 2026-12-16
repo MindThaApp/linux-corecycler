@@ -34,6 +34,7 @@ def mock_smu():
     smu.set_co_offset = MagicMock(return_value=True)
     smu.get_co_offset = MagicMock(return_value=0)
     smu.get_all_co_offsets = MagicMock(return_value={0: 0, 1: 0, 2: 0, 3: 0})
+    smu.get_co_offsets.side_effect = lambda ids: {c: smu.get_co_offset(c) for c in ids}
     smu.get_pbo_scalar = MagicMock(return_value=1.0)
     smu.get_boost_limit = MagicMock(return_value=5500)
     return smu

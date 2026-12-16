@@ -1,4 +1,4 @@
-"""The ZenWatt profile used at boot and after sleep (root only).
+"""The ZenWatt profile used at boot and after sleep.
 
 "Use at boot" sets three things from one profile
 (corecycler.power.zenwatt_profile.set_boot):
@@ -12,7 +12,8 @@
     copy of its ZenWatt settings (so the boot never reads a home-folder file);
   - ``corecycler-cpu-clock.service`` and ``corecycler-cpu-clock-resume.service``:
     run ``python -m corecycler.power.boot_profile apply`` as the app's user
-    record, which holds CPU_CLOCK_MAX_MHZ through FreqCapper: the same record,
+    (``User=``, group zenwatt from the hardware access setup; never as root),
+    which holds the record, which holds CPU_CLOCK_MAX_MHZ through FreqCapper: the same record,
     lock and guards as the app (unreadable or unwritable cpufreq is refused,
     the limit is never below a CPU's minimum, and a limit the driver does not
     honour is lifted again, leaving the CPUs uncapped).
@@ -28,18 +29,19 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from corecycler.systemd_files import MARKER, SystemdManaged
+from corecycler.access import zenwatt_helper as templates
+from corecycler.systemd_files import MARKER as MARKER  # re-exported
+from corecycler.systemd_files import SystemdManaged
 
 log = logging.getLogger(__name__)
 
 # Tests point this at a temp dir (conftest).
 ROOT = Path("/")
-_CONF = "etc/corecycler/boot-profile.conf"
-_UNIT_DIR = "etc/systemd/system"
-_SVC = "corecycler-cpu-clock.service"
-_RESUME = "corecycler-cpu-clock-resume.service"
-MIN_MHZ, MAX_MHZ = 400, 10000
-_SLEEP = "suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
+_CONF = templates.BOOT_CONF
+_UNIT_DIR = templates.UNIT_DIR
+_SVC = templates.CPU_CLOCK_UNIT
+_RESUME = templates.CPU_CLOCK_RESUME_UNIT
+MIN_MHZ, MAX_MHZ = templates.CPU_MHZ_MIN, templates.CPU_MHZ_MAX
 
 
 class BootProfileStatus(NamedTuple):
@@ -49,58 +51,17 @@ class BootProfileStatus(NamedTuple):
     igpu_mhz: int | None = None
 
 
-def _word(text: str) -> str:
-    from corecycler.service_install import _value
-
-    return _value(text)
-
-
-def _unit(desc: str, after: str, arg: str, wanted: str, python: str, pythonpath: str, owner: str) -> str:
-    env = {"CORECYCLER_USER": owner, "PYTHONPATH": pythonpath, "PYTHONUNBUFFERED": "1"}
-    env_lines = "".join(f'Environment="{k}={_word(v)}"\n' for k, v in env.items())
-    return (
-        f"{MARKER}\n[Unit]\nDescription={desc}\nAfter={after}\nBefore=corecycler-tuner.service\n\n"
-        f"[Service]\nType=oneshot\n{env_lines}"
-        f'ExecStart="{_word(python)}" -m corecycler.power.boot_profile {arg}\n\n'
-        f"[Install]\nWantedBy={wanted}\n"
-    )
-
-
 def units(python: str, pythonpath: str, owner: str) -> dict[str, str]:
-    from corecycler.service_install import _USER_RE
-
-    if not _USER_RE.match(owner) or owner == "root":
-        raise ValueError(f"invalid user name {owner!r}")
-    for p in (python, pythonpath):
-        if not Path(p).is_absolute():
-            raise ValueError(f"not an absolute path: {p!r}")
-    return {
-        _SVC: _unit(
-            "Apply the ZenWatt boot profile CPU clock limit",
-            "systemd-modules-load.service",
-            "apply",
-            "multi-user.target",
-            python,
-            pythonpath,
-            owner,
-        ),
-        _RESUME: _unit(
-            "Re-apply the ZenWatt boot profile CPU clock limit after sleep",
-            _SLEEP,
-            "resume",
-            _SLEEP,
-            python,
-            pythonpath,
-            owner,
-        ),
-    }
+    """The two CPU clock-limit units (the root helper's templates)."""
+    return templates.cpu_clock_units(owner, python, pythonpath)
 
 
 def conf_text(name: str, source: Path | str, cpu_mhz: int | None, igpu_mhz: int | None) -> str:
-    def n(v: int | None) -> str:
-        return "" if v is None else str(v)
+    return templates.boot_conf_text(name, str(source), cpu_mhz, igpu_mhz)
 
-    return f"{MARKER}\nPROFILE={name}\nSOURCE={source}\nCPU_CLOCK_MAX_MHZ={n(cpu_mhz)}\nIGPU_MAX_MHZ={n(igpu_mhz)}\n"
+
+def _num(v: int | None) -> str:
+    return "" if v is None else str(v)
 
 
 def parse_conf(text: str) -> BootProfileStatus:
@@ -161,13 +122,15 @@ class BootProfile(SystemdManaged):
             if (p.exists() or p.is_symlink()) and not self._ours(p):
                 return False, f"{p} exists and is not managed by ZenWatt; not overwriting"
         try:
-            texts = units(python, pythonpath, owner) if cpu_mhz is not None else {}
+            conf_text(name, source, cpu_mhz, igpu_mhz)
+            if cpu_mhz is not None:
+                units(python, pythonpath, owner)
         except ValueError as e:
             return False, str(e)
         try:
-            self._write_file(self._p(_CONF), conf_text(name, source, cpu_mhz, igpu_mhz), 0o644)
-            for unit, text in texts.items():
-                self._write_file(self._unit_p(unit), text, 0o644)
+            self._install("boot-conf", name, str(source), _num(cpu_mhz), _num(igpu_mhz))
+            if cpu_mhz is not None:
+                self._install("cpu-clock", owner, python, pythonpath)
         except OSError as e:
             return False, f"Could not write startup files: {e}"
         if cpu_mhz is None:

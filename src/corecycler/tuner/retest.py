@@ -229,9 +229,10 @@ def current_state(
     capture: Callable[[str], tuple[dict, float | None, dict]] = capture_setup,
 ) -> dict:
     """Snapshot-shaped dict of the current setup, with the CO values applied now."""
-    offsets: dict[int, int | None] = {}
-    for c in cores:
-        offsets[c] = smu.get_co_offset(c) if smu is not None else None
+    cores = list(cores)
+    offsets: dict[int, int | None] = dict.fromkeys(cores)
+    if smu is not None:
+        offsets.update(smu.get_co_offsets(cores))
     env, fmax, power = capture(cpu_model)
     return build_snapshot(cfg, offsets, env=env, fmax_mhz=fmax, power=power, available=available)
 

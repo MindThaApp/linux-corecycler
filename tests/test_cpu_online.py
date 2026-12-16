@@ -181,3 +181,15 @@ def test_tuner_refuses_start_and_resume(monkeypatch, topo_single_ccd, mock_backe
     assert msgs == [co.BLOCKED_MESSAGE] * 3
     assert eng.session_id is None
     db.close()
+
+
+def test_smt_off_with_root_only_control_switches_siblings(sysfs):
+    """Without root, smt/control stays root-only: the sibling threads go off one by one."""
+    ctl = sysfs / "smt" / "control"
+    ctl.chmod(0o444)
+    try:
+        rep = co.apply_mode("smt_off", sysfs)
+    finally:
+        ctl.chmod(0o644)
+    assert rep.ok, rep.message
+    assert ctl.read_text() == "on\n" and online_set(sysfs) == set(range(16))

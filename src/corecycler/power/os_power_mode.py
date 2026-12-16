@@ -72,7 +72,26 @@ def set_mode(mode: str, run: Run = subprocess.run) -> tuple[bool, str]:
     if mode not in MODES:
         return False, f"unknown OS power mode {mode!r}"
     ok, out = _run(["set", mode], run)
+    if not ok and "AccessDenied" in out:
+        ok, out = _set_via_helper(mode, run, out)
     return (True, f"OS power mode {LABELS[mode]}") if ok else (False, out)
+
+
+def _set_via_helper(mode: str, run: Run, denied: str) -> tuple[bool, str]:
+    """polkit refused the desktop user (e.g. a remote session with no seat): use
+    the hardware access helper, which group zenwatt may run without a password."""
+    from corecycler import access
+    from corecycler.access.setup import helper_argv
+
+    if access.use_helper() is None:
+        return False, denied + " (set up hardware access to change it as a normal user)"
+    try:
+        r = run(helper_argv("hw", "power-mode", mode), capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"zenwatt-helper failed: {e}"
+    if r.returncode != 0:
+        return False, (r.stderr or "").strip() or f"zenwatt-helper exited with {r.returncode}"
+    return True, ""
 
 
 TIP = (

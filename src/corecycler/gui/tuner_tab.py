@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 from corecycler import service as svc
 from corecycler.engine.backends.base import FFTPreset, StressMode
 from corecycler.engine.sequence import MIX_ROTATION, MIX_WORKLOAD_IDS, MIX_WORKLOAD_TOOL
+from corecycler.gui import access_dialog
 from corecycler.gui.stop_temp import (
     STOP_TEMP_LABEL,
     STOP_TEMP_MAX_C,
@@ -1261,6 +1262,8 @@ class TunerTab(QWidget):
         return True
 
     def _on_start(self) -> None:
+        if not access_dialog.ensure_access(self, "start Curve Optimizer tuning"):
+            return
         if not self._can_start_session():
             return
 
@@ -1338,6 +1341,8 @@ class TunerTab(QWidget):
         return self._start_from_raise(offsets=offsets)
 
     def _start_from_raise(self, *, spec: dict | None = None, offsets: dict[int, int] | None = None) -> bool:
+        if not access_dialog.ensure_access(self, "start clock tuning"):
+            return False
         from corecycler.tuner import clock_raise
 
         if not self._can_start_session():
@@ -1397,12 +1402,12 @@ class TunerTab(QWidget):
             return
         offsets: dict[int, int | None] = {}
         if self._smu is not None and self._smu.is_available():
-            for core_id in sorted(rt.proven_offsets(snapshot)):
-                try:
-                    offsets[core_id] = self._smu.get_co_offset(core_id)
-                except Exception as e:
-                    log.warning("Re-test: CO read failed for core %d: %s", core_id, e)
-                    offsets[core_id] = None
+            proven = sorted(rt.proven_offsets(snapshot))
+            try:
+                offsets = self._smu.get_co_offsets(proven)
+            except Exception as e:
+                log.warning("Re-test: CO read failed: %s", e)
+                offsets = dict.fromkeys(proven)
         env, fmax, power = rt.capture_setup(self._topology.model_name)
         self._retest_snapshot = snapshot
         self._retest_setup = (offsets, env, fmax, power)
@@ -2344,6 +2349,9 @@ class TunerTab(QWidget):
         return True
 
     def _on_auto_resume_toggled(self, checked: bool) -> None:
+        if not access_dialog.ensure_access(self, "install the crash-resume service"):
+            self._set_auto_resume_check(not checked)
+            return
         from corecycler.config.settings import load_settings, save_settings
 
         if checked:

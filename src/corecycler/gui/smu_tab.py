@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from corecycler.config.paths import user_home
 from corecycler.config.settings import trust_forced_by_env
+from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.gui.widgets.folded_table import FoldedTable
@@ -388,8 +389,10 @@ class SMUTab(QWidget):
             return
 
         max_retries = 2
-        for core_id, row in self._core_row_map().items():
-            val = self._smu.get_co_offset(core_id)
+        rows = self._core_row_map()
+        first = self._smu.get_co_offsets(rows)  # one batch through the helper
+        for core_id, row in rows.items():
+            val = first.get(core_id)
             # retry individually on failure
             if val is None:
                 for _ in range(max_retries):
@@ -402,6 +405,8 @@ class SMUTab(QWidget):
                 self._spinboxes[core_id].setValue(val)
 
     def _apply_single(self, core_id: int) -> None:
+        if not access_dialog.ensure_access(self, "write Curve Optimizer values"):
+            return
         if not self._smu:
             QMessageBox.warning(self, "Error", "ryzen_smu driver not available")
             return
@@ -431,6 +436,8 @@ class SMUTab(QWidget):
             QMessageBox.warning(self, "Error", f"Failed to set CO for core {core_id}")
 
     def _apply_all_co(self) -> None:
+        if not access_dialog.ensure_access(self, "write Curve Optimizer values"):
+            return
         if not self._smu:
             QMessageBox.warning(self, "Error", "ryzen_smu driver not available")
             return
@@ -449,11 +456,7 @@ class SMUTab(QWidget):
         self._apply_all_btn.setEnabled(False)
         self._reset_btn.setEnabled(False)
         try:
-            failed = []
-            for core_id, spin in self._spinboxes.items():
-                value = spin.value()
-                if not self._smu.set_co_offset(core_id, value):
-                    failed.append(core_id)
+            failed = self._smu.set_co_offsets({core_id: spin.value() for core_id, spin in self._spinboxes.items()})
 
             if failed:
                 QMessageBox.warning(self, "Error", f"Failed to set CO for cores: {failed}")

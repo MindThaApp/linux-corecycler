@@ -10,6 +10,7 @@ tree.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -202,7 +203,9 @@ def apply_mode(mode: str, base: Path = SYS_CPU) -> CoresReport:
 
     # 2. Switch off. A pure SMT-off uses the kernel switch when there is one.
     delegated: set[int] = set()
-    if mode == "smt_off" and ctl.exists() and _write(ctl, "off", errors):
+    # Without root, smt/control stays root-only (hardware access setup): switch
+    # the sibling threads off one by one instead.
+    if mode == "smt_off" and ctl.exists() and os.access(ctl, os.W_OK) and _write(ctl, "off", errors):
         delegated = set(topo.cpus - target)
     else:
         for n in sorted(topo.cpus - target, reverse=True):
