@@ -173,9 +173,70 @@ nothing and reports no kernel errors, so the sysctl below is part of device acce
 extra. Without access the status bar warns and unavailable data shows "N/A" rather than
 stale values.
 
-### Grant it to your user (no sudo)
+### One-time setup from inside the app (recommended)
 
-The better option: a GUI then runs as your own user, in your own session, with your own
+ZenWatt starts without asking for a password. Without root and without this setup it runs
+read-only: monitoring, sensors and live values work, and the first action that changes
+hardware (Apply, a Curve Optimizer write, a clock limit, a boot service) opens the setup
+dialog, as does **Set up hardware access** in the status bar. The dialog lists what it
+grants and why; **Set up** asks for the administrator password once (pkexec), **Not now**
+stays read-only. The same from a terminal: `corecycler access`, `corecycler access setup`,
+`corecycler access remove`.
+
+The setup installs:
+
+| What | Where |
+|---|---|
+| Group `zenwatt`, your user added to it | `/etc/group` |
+| Root-owned helper (a copy; the app's own folder is never run as root) | `/usr/local/lib/zenwatt/zenwatt-helper` |
+| udev rule: re-applies permissions when `ryzen_smu`, the GPU or RAPL appear | `/etc/udev/rules.d/70-zenwatt.rules` |
+| Boot oneshot: applies them at boot | `/etc/systemd/system/zenwatt-perms.service` |
+| polkit action + rule: the group may run the helper's zensmu and power-mode commands, and switch power-profiles-daemon modes, without a password | `/usr/share/polkit-1/actions/io.github.mindthaapp.zenwatt.policy`, `/etc/polkit-1/rules.d/70-zenwatt.rules` |
+
+Group `zenwatt` gets write access (owner stays root) to `ryzen_smu_drv/{smu_args,rsmu_cmd,
+mp1_smu_cmd,hsmp_smu_cmd,smn}`, `cpuN/cpufreq/scaling_max_freq`, `cpuN/online`,
+`smt/control`, and on amdgpu `pp_od_clk_voltage` and `power_dpm_force_performance_level`;
+read access to `intel-rapl:*/energy_uj`. A udev rule alone cannot chgrp sysfs attributes
+that a driver creates after the event on every kernel, and tmpfiles.d runs once, early, and
+misses module reloads; so a udev `RUN` (module, GPU, RAPL add events) plus a boot oneshot
+both call the same idempotent `zenwatt-helper perms`.
+
+Not covered: `/dev/cpu/*/msr` needs `CAP_SYS_RAWIO` in the kernel, not file permissions,
+so clock-stretch and per-core MSR power stay root-only; `dmidecode` stays root-only. MCE
+detection falls back from `dmesg` to the kernel journal (groups `adm`/`systemd-journal`).
+
+Security: any program running as you can then change CPU power and voltage settings, like
+with other tuning tools. The energy counter is root-only by default because fine-grained
+readings are a power side channel; the group can read it after setup. Installing boot
+services still asks for the administrator password every time.
+
+Group membership starts at the next login; the app offers to restart itself with `sg
+zenwatt` to use it at once. **Remove setup** in the same dialog undoes everything (rules,
+helper, permissions back to root, your group membership; the group is deleted only if the
+setup created it and nobody else is in it). When the app is updated and the helper changes,
+the dialog offers **Update**.
+
+A launcher without sudo (`corecycler access launcher APP_DIR PYTHON` prints one):
+
+```bash
+#!/bin/bash
+APP="$HOME/code/linux-corecycler/builds/stable"
+PY="$HOME/code/linux-corecycler/.venv/bin/python"
+if [ -z "${ZENWATT_SG:-}" ] && ! id -nG | tr ' ' '\n' | grep -qx zenwatt \
+   && getent group zenwatt | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
+  export ZENWATT_SG=1
+  exec sg zenwatt -c "$(printf '%q ' "$0" "$@")"
+fi
+cd "$APP" && exec env CORECYCLER_TRUST_CO_WRITES=1 QT_QPA_PLATFORM="xcb;wayland" \
+  CORECYCLER_Y_CRUNCHER_BIN="$HOME/apps/y-cruncher/y-cruncher" \
+  PYTHONPATH="$APP/src" "$PY" src/corecycler/main.py "$@"
+```
+
+Running as root (the old `sudo` launcher) keeps working unchanged.
+
+### Grant it to your user by hand (no sudo)
+
+The manual route; a GUI then runs as your own user, in your own session, with your own
 settings and file ownership.
 
 On NixOS the module does it -- set `deviceAccess = true` (the default) and
