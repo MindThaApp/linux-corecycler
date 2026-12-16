@@ -31,8 +31,9 @@ ADVANCE_RELATION: dict[tuple[TunerPhase, bool], set[TunerPhase]] = {
     (P.COARSE_SEARCH, False): {P.FINE_SEARCH, P.SETTLED},
     (P.FINE_SEARCH, True): {P.FINE_SEARCH, P.SETTLED},
     (P.FINE_SEARCH, False): {P.SETTLED},
-    (P.SETTLED, True): {P.CONFIRMING, P.CONFIRMED},
-    (P.SETTLED, False): {P.CONFIRMING, P.CONFIRMED},
+    # no passing value at a non-zero (untested) baseline: test it, never accept it
+    (P.SETTLED, True): {P.CONFIRMING, P.CONFIRMED, P.BACKOFF_PRECONFIRM},
+    (P.SETTLED, False): {P.CONFIRMING, P.CONFIRMED, P.BACKOFF_PRECONFIRM},
     (P.CONFIRMING, True): {P.CONFIRMED},
     (P.CONFIRMING, False): {P.CONFIRMING, P.FAILED_CONFIRM},
     (P.FAILED_CONFIRM, True): {P.BACKOFF_PRECONFIRM, P.CONFIRMED},
