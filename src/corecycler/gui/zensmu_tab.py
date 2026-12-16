@@ -8,7 +8,6 @@ dialog, and only then runs the real command.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import threading
 from pathlib import Path
@@ -29,7 +28,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -40,15 +38,12 @@ from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
-from corecycler.power import fmax_floor, os_power_mode, stock_values, zenwatt_profile
+from corecycler.power import fmax_floor, os_power_mode, zenwatt_profile
 from corecycler.power.boot_profile import BootProfile, BootProfileStatus, summary_text
-from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
+from corecycler.power.igpu_boot import BootStatus, IgpuBoot
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
-from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
 from corecycler.power.zensmu import (
     ACTIVE_PROFILE,
-    APU_MODES,
-    PBO_RESET,
     PERSIST_ACTIONS,
     RESET_BASELINE,
     RESET_STOCK,
@@ -60,8 +55,6 @@ from corecycler.power.zensmu import (
     PowerReading,
     ZenInfo,
     ZenSmu,
-    apu_set_args,
-    pbo_set_args,
     profile_fmax,
     shaper_set_args,
 )
@@ -69,12 +62,6 @@ from corecycler.power.zensmu import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_RESET_NOTE = "Limits reset on reboot unless they are in the profile used at boot."
-_ADVANCED_TITLE = "Live on the chip (applies now)"
-_ADVANCED_TIP = (
-    "Changes hardware immediately; resets on reboot unless it is in the profile used at boot (Boot profiles > "
-    "Use at boot). Workload profiles apply the same settings and override these."
-)
 log = logging.getLogger(__name__)
 
 _BOOT_NOTE = (
@@ -85,41 +72,9 @@ _NOT_SUPPORTED = " (not supported on this CPU)"
 _CO_READONLY_TIP = "Read-only. Set per-core values in the Curve Optimizer tab so automatic re-apply keeps them."
 _CO_READBACK_NOTE = "Current values: unknown (read-back unsupported)"
 
-# key, label, lo, hi, suffix, tooltip
-_APU_FIELDS = (
-    (
-        "stapm",
-        "STAPM",
-        WATTS_MIN,
-        WATTS_MAX,
-        " W",
-        "Long-term sustained APU power limit averaged over the STAPM window.",
-    ),
-    ("stapm_time", "STAPM time", 1, 3600, " s", "Window over which APU power averages down toward the STAPM limit."),
-    ("slow", "Slow PPT", WATTS_MIN, WATTS_MAX, " W", "Medium-duration limit bridging the Fast burst and STAPM."),
-    ("slow_time", "Slow PPT time", 1, 3600, " s", "Window governing Slow PPT averaging before it settles."),
-    ("fast", "Fast PPT", WATTS_MIN, WATTS_MAX, " W", "Short-burst power ceiling for transient CPU and iGPU boost."),
-    ("apu_slow", "APU Slow PPT", 1, 300, " W", "Slow PPT cap dedicated to the APU package."),
-    ("tdc_soc", "SoC TDC", 1, 300, " A", "Sustained VDDCR_SoC current ceiling (memory controller and fabric)."),
-    ("edc_soc", "SoC EDC", 1, 500, " A", "Peak transient VDDCR_SoC current ceiling."),
-    ("apu_skin", "APU skin temp", 20, 120, " C", "APU skin temperature limit capping chassis surface heat."),
-    (
-        "dgpu_skin",
-        "dGPU skin temp",
-        20,
-        120,
-        " C",
-        "Discrete/shared skin temperature target tracked by the APU policy.",
-    ),
-)
-_PBO_FIELDS = (
-    ("ppt", "PPT", 1, 600, " W", "Package power ceiling across cores, SoC and I/O.", "pbo_limits"),
-    ("tdc", "TDC", 1, 600, " A", "Sustained VRM current ceiling.", "pbo_limits"),
-    ("edc", "EDC", 1, 800, " A", "Peak transient VRM current ceiling.", "pbo_limits"),
-    ("tctl", "Tctl max", 40, 115, " C", "Maximum junction temperature before throttling.", "pbo_limits"),
-    ("scalar", "Scalar", 1, 10, "x", "Boost voltage-duration multiplier (1x is stock).", "pbo_scalar"),
-    ("fmax", "Fmax", FMAX_MIN_MHZ, FMAX_MAX_MHZ, " MHz", "Maximum boost clock ceiling.", "fmax_boost_limit"),
-)
+
+def _watts(v: float | None) -> str | None:
+    return f"{round(v)} W" if v is not None else None
 
 
 def _fmt_pair(now: float | None, limit: float | None) -> str:
@@ -130,49 +85,7 @@ def _fmt_pair(now: float | None, limit: float | None) -> str:
     return f"{n} / {lim} W"
 
 
-_POWER_KEYS = ("stapm", "slow", "fast", "apu_slow")
 _NOT_READABLE = "not readable"
-
-
-def _remembered_path() -> Path:
-    """Values set here that ZenSMU cannot read back, kept for the current boot."""
-    return user_home() / ".local" / "share" / "corecycler" / "zensmu-set.json"
-
-
-def _boot_id() -> str:
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
-        return ""
-
-
-def _load_remembered() -> dict:
-    """{"apu": {...}, "pbo": {...}} set during this boot; empty for another boot or a bad file."""
-    try:
-        data = json.loads(_remembered_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict) or not data.get("boot_id") or data.get("boot_id") != _boot_id():
-        return {}
-    return {k: v for k, v in data.items() if k in ("apu", "pbo") and isinstance(v, dict)}
-
-
-def _remember(group: str, values: dict) -> None:
-    """Add values the firmware accepted; firmware resets them at reboot, so they are keyed by boot."""
-    values = {k: v for k, v in values.items() if v is not None}
-    if not values:
-        return
-    from corecycler.config.paths import atomic_write
-
-    data = _load_remembered()
-    data.setdefault(group, {}).update(values)
-    data["boot_id"] = _boot_id()
-    path = _remembered_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(path, json.dumps(data, indent=2, sort_keys=True))
-    except OSError as e:
-        log.info("ZenSMU values not remembered: %s", e)
 
 
 def _boot_cap_warning(boot: BootStatus) -> str:
@@ -244,75 +157,12 @@ class _Spin(QDoubleSpinBox):
         self._dirty = False
 
 
-def _fill_button(label: str, spin: QAbstractSpinBox) -> QPushButton:
-    btn = QPushButton(label)
-    btn.setFlat(True)
-    btn.setMaximumWidth(56)
-    btn.setEnabled(False)
-    btn.clicked.connect(lambda: _fill(btn, spin))
-    return btn
-
-
 def _fill(btn: QPushButton, spin: QAbstractSpinBox) -> None:
     """Put the button's value in the box. Only the box changes; Apply still writes."""
     v = btn.property("fill_value")
     if v is not None:
         floor = spin.minimum() + 1 if getattr(spin, "_has_unset", False) else spin.minimum()
         spin.setValue(max(floor, min(spin.maximum(), v)))
-
-
-def _set_fill(btn: QPushButton, spin: QAbstractSpinBox, what: str, value: float | None, unit: str) -> None:
-    """Enable the button for a known value and explain it in the tooltip."""
-    btn.setProperty("fill_value", value)
-    btn.setEnabled(value is not None)
-    if value is None:
-        tip = f"The {what} value is not known for this chip yet."
-    else:
-        tip = f"Fill in the {what} value ({value:g}{unit}). Press Apply to set it."
-        floor = spin.minimum() + 1 if getattr(spin, "_has_unset", False) else spin.minimum()
-        if value < floor or value > spin.maximum():
-            tip += f" It is outside this box's range ({floor:g} to {spin.maximum():g}) and is clamped."
-    btn.setToolTip(tip)
-    btn.setAccessibleDescription(tip)
-
-
-class _StockRow(QWidget):
-    """A box (or its hint row) with a small grey "Stock X · Max Y" label beside it."""
-
-    def __init__(self, inner: QWidget, key: str, unit: str) -> None:
-        super().__init__()
-        self.fused: dict | None = None
-        self.inner = inner
-        self.key = key
-        self.unit = unit
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(inner, 1)
-        self.note = QLabel()
-        self.note.setStyleSheet(f"color: {theme.COLOR_MUTED};")
-        self.note.setToolTip(
-            "Stock: factory value the chip reports. "
-            "Max: the highest value the board or chip reports. '?' means not known yet."
-        )
-        lay.addWidget(self.note)
-        self.spin = getattr(inner, "spin", inner)
-        self.stock_btn = _fill_button("Stock", self.spin)
-        self.max_btn = _fill_button("Max", self.spin)
-        lay.addWidget(self.stock_btn)
-        lay.addWidget(self.max_btn)
-        self.refresh()
-
-    @property
-    def hint(self) -> QLabel:
-        return self.inner.hint
-
-    def refresh(self, max_v: float | None = None, fused: dict | None = None) -> None:
-        self.fused = fused if fused is not None else self.fused
-        mx = max_v if max_v is not None else stock_values.maximum(self.key)
-        st = stock_values.stock(self.key, self.fused)
-        self.note.setText(stock_values.hint(st, mx, self.unit))
-        _set_fill(self.stock_btn, self.spin, "factory", st, self.unit)
-        _set_fill(self.max_btn, self.spin, "maximum", mx, self.unit)
 
 
 class ZenSmuTab(QWidget):
@@ -350,8 +200,6 @@ class ZenSmuTab(QWidget):
         self._shadow = shadow_provider
         self._polling = False
         self._slow_polling = False
-        self._prefilled = False
-        self._pbo_prefilled = False
         self._caps: frozenset[str] = frozenset()
         self._profiles: list[dict] = []
         self._setup_ui()
@@ -430,10 +278,7 @@ class ZenSmuTab(QWidget):
         self._groups: dict[str, QGroupBox] = {}
         self._build_workload_profiles()
         self._build_live()
-        self._build_apu()
-        self._build_pbo()
         self._build_co()
-        self._build_advanced()
         self._build_shaper()
         self._build_profiles()
         self._build_persist()
@@ -513,35 +358,6 @@ class ZenSmuTab(QWidget):
         )
         self._body.addWidget(self._workload_panel)
 
-    def _build_advanced(self) -> None:
-        """Move the live APU power, PBO and iGPU clock controls into one
-        collapsed group below Live power: workload profiles are their main home."""
-        box = QGroupBox(_ADVANCED_TITLE)
-        box.setToolTip(_ADVANCED_TIP)
-        v = QVBoxLayout(box)
-        self._adv_toggle = QToolButton()
-        self._adv_toggle.setCheckable(True)
-        self._adv_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self._adv_toggle.setToolTip(_ADVANCED_TIP)
-        v.addWidget(self._adv_toggle)
-        self._adv_body = QWidget()
-        inner = QVBoxLayout(self._adv_body)
-        inner.setContentsMargins(0, 0, 0, 0)
-        for key in ("apu", "pbo", "igpu_clock"):
-            group = self._groups[key]
-            self._body.removeWidget(group)
-            inner.addWidget(group)
-        v.addWidget(self._adv_body)
-        self._adv_toggle.toggled.connect(self._show_advanced)
-        self._show_advanced(False)
-        self._body.insertWidget(self._body.indexOf(self._groups["live"]) + 1, box)
-        self._groups["advanced"] = box
-
-    def _show_advanced(self, shown: bool) -> None:
-        self._adv_body.setVisible(shown)
-        self._adv_toggle.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
-        self._adv_toggle.setText("Hide" if shown else "Show")
-
     def _build_live(self) -> None:
         live, v = self._group("Live power")
         self._groups["live"] = live
@@ -552,106 +368,6 @@ class ZenSmuTab(QWidget):
             lab = QLabel("N/A")
             self._lbl[key] = lab
             form.addRow(title, lab)
-        self._os_mode = QComboBox()
-        for m in os_power_mode.MODES:
-            self._os_mode.addItem(os_power_mode.LABELS[m], m)
-        self._os_mode.setCurrentIndex(-1)
-        self._os_mode.setToolTip(os_power_mode.TIP)
-        self._os_mode.setAccessibleDescription(os_power_mode.TIP)
-        self._os_mode.setEnabled(os_power_mode.available())
-        self._os_mode.activated.connect(self._apply_os_mode)
-        form.addRow("OS power mode", self._os_mode)
-
-    def _apply_os_mode(self, _index: int = 0) -> None:
-        mode = self._os_mode.currentData()
-        if mode is not None:
-            self._say(os_power_mode.set_mode(mode)[1])
-            self._show_os_mode(os_power_mode.get())
-
-    def _show_os_mode(self, mode: str | None) -> None:
-        if mode is None or self._os_mode.view().isVisible():
-            return
-        self._os_mode.setCurrentIndex(max(self._os_mode.findData(mode), 0))
-
-    def _build_apu(self) -> None:
-        box, v = self._group("APU power (DPTC)")
-        self._groups["apu"] = box
-        form = QFormLayout()
-        v.addLayout(form)
-        self._apu_form = form
-        self._apu: dict[str, _Spin] = {}
-        self._apu_row: dict[str, QWidget] = {}
-        for key, label, lo, hi, suffix, tip in _APU_FIELDS:
-            sp = _Spin(lo, hi, suffix)
-            sp.setToolTip(f"{tip} {_RESET_NOTE}")
-            self._apu[key] = sp
-            # Power boxes turn red above this board's known ceiling.
-            row_w = limit_hint.with_hint(sp, key) if key in _POWER_KEYS else sp
-            row_w = _StockRow(row_w, key, suffix)
-            self._apu_row[key] = row_w
-            form.addRow(label, row_w)
-            if key in _POWER_KEYS:
-                # Readable: shown once the value in force has been read.
-                form.setRowVisible(row_w, False)
-            else:
-                sp.setToolTip(
-                    f"{tip} The firmware does not report this value; it shows what was set here "
-                    f"since boot, or '{_NOT_READABLE}'. {_RESET_NOTE}"
-                )
-        self._apu_mode = QComboBox()
-        self._apu_mode.addItems([_NOT_READABLE, *APU_MODES])
-        self._apu_mode.setToolTip(
-            "Firmware policy bias: max performance or power saving. The firmware does not report the "
-            "mode in force; this shows the one set here since boot."
-        )
-        form.addRow("Mode", self._apu_mode)
-        self._mode_known = ""
-        known = _load_remembered()
-        for key, val in known.get("apu", {}).items():
-            if key in self._apu and key not in _POWER_KEYS and isinstance(val, (int, float)):
-                self._apu[key].prefill(val)
-        mode = known.get("apu", {}).get("mode")
-        if mode in APU_MODES:
-            self._apu_mode.setCurrentText(mode)
-            self._mode_known = mode
-        row = QHBoxLayout()
-        self._apu_btn = self._button("Apply", "Write the changed APU limits. " + _RESET_NOTE, self._apply_apu, row)
-        row.addStretch()
-        v.addLayout(row)
-
-    def _build_pbo(self) -> None:
-        box, v = self._group("PBO")
-        self._groups["pbo"] = box
-        self._pbo_view = QLabel("PBO state: unknown")
-        self._pbo_view.setWordWrap(True)
-        v.addWidget(self._pbo_view)
-        form = QFormLayout()
-        v.addLayout(form)
-        self._pbo_form = form
-        self._pbo: dict[str, _Spin] = {}
-        self._pbo_cap: dict[str, str] = {}
-        self._pbo_row: dict[str, QWidget] = {}
-        for key, label, lo, hi, suffix, tip, cap in _PBO_FIELDS:
-            sp = _Spin(lo, hi, suffix)
-            sp.setToolTip(f"{tip} {_RESET_NOTE}")
-            self._pbo[key] = sp
-            self._pbo_cap[key] = cap
-            # Fmax turns red below the firmware floor (Linux clock limit used).
-            row_w = limit_hint.with_fmax_hint(sp) if key == "fmax" else sp
-            row_w = _StockRow(row_w, key, suffix)
-            self._pbo_row[key] = row_w
-            form.addRow(label, row_w)
-            form.setRowVisible(row_w, False)  # shown once read
-        for key, val in _load_remembered().get("pbo", {}).items():
-            if key in self._pbo and isinstance(val, (int, float)):
-                self._pbo[key].prefill(val)
-        row = QHBoxLayout()
-        self._pbo_btn = self._button("Apply", "Write the changed PBO values.", self._apply_pbo, row)
-        self._pbo_reset_btn = self._button(
-            "Reset to factory", "Restore the fused factory PBO limits (pbo reset).", self._reset_pbo, row
-        )
-        row.addStretch()
-        v.addLayout(row)
 
     def _build_co(self) -> None:
         box, v = self._group("Curve Optimizer (via ZenSMU)")
@@ -670,63 +386,17 @@ class ZenSmuTab(QWidget):
         )
         row.addStretch()
         v.addLayout(row)
-        self._build_igpu_clock()
 
     def _open_co_check(self) -> None:
         from corecycler.gui.co_effect_dialog import CoEffectDialog
 
         CoEffectDialog(self).exec()
 
-    def _build_igpu_clock(self) -> None:
-        box, v = self._group("iGPU clock")
-        self._groups["igpu_clock"] = box
-        self._igpu_clk_lbl = QLabel("iGPU max clock: not available")
-        v.addWidget(self._igpu_clk_lbl)
-        row = QHBoxLayout()
-        self._igpu_clk = QSpinBox()
-        self._igpu_clk.setSuffix(" MHz")
-        self._igpu_clk.setRange(IGPU_MIN_MHZ, IGPU_MAX_MHZ)
-        self._igpu_clk.setToolTip("Maximum iGPU clock. Idle down-clocking still works.")
-        row.addWidget(self._igpu_clk)
-        self._igpu_stock = QLabel(stock_values.hint(stock_values.stock("igpu_clk"), None, " MHz"))
-        self._igpu_stock.setStyleSheet(f"color: {theme.COLOR_MUTED};")
-        self._igpu_stock.setToolTip("Stock: documented default iGPU max clock. Max: the top of the OD range.")
-        row.addWidget(self._igpu_stock)
-        self._igpu_stock_btn = _fill_button("Stock", self._igpu_clk)
-        self._igpu_max_btn = _fill_button("Max", self._igpu_clk)
-        row.addWidget(self._igpu_stock_btn)
-        row.addWidget(self._igpu_max_btn)
-        self._refresh_igpu_fill(None)
-        self._igpu_clk_btn = self._button(
-            "Apply", "Set the iGPU maximum clock (resets on reboot).", self._apply_igpu_clock, row
-        )
-        self._igpu_clk_reset = self._button(
-            "Reset to automatic", "Return the iGPU clock to automatic.", self._reset_igpu_clock, row
-        )
-        row.addStretch()
-        v.addLayout(row)
-        # The startup cap follows the boot profile (Boot profiles > Use at boot).
-        self._igpu_enforced_lbl = QLabel("")
-        self._igpu_enforced_lbl.setWordWrap(True)
-        self._igpu_enforced_lbl.setToolTip(
-            "The iGPU startup cap comes from the profile used at boot. It is written to "
-            "/etc/corecycler/igpu-clock.conf and applied by systemd at boot, after sleep and by the "
-            "corecycler-igpu-clock-check timer, which puts it back whenever the live iGPU clock differs."
-        )
-        v.addWidget(self._igpu_enforced_lbl)
-        self._igpu_clk_ready = False
-        self._show_igpu_clock(self._igpu_clock.read())
-
     def _show_igpu_clock(self, st: IgpuClockState | None, heal: bool = False) -> None:
-        ok = st is not None
-        self._groups["igpu_clock"].setToolTip("" if ok else "No amdgpu iGPU with overdrive support found.")
-        for w in (self._igpu_clk, self._igpu_clk_btn, self._igpu_clk_reset):
-            w.setEnabled(ok)
         if st is None:
-            self._igpu_clk_lbl.setText("iGPU max clock: not available (no supported iGPU)")
-            self._show_igpu_enforced(None)
+            self._workload_panel.set_now(igpu=None)
+            limit_hint.set_igpu_boot(self._boot)
             return
-        note = ""
         want = self._boot.mhz
         drifted = st.level != "manual" or st.od_max != want
         if (
@@ -741,31 +411,8 @@ class ZenSmuTab(QWidget):
             done, msg = self._igpu_clock.set_max(want)
             log.warning("iGPU clock drifted (mode %s, %s MHz): %s", st.level, was, msg)
             if done:
-                note = f" | drifted to {was} MHz - re-applied"
                 st = self._igpu_clock.read() or st
-            else:
-                note = f" | drifted to {was} MHz - re-apply failed"
-        self._igpu_clk.setRange(max(st.range_min, st.od_min), st.range_max)
-        self._igpu_stock.setText(stock_values.hint(stock_values.stock("igpu_clk"), st.range_max, " MHz"))
-        self._refresh_igpu_fill(st.range_max)
-        if not self._igpu_clk_ready:
-            self._igpu_clk_ready = True
-            self._igpu_clk.setValue(st.od_max)
-        now = f"{st.current_mhz} MHz" if st.current_mhz is not None else "unknown"
-        mode = "auto" if st.level == "auto" else st.level
-        self._igpu_clk_lbl.setText(
-            f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode}){note}"
-        )
-        self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
-
-    def _refresh_igpu_fill(self, range_max: float | None) -> None:
-        _set_fill(self._igpu_stock_btn, self._igpu_clk, "factory", stock_values.stock("igpu_clk"), " MHz")
-        _set_fill(self._igpu_max_btn, self._igpu_clk, "maximum", range_max, " MHz")
-
-    def _show_igpu_enforced(self, live_mhz: int | None) -> None:
-        text, conflict = enforced_text(self._boot, live_mhz)
-        self._igpu_enforced_lbl.setText(text)
-        self._igpu_enforced_lbl.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;" if conflict else "")
+        self._workload_panel.set_now(igpu="automatic" if st.level != "manual" else f"{st.od_max} MHz")
         limit_hint.set_igpu_boot(self._boot)
 
     def _show_igpu_boot(self, boot: BootStatus | None) -> None:
@@ -816,37 +463,6 @@ class ZenSmuTab(QWidget):
             if handled is not None:
                 return handled
         return apply()
-
-    def _apply_igpu_clock(self) -> None:
-        mhz = self._igpu_clk.value()
-        self._guarded(lambda: self._set_igpu_clock(mhz), new_igpu=mhz)
-
-    def _set_igpu_clock(self, mhz: int) -> bool:
-        if not access_dialog.ensure_access(self, "set the iGPU clock"):
-            return False
-        text = f"Set the iGPU maximum clock to {mhz} MHz?\n\nThis resets on reboot. Idle down-clocking still works."
-        if self._boot.enabled and self._boot.mhz is not None and mhz != self._boot.mhz:
-            text += "\n\n" + _boot_cap_warning(self._boot)
-        if QMessageBox.question(self, "Apply iGPU clock", text) != QMessageBox.StandardButton.Yes:
-            return False
-        done, msg = self._igpu_clock.set_max(mhz)
-        self._say(msg)
-        if done and self._boot.enabled:
-            # Keep the user's value in the app; systemd still puts the boot cap back.
-            self._drift_off = mhz != self._boot.mhz
-        self._show_igpu_clock(self._igpu_clock.read())
-        return done
-
-    def _reset_igpu_clock(self) -> None:
-        text = "Return the iGPU clock to automatic?"
-        if self._boot.enabled and self._boot.mhz is not None:
-            text += "\n\n" + _boot_cap_warning(self._boot)
-        if QMessageBox.question(self, "Reset iGPU clock", text) != QMessageBox.StandardButton.Yes:
-            return
-        self._say(self._igpu_clock.reset()[1])
-        self._drift_off = self._boot.enabled
-        self._igpu_clk_ready = False
-        self._show_igpu_clock(self._igpu_clock.read())
 
     def _build_shaper(self) -> None:
         box, v = self._group("Curve Shaper")
@@ -1055,10 +671,6 @@ class ZenSmuTab(QWidget):
             box.setVisible(supported or not ok)
 
         gate("live", True)
-        gate("apu", "apu_dptc" in caps)
-        gate("pbo", bool({"pbo_limits", "pbo_scalar", "fmax_boost_limit"} & caps))
-        for key, sp in self._pbo.items():
-            sp.setEnabled(self._pbo_cap[key] in caps)
         gate("co", "curve_optimizer_write" in caps)
         read_ok = "curve_optimizer_read" in caps
         self._co_note.setText("" if read_ok else _CO_READBACK_NOTE)
@@ -1120,55 +732,31 @@ class ZenSmuTab(QWidget):
         if reading is None:
             for lab in self._lbl.values():
                 lab.setText("N/A")
+            self._workload_panel.set_now(stapm=None, slow=None, fast=None)
             return
         self._lbl["stapm"].setText(_fmt_pair(reading.stapm_w, reading.stapm_limit_w))
         self._lbl["fast"].setText(_fmt_pair(reading.fast_w, reading.fast_limit_w))
         self._lbl["slow"].setText(_fmt_pair(reading.slow_w, reading.slow_limit_w))
         self._lbl["tctl"].setText(f"{reading.tctl_c:.1f} C" if reading.tctl_c is not None else "N/A")
-        # Every reading: untouched boxes follow the limits in force.
-        self._prefilled = True
-        for key, lim in (
-            ("stapm", reading.stapm_limit_w),
-            ("slow", reading.slow_limit_w),
-            ("fast", reading.fast_limit_w),
-            ("apu_slow", reading.apu_slow_limit_w),
-        ):
-            sp = self._apu[key]
-            if lim is not None and not sp.editing:
-                sp.prefill(round(lim))
-            self._apu_row[key].refresh()
-            if lim is not None:
-                self._apu_form.setRowVisible(self._apu_row[key], True)
+        self._workload_panel.set_now(
+            stapm=_watts(reading.stapm_limit_w),
+            slow=_watts(reading.slow_limit_w),
+            fast=_watts(reading.fast_limit_w),
+        )
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
         self._show_igpu_boot(data.get("igpu_boot"))
         self._show_igpu_clock(data.get("igpu_clock"), heal=True)
-        self._show_os_mode(data.get("os_power_mode"))
         pbo: PboInfo | None = data.get("pbo")
-        self._pbo_view.setText(_describe_pbo(pbo, data.get("fmax_limit")))
-        if pbo is not None:
-            self._pbo_prefilled = True
-            for key, val in (
-                ("ppt", pbo.ppt_w),
-                ("tdc", pbo.tdc_a),
-                ("edc", pbo.edc_a),
-                ("tctl", pbo.tctl_c),
-                ("scalar", pbo.scalar),
-                ("fmax", pbo.fmax_mhz),
-            ):
-                sp = self._pbo[key]
-                if val is not None and not sp.editing:
-                    sp.prefill(round(val))
-                self._pbo_row[key].refresh(fused=pbo.fused)
-                # Unreadable (None) still shows: "not readable" or the value set here this boot.
-                self._pbo_form.setRowVisible(self._pbo_row[key], True)
-            for row in self._apu_row.values():
-                row.refresh(fused=pbo.fused)
-            limit = data.get("fmax_limit")
-            if limit is not None and not self._pbo["fmax"].editing:
-                # The SMU sits at the floor; the Fmax in force is the Linux limit.
-                self._pbo["fmax"].prefill(limit)
+        # The SMU sits at the floor when a Linux clock limit holds Fmax; that limit is the clock in force.
+        limit = data.get("fmax_limit")
+        fmax = limit if limit is not None else (pbo.fmax_mhz if pbo is not None else None)
+        mode = data.get("os_power_mode")
+        self._workload_panel.set_now(
+            fmax=f"{round(fmax)} MHz" if fmax is not None else None,
+            os_mode=os_power_mode.LABELS.get(mode) if mode else None,
+        )
         self._persist_view.setText(_describe_persist(data.get("persist")))
         persist = data.get("persist")
         self._zensmu_on = persist.get("service_enabled") if isinstance(persist, dict) else None
@@ -1211,65 +799,10 @@ class ZenSmuTab(QWidget):
             self._refresh_slow()
         return ok
 
-    def _apply_apu(self) -> None:
-        values: dict = {k: sp.sent() for k, sp in self._apu.items()}
-        mode = self._apu_mode.currentText()
-        values["mode"] = mode if mode in APU_MODES and mode != self._mode_known else None
-        if all(v is None for v in values.values()):
-            self._say("Nothing changed")
-            return
-        if self._run_confirmed("Apply APU power", apu_set_args(values), _RESET_NOTE):
-            for sp in self._apu.values():
-                sp.settle()
-            if values["mode"]:
-                self._mode_known = values["mode"]
-            _remember("apu", {k: v for k, v in values.items() if k not in _POWER_KEYS})
-        limit_hint.refresh_all()  # the write may have taught a new ceiling
-
     def _clock_capper(self) -> FreqCapper:
         if self._capper is None:
             self._capper = FreqCapper()
         return self._capper
-
-    def _apply_pbo(self) -> None:
-        values = {k: sp.sent() for k, sp in self._pbo.items() if sp.isEnabled()}
-        if all(v is None for v in values.values()):
-            self._say("Nothing changed")
-            return
-        fmax = round(values["fmax"]) if values.get("fmax") is not None else None
-        smu_values = dict(values)
-        extra = ""
-        if fmax is not None:
-            smu, limit = fmax_floor.split(fmax, fmax_floor.floor_mhz())
-            smu_values["fmax"] = smu
-            if limit is not None:
-                extra = (
-                    f"Fmax {fmax} MHz is below the firmware floor of {smu} MHz. Fmax is set to {smu} MHz and "
-                    f"every CPU gets a Linux clock limit of {limit} MHz (scaling_max_freq), undone when Fmax "
-                    "is raised to the floor or above, on reset, and after a reboot."
-                )
-        args = pbo_set_args(smu_values)
-
-        def write() -> bool:
-            ok = self._run_confirmed("Apply PBO", args, extra)
-            if ok:
-                for sp in self._pbo.values():
-                    sp.settle()
-                _remember("pbo", values)
-                if fmax is not None:
-                    self._finish_fmax(fmax, smu_values["fmax"])
-            return ok
-
-        self._guarded(write, new_fmax=values.get("fmax"))
-
-    def _finish_fmax(self, requested: int, smu: int) -> None:
-        """After the SMU write: learn the floor, set or lift the Linux limit."""
-        back = fmax_floor.read_fmax(self._zen)
-        fmax_floor.learn(smu, back)
-        res = fmax_floor.finish(self._zen, requested, smu, back, self._clock_capper())
-        self._say(res.message)
-        limit_hint.refresh_all()  # the read-back may have taught the floor
-        self._refresh_slow()
 
     def _lift_fmax_limit(self, reset: bool) -> None:
         """A reset lifts the Linux clock limit; a rollback or profile apply
@@ -1279,10 +812,6 @@ class ZenSmuTab(QWidget):
         if not ok:
             self._say("The Linux clock limit could not be lifted; it is retried at the next start")
         self._refresh_slow()
-
-    def _reset_pbo(self) -> None:
-        if self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits."):
-            self._lift_fmax_limit(reset=True)
 
     def _apply_shaper_all(self) -> None:
         v = self._sh_all.sent()
@@ -1359,7 +888,6 @@ class ZenSmuTab(QWidget):
             elif res.failed and res.failed[0] != "ZenSMU profile":
                 self._say(res.message())
             limit_hint.refresh_all()
-            self._igpu_clk_ready = False
             self._show_igpu_clock(self._igpu_clock.read())
             self._refresh_slow()
             return res.ok
@@ -1606,26 +1134,6 @@ class ZenSmuTab(QWidget):
     def closeEvent(self, event) -> None:
         self._timer.stop()
         super().closeEvent(event)
-
-
-def _describe_pbo(pbo: PboInfo | None, fmax_limit: int | None = None) -> str:
-    if pbo is None:
-        return "PBO state: unknown"
-
-    def f(v: float | None, unit: str) -> str:
-        return f"{v:g}{unit}" if v is not None else "?"
-
-    lines = [
-        f"Active: PPT {f(pbo.ppt_w, ' W')}, TDC {f(pbo.tdc_a, ' A')}, EDC {f(pbo.edc_a, ' A')}, "
-        f"Tctl {f(pbo.tctl_c, ' C')}; scalar {f(pbo.scalar, 'x')}, Fmax {f(pbo.fmax_mhz, ' MHz')}"
-        + (f" (firmware floor) + Linux clock limit {fmax_limit} MHz" if fmax_limit else "")
-    ]
-    if pbo.fused:
-        lines.append("Fused: " + ", ".join(f"{k} {v}" for k, v in pbo.fused.items() if v is not None))
-    if pbo.core_scores:
-        ranked = ", ".join(f"C{s[0]}#{s[1]}" for s in pbo.core_scores if isinstance(s, list) and len(s) == 2)
-        lines.append("Core ranking: " + ranked)
-    return "\n".join(lines)
 
 
 def _describe_persist(st: dict | None) -> str:

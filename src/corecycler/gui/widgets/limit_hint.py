@@ -138,7 +138,7 @@ class IgpuCapHintRow(HintRow):
     different value back (the corecycler-igpu-clock-check timer)."""
 
     TIP = (
-        "The iGPU startup cap is set in ZenSMU > Live on the chip > iGPU clock > Startup cap. systemd applies "
+        "The iGPU startup cap comes from the profile used at boot (Boot profiles > Use at boot). systemd applies "
         "it at boot, after sleep and on its check timer, which sets any other iGPU max clock back to it."
     )
 

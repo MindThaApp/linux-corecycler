@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from corecycler.gui import access_dialog
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+NOW_UNKNOWN = "now ?"
 EDITOR_TITLE = "Saved in profile (applies when the profile is applied)"
 log = logging.getLogger(__name__)
 
@@ -184,38 +186,47 @@ class ProfilesPanel(QGroupBox):
             "Switch CPU cores off while this profile is active. Helps some games; usually slower for AI. "
             "Undone by an all-cores profile or a reboot."
         )
+        self._now: dict[str, QLabel] = {}
         ig = QHBoxLayout()
         ig.addWidget(self._igpu_auto)
         # Red while the persistent iGPU startup cap would set this value back.
         igpu_row = limit_hint.with_igpu_hint(self._igpu_mhz)
         self._igpu_auto.toggled.connect(igpu_row.update_hint)
         ig.addWidget(igpu_row)
+        ig.addWidget(self._now_label("igpu"))
         for label, w in (
             ("Name", self._name),
             ("CPU result", self._cpu),
             ("GPU result", self._gpu),
-            ("Fmax", limit_hint.with_fmax_hint(self._fmax)),
+            ("Fmax", self._with_now("fmax", limit_hint.with_fmax_hint(self._fmax))),
             ("iGPU cap", ig),
-            ("STAPM", limit_hint.with_hint(self._stapm, "stapm")),
-            ("Slow PPT", limit_hint.with_hint(self._slow, "slow")),
-            ("Fast PPT", limit_hint.with_hint(self._fast, "fast")),
+            ("STAPM", self._with_now("stapm", limit_hint.with_hint(self._stapm, "stapm"))),
+            ("Slow PPT", self._with_now("slow", limit_hint.with_hint(self._slow, "slow"))),
+            ("Fast PPT", self._with_now("fast", limit_hint.with_hint(self._fast, "fast"))),
             ("", self._flat),
             ("Mode", self._mode),
-            ("OS power mode", self._os_mode),
+            ("OS power mode", self._with_now("os_mode", self._os_mode)),
             ("Cores", self._cores),
         ):
             form.addRow(label, w)
-        # These values only reach the chip when the profile is applied; the
-        # live boxes further down (Live on the chip) change it at once.
+        # These values only reach the chip when the profile is applied or tried
+        # (Try now); the "now" labels show what the chip is running.
         self._editor_box = QGroupBox(EDITOR_TITLE)
         self._editor_box.setToolTip(
             "Editing these values only changes the saved profile. Press Save, then Apply above to send "
-            "the profile to the chip. To change the chip right now use Live on the chip further down."
+            'the profile to the chip, or Try now to send these values without saving. The grey "now" '
+            "labels show what the chip runs right now."
         )
         ev = QVBoxLayout(self._editor_box)
         ev.addLayout(form)
         row = QHBoxLayout()
         _btn("Save", "Save the editor values into the selected profile (nothing changes on the chip).", self._save, row)
+        self._try_btn = _btn(
+            "Try now",
+            "Apply these values to the chip now without saving the profile",
+            self._try_now,
+            row,
+        )
         row.addStretch()
         ev.addLayout(row)
         v.addWidget(self._editor_box)
@@ -242,6 +253,28 @@ class ProfilesPanel(QGroupBox):
         self._status.setWordWrap(True)
         self._status.setStyleSheet(f"color: {theme.COLOR_MUTED};")
         v.addWidget(self._status)
+
+    def _now_label(self, key: str) -> QLabel:
+        lab = QLabel(NOW_UNKNOWN)
+        lab.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        lab.setToolTip("What the chip is running right now (read-only).")
+        self._now[key] = lab
+        return lab
+
+    def _with_now(self, key: str, widget: QWidget) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(widget)
+        row.addWidget(self._now_label(key))
+        row.addStretch()
+        return row
+
+    def set_now(self, **values: str | None) -> None:
+        """Show what the chip runs now; None (unreadable) shows "now ?"."""
+        for key, text in values.items():
+            lab = self._now.get(key)
+            if lab is not None:
+                lab.setText(f"now {text}" if text else NOW_UNKNOWN)
 
     def _say(self, msg: str) -> None:
         self._status.setText(msg)
@@ -439,10 +472,18 @@ class ProfilesPanel(QGroupBox):
     # --- apply -----------------------------------------------------------------
 
     def _apply(self) -> None:
-        if not access_dialog.ensure_access(self, "apply a profile"):
-            return
         name = self._current_name()
-        prof = wl.get_profile(name, self._base) if name else None
+        self._apply_profile(wl.get_profile(name, self._base) if name else None)
+
+    def _try_now(self) -> None:
+        """Apply the editor values as they are, saved or not; nothing is written to the profile file."""
+        prof = self._from_editor()
+        prof.name = prof.name or "These values"
+        self._apply_profile(prof, "try these values")
+
+    def _apply_profile(self, prof: wl.WorkloadProfile | None, what: str = "apply a profile") -> None:
+        if not access_dialog.ensure_access(self, what):
+            return
         if prof is None or self._busy:
             return
         self._busy = True
