@@ -85,7 +85,7 @@ def _select(p, name):
 
 def test_builds_with_badges(panel):
     texts = [panel._list.item(i).text() for i in range(panel._list.count())]
-    assert len(texts) == 6
+    assert len(texts) == 7  # Stock plus the six seeded profiles
     assert all(t.startswith("[Proven]") for t in texts)  # Stock results seeded
     assert panel._res_table.rowCount() == 3  # Stock CPU, tuned CPU, Stock GPU
 

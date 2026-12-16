@@ -654,3 +654,36 @@ def test_an_explicit_fast_ppt_below_ppt_is_still_refused(tmp_path):
     prof.ppt_w, prof.fast_w = 140, 120
     with pytest.raises(ValueError, match="same limit"):
         store.save(path, prof)
+
+
+@pytest.mark.parametrize("name", ["@stock", "@x"])
+def test_names_starting_with_at_are_refused(home, name):
+    _legacy, pdir = home
+    with pytest.raises(ValueError, match="reserved"):
+        store.create(pdir, wl.WorkloadProfile(name=name), RESULTS, TARGET)
+    toml = pdir / "plain.toml"
+    ok, msg, _new = zenwatt_profile.rename(toml, name)
+    assert not ok and "reserved" in msg and toml.exists()
+    assert not list(pdir.glob("@*"))
+
+
+def test_duplicate_of_an_at_named_file_is_refused(tmp_path):
+    (tmp_path / "@old.toml").write_text(BOOT_TOML)
+    ok, msg, new = zenwatt_profile.duplicate(tmp_path / "@old.toml")
+    assert not ok and new is None and "reserved" in msg
+    assert [p.name for p in tmp_path.iterdir()] == ["@old.toml"]
+
+
+def test_migration_gives_an_at_name_a_safe_unique_name_and_keeps_rules(home):
+    legacy, pdir = home
+    data = json.loads((legacy / wl.WORKLOADS_NAME).read_text())
+    data["profiles"].append({**data["profiles"][1], "name": "@Fast"})
+    data["profiles"].append({**data["profiles"][1], "name": "Fast"})
+    data["autoswitch"]["rules"].append({"pattern": "fast.exe", "profile": "@Fast"})
+    (legacy / wl.WORKLOADS_NAME).write_text(json.dumps(data))
+    store.migrate(pdir, legacy, RESULTS)
+    names = {e.name for e in store.list_entries(pdir)}
+    assert {"Fast", "Fast (2)"} <= names and not any(n.startswith("@") for n in names)
+    rules = {r["pattern"]: r["profile"] for r in store.load_autoswitch(pdir)["rules"]}
+    assert store.find(rules["fast.exe"], pdir).profile is not None
+    assert rules["fast.exe"].startswith("Fast")

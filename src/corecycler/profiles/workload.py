@@ -100,6 +100,9 @@ class WorkloadProfile:
     core_max_mhz: dict[int, int] | None = None
     # Set when the file's core_max_mhz is invalid: the profile is refused, never applied without them.
     core_max_error: str | None = None
+    # Only the built-in Stock sets this: its power values are the chip's own factory values, so the
+    # steps that write them skip zensmu's soft-limit guard. Never stored in a file, never set from one.
+    factory: bool = False
 
     def limits(self) -> tuple[int | None, int | None, int | None]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
@@ -289,6 +292,7 @@ class Step:
     fmax: int | None = None  # the requested Fmax (written through fmax_floor)
     fmax_limit: int | None = None  # the profile's stored clock limit (decides without floor or read-back)
     core_mhz: tuple[tuple[int, int], ...] | None = None  # per-core clock limits (core, MHz)
+    extreme: bool = False  # factory values: written without zensmu's soft-limit guard
 
 
 @dataclass(frozen=True)
@@ -427,15 +431,20 @@ def plan_apply(
         shown = "/".join("-" if v is None else str(v) for v in limits)
         values = {"stapm": limits[0], "slow": limits[1], "fast": limits[2], "mode": profile.mode}
         label = f"Set power limits {shown} W" + (f", mode {profile.mode}" if profile.mode else "")
-        limit_steps.append(Step(label, tuple(apu_set_args(values))))
+        limit_steps.append(Step(label, tuple(apu_set_args(values)), extreme=profile.factory))
     extra = {key: getattr(profile, attr) for attr, key in APU_EXTRA if getattr(profile, attr) is not None}
     if extra:
         limit_steps.append(
-            Step("Set APU " + ", ".join(f"{k} {v:g}" for k, v in extra.items()), tuple(apu_set_args(extra)))
+            Step(
+                "Set APU " + ", ".join(f"{k} {v:g}" for k, v in extra.items()),
+                tuple(apu_set_args(extra)),
+                extreme=profile.factory,
+            )
         )
     pbo = {key: getattr(profile, attr) for attr, key in PBO_FIELDS if getattr(profile, attr) is not None}
     if pbo:
-        limit_steps.append(Step("Set PBO " + ", ".join(f"{k} {v:g}" for k, v in pbo.items()), tuple(pbo_set_args(pbo))))
+        label = "Set PBO " + ", ".join(f"{k} {v:g}" for k, v in pbo.items())
+        limit_steps.append(Step(label, tuple(pbo_set_args(pbo)), extreme=profile.factory))
     limits_raise = cur.limits is None or any(n is not None and n > o for n, o in zip(limits, cur.limits, strict=True))
     body = [s for s in (*cpu_steps, *gpu_steps) if s is not None]
     steps = [*body, *limit_steps] if limits_raise else [*limit_steps, *body]
@@ -502,6 +511,26 @@ def _extreme(argv, allow_extreme: bool) -> bool:
     return {a for a in argv[2:] if a.startswith("--")} <= _POWER_FLAGS
 
 
+def _guard_refused(text: str) -> bool:
+    """True when zensmu refused a value only because of its soft limits (the --allow-extreme guard)."""
+    low = text.lower()
+    return "allow-extreme" in low or "soft limit" in low or "soft-limit" in low
+
+
+def _write_step(
+    zensmu: ZenSmu, s: Step, i: int, allow_extreme: bool, escalated: set[int], preview: bool
+) -> tuple[bool, str]:
+    """One zensmu write. A factory-valued step goes without ``--allow-extreme`` first (no admin
+    password); only a refusal by the soft-limit guard retries it with the flag, for that step alone."""
+    kw = {"preview": True} if preview else {}
+    use = _extreme(s.argv, allow_extreme) or i in escalated
+    ok, text = zensmu.run_write(list(s.argv), allow_extreme=use, **kw)
+    if not ok and s.extreme and not use and _guard_refused(text):
+        escalated.add(i)
+        ok, text = zensmu.run_write(list(s.argv), allow_extreme=True, **kw)
+    return ok, text
+
+
 def apply(
     profile: WorkloadProfile,
     zensmu: ZenSmu,
@@ -522,14 +551,15 @@ def apply(
         return ApplyReport(False, "A tuning session is running; profiles cannot be applied now")
     results = list_results() if results is None else list(results)
     plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base, capper)
+    escalated: set[int] = set()  # steps zensmu's soft-limit guard refused; only these use --allow-extreme
     if plan.refused:
         return ApplyReport(False, plan.refused)
     report = ApplyReport(True, "")
     if preview:
-        for s in plan.steps:
+        for i, s in enumerate(plan.steps):
             if s.argv is None:
                 continue
-            ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme), preview=True)
+            ok, text = _write_step(zensmu, s, i, allow_extreme, escalated, True)
             report.previews.append(f"{s.label}: {text}")
             if not ok:
                 report.ok = False
@@ -537,7 +567,7 @@ def apply(
                 return report
     before_cores = core_limits.current(capper) if any(s.core_mhz is not None for s in plan.steps) else {}
     smu_written = igpu_written = limits_written = False
-    for s in plan.steps:
+    for i, s in enumerate(plan.steps):
         if s.os_mode is not None:  # last step; no firmware rollback for a failed OS mode
             ok, text = os_power_mode.set_mode(s.os_mode)
             if not ok:
@@ -567,7 +597,7 @@ def apply(
             ok, text = r.ok, r.message
         elif s.argv is not None:
             smu_written = True
-            ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme))
+            ok, text = _write_step(zensmu, s, i, allow_extreme, escalated, False)
         elif s.igpu and s.igpu[0] == "set_max":
             igpu_written = True
             ok, text = igpu.set_max(s.igpu[1])

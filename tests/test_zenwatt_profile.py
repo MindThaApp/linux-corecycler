@@ -554,3 +554,49 @@ def test_export_under_the_home_folder_is_handed_to_the_user(tmp_path, monkeypatc
     monkeypatch.setattr(zenwatt_profile, "user_home", lambda: tmp_path / "elsewhere")
     assert zenwatt_profile.export_bundle(toml, tmp_path / "b.zenwatt-profile.zip")[0]
     assert as_sudo_root == []
+
+
+def test_tab_use_at_boot_with_built_in_stock(tab, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    from corecycler.profiles import builtin
+
+    panel = tab._workload_panel
+    panel._async = False
+    panel.reload()
+    panel._list.setCurrentRow(0)
+    assert panel._current_name() == builtin.STOCK_KEY
+    with (
+        patch(YES, return_value=QMessageBox.StandardButton.Yes),
+        patch("corecycler.service_install.current_spec", return_value=SPEC),
+    ):
+        tab._use_at_boot()
+    path = builtin.builtin_path(tmp_path / "profiles")
+    assert path.exists() and not (tmp_path / "profiles" / "Stock.toml").exists()
+    writes = [c.args[0] for c in tab._zen.run_write.call_args_list]
+    assert ["persist", "save", "--from", str(path), "--enable"] in writes
+    assert tab._boot_profile.status().name == "Stock"
+    from corecycler.profiles import board_defaults
+
+    assert not board_defaults.profile_sets_power(path)  # Stock at boot writes no power values
+    tab._boot_prof = tab._boot_profile.status()
+    panel.reload()
+    assert "(at boot)" in panel._list.item(0).text()
+
+
+def test_tab_use_at_boot_with_stock_writes_files_only_after_confirm(tab, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    from corecycler.profiles import builtin
+
+    panel = tab._workload_panel
+    panel._async = False
+    panel.reload()
+    panel._list.setCurrentRow(0)
+    path = builtin.builtin_path(tmp_path / "profiles")
+    with patch(YES, return_value=QMessageBox.StandardButton.No) as ask:
+        tab._use_at_boot()
+    text = ask.call_args.args[2]
+    assert "makes no power writes" in text and "firmware default" in text
+    assert not path.exists()
+    assert not [c for c in tab._zen.run_write.call_args_list if "--enable" in c.args[0] and not c.kwargs.get("preview")]

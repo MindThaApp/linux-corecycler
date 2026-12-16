@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import tempfile
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,7 +39,7 @@ from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
-from corecycler.power import fmax_floor, os_power_mode, stock_values, zenwatt_profile
+from corecycler.power import fmax_floor, os_power_mode, power_writes, stock_values, zenwatt_profile
 from corecycler.power.boot_profile import HELPER_TOO_OLD, BootProfile, BootProfileStatus, summary_text
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
@@ -59,7 +60,7 @@ from corecycler.power.zensmu import (
     profile_fmax,
     shaper_set_args,
 )
-from corecycler.profiles import store
+from corecycler.profiles import board_defaults, store
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -340,6 +341,11 @@ class ZenSmuTab(QWidget):
         self._boot = BootStatus(False, None, 5)
         self._boot_profile = boot_profile or BootProfile()
         self._boot_prof = BootProfileStatus()
+        self._last_reading: PowerReading | None = None
+        self._last_pbo: PboInfo | None = None
+        self._last_persist: dict | None = None
+        self._defaults_done = False
+        power_writes.start_tracking()  # first start of this version: note the boot and the uptime
         self._zensmu_on: bool | None = None
         self._drift_off = False  # the user chose a value that differs from the startup one
         self._zen = zen or ZenSmu()
@@ -850,6 +856,8 @@ class ZenSmuTab(QWidget):
 
     def _on_sample(self, reading: PowerReading | None) -> None:
         self._polling = False
+        self._last_reading = reading
+        self._maybe_record_defaults()
         if reading is None:
             for lab in self._lbl.values():
                 lab.setText("N/A")
@@ -894,6 +902,8 @@ class ZenSmuTab(QWidget):
                 scalar=num(pbo.scalar, "x"),
             )
             self._workload_panel.refresh_stock(fused=pbo.fused)
+        self._last_pbo = pbo
+        self._last_persist = data.get("persist")
         self._workload_panel.set_pbo_details(_describe_pbo(pbo, data.get("fmax_limit")))
         self._persist_view.setText(_describe_persist(data.get("persist")))
         persist = data.get("persist")
@@ -905,6 +915,27 @@ class ZenSmuTab(QWidget):
             # Mark the profile used at boot in the list.
             self._shown_boot_source = self._boot_prof.source
             self._workload_panel.reload(self._workload_panel._current_name())
+        self._maybe_record_defaults()
+
+    def _maybe_record_defaults(self) -> None:
+        """Record this PC's firmware defaults from the first clean reading of this boot (once)."""
+        if self._defaults_done or self._last_reading is None or self._last_pbo is None:
+            return
+        why = board_defaults.record_if_clean(
+            self._last_reading,
+            self._last_pbo,
+            self._last_persist,
+            self._boot_prof.source,
+            remembered=bool(_load_remembered()),
+        )
+        if why == "the power limits could not be read":
+            return  # try again with the next reading
+        self._defaults_done = True
+        if why is None:
+            log.info("this PC's default power limits recorded")
+            self._workload_panel.reload_defaults()
+        else:
+            log.info("this PC's default power limits not recorded: %s", why)
 
     # --- write flow ------------------------------------------------------------
 
@@ -966,8 +997,8 @@ class ZenSmuTab(QWidget):
 
     # --- profiles --------------------------------------------------------------
 
-    def _validate_profile(self) -> bool:
-        path = self._workload_panel.selected_path()
+    def _validate_profile(self, path: Path | None = None) -> bool:
+        path = path or self._workload_panel.selected_path()
         if path is None:
             return False
         ok, msg = self._zen.profile_check("validate", path, self._extreme.isChecked())
@@ -979,8 +1010,20 @@ class ZenSmuTab(QWidget):
     # --- boot profile ----------------------------------------------------------
 
     def _use_at_boot(self) -> None:
-        path = self._workload_panel.selected_path()
-        if path is None or not self._validate_profile():
+        panel = self._workload_panel
+        if not panel.is_stock():
+            self._use_at_boot_from(panel.selected_path(), None)
+            return
+        # The built-in Stock has no file: check it from a scratch copy, and write its real
+        # files only once the user has confirmed.
+        stock = panel.stock_boot_snapshot()  # one Stock for the check, the dialog and the real files
+        with tempfile.TemporaryDirectory(prefix="zenwatt-stock-") as tmp:
+            scratch = panel.stock_files(Path(tmp), stock)
+            if scratch is not None:
+                self._use_at_boot_from(scratch, (panel, stock))
+
+    def _use_at_boot_from(self, path: Path | None, stock_panel: tuple | None) -> None:
+        if path is None or not self._validate_profile(path):
             return
         extras, err = zenwatt_profile.load_sidecar(path)
         if err:
@@ -1000,6 +1043,11 @@ class ZenSmuTab(QWidget):
             )
         else:
             text += f"From its ZenWatt settings: {_extras_text(extras)}, kept at boot and after sleep.\n\n"
+        if stock_panel is not None:
+            text += (
+                "Stock at boot makes no power writes: this PC's firmware default stays in force. "
+                "It resets only the clock limit, Curve Optimizer, iGPU cap and OS power mode.\n\n"
+            )
         if self._boot_prof.name and self._boot_prof.name != path.stem:
             text += f"Replaces the boot profile {self._boot_prof.name}.\n\n"
         igpu_conf = " /etc/corecycler/igpu-clock.conf," if extras is not None and extras.igpu_set else ""
@@ -1012,8 +1060,15 @@ class ZenSmuTab(QWidget):
             new_fmax = extras.cpu_clock_limit_mhz
 
         def write() -> bool:
+            nonlocal path, args
             if QMessageBox.question(self, "Use at boot", text) != QMessageBox.StandardButton.Yes:
                 return False
+            if stock_panel is not None:  # confirmed: now the real files, once
+                real = stock_panel[0].stock_files(None, stock_panel[1])
+                if real is None:
+                    return False
+                path = real
+                args = ["persist", "save", "--from", str(path), "--enable"]
             try:
                 from corecycler.service_install import current_spec
 
