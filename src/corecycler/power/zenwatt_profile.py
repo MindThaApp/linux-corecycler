@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user, user_home
-from corecycler.power import os_power_mode
+from corecycler.power import core_limits, os_power_mode
 from corecycler.power.zensmu import SIDECAR_SUFFIX, unique_path
 
 if TYPE_CHECKING:
@@ -61,6 +61,7 @@ class Extras:
     igpu_max_mhz: int | None = None
     os_power_mode: str | None = None
     igpu_set: bool = True  # False: the file does not set the iGPU clock (no igpu_max_mhz key)
+    core_max_mhz: dict[int, int] = field(default_factory=dict)  # per-core clock limits
 
 
 def sidecar_path(toml: Path) -> Path:
@@ -76,8 +77,11 @@ def _mhz(data: dict, key: str) -> int | None:
     return v
 
 
-def parse_sidecar(text: str) -> Extras:
-    """Parse sidecar text; raises ValueError with a readable reason."""
+def parse_sidecar(text: str, *, check_core_limits: bool = True) -> Extras:
+    """Parse sidecar text; raises ValueError with a readable reason
+    (core_limits.InvalidLimits for bad per-core limits). With
+    ``check_core_limits`` False a bad ``core_max_mhz`` is left for the caller
+    (the profile editor keeps it as stored and refuses to apply it)."""
     try:
         data = json.loads(text)
     except ValueError as e:
@@ -89,22 +93,34 @@ def parse_sidecar(text: str) -> Extras:
     mode = data.get("os_power_mode")
     if mode is not None and mode not in os_power_mode.MODES:
         raise ValueError(f"os_power_mode must be one of {', '.join(os_power_mode.MODES)}, or null")
-    return Extras(_mhz(data, "cpu_clock_limit_mhz"), _mhz(data, "igpu_max_mhz"), mode, "igpu_max_mhz" in data)
+    return Extras(
+        _mhz(data, "cpu_clock_limit_mhz"),
+        _mhz(data, "igpu_max_mhz"),
+        mode,
+        "igpu_max_mhz" in data,
+        _core_limits(data.get("core_max_mhz"), check_core_limits),
+    )
+
+
+def _core_limits(raw: object, check: bool) -> dict[int, int]:
+    try:
+        return core_limits.parse(raw)
+    except core_limits.InvalidLimits:
+        if check:
+            raise
+        return {}
 
 
 def sidecar_text(extras: Extras) -> str:
-    return (
-        json.dumps(
-            {
-                "schema": SCHEMA,
-                "cpu_clock_limit_mhz": extras.cpu_clock_limit_mhz,
-                "igpu_max_mhz": extras.igpu_max_mhz,
-                "os_power_mode": extras.os_power_mode,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    data: dict = {
+        "schema": SCHEMA,
+        "cpu_clock_limit_mhz": extras.cpu_clock_limit_mhz,
+        "igpu_max_mhz": extras.igpu_max_mhz,
+        "os_power_mode": extras.os_power_mode,
+    }
+    if extras.core_max_mhz:
+        data["core_max_mhz"] = {str(c): v for c, v in sorted(extras.core_max_mhz.items())}
+    return json.dumps(data, indent=2) + "\n"
 
 
 def load_sidecar(toml: Path) -> tuple[Extras | None, str | None]:
@@ -116,6 +132,8 @@ def load_sidecar(toml: Path) -> tuple[Extras | None, str | None]:
         if path.stat().st_size > MAX_MEMBER_BYTES:
             return None, f"{path.name} is too large"
         return parse_sidecar(path.read_text(encoding="utf-8")), None
+    except core_limits.InvalidLimits as e:  # the same words as Apply gives
+        return None, str(e)
     except (OSError, UnicodeDecodeError, ValueError) as e:
         return None, f"{path.name}: {e}"
 
@@ -172,6 +190,16 @@ def run_steps(steps: list[tuple[str, Callable[[], tuple[bool, str]]]], res: Step
 # --- use at boot ----------------------------------------------------------------
 
 
+def _sets_cpu_co(toml: Path) -> bool:
+    """True when the profile TOML sets a CPU Curve Optimizer (all-core or per-core)."""
+    try:
+        data = tomllib.loads(toml.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    co = data.get("curve_optimizer")
+    return isinstance(co, dict) and (co.get("all") is not None or bool(co.get("per_core")))
+
+
 def set_boot(
     toml: Path,
     persist: Callable[[], tuple[bool, str]],
@@ -191,6 +219,13 @@ def set_boot(
         res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
         return res
     extras = extras or Extras(igpu_set=False)  # a plain ZenSMU file sets no iGPU clock
+    if extras.core_max_mhz and getattr(boot_profile, "helper_too_old", lambda: False)() is True:
+        # Checked before anything is written: an old helper cannot keep the per-core set for boot.
+        from corecycler.power.boot_profile import HELPER_TOO_OLD
+
+        res.failed = ("Hardware access", HELPER_TOO_OLD)
+        res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
+        return res
 
     def igpu_step() -> tuple[bool, str]:
         if not extras.igpu_set:
@@ -214,6 +249,8 @@ def set_boot(
             python=spec.python,
             pythonpath=spec.pythonpath,
             owner=spec.owner,
+            core_mhz=dict(extras.core_max_mhz),
+            has_co=_sets_cpu_co(toml),
         )
 
     if not extras.igpu_set:
@@ -223,11 +260,21 @@ def set_boot(
     else:
         igpu = "iGPU startup cap off"
     cpu = extras.cpu_clock_limit_mhz
+    per_core = f" and {len(extras.core_max_mhz)} per-core limit(s)" if extras.core_max_mhz else ""
     return run_steps(
         [
             ("ZenSMU boot profile", persist),
             (igpu, igpu_step),
-            (f"CPU clock limit {cpu} MHz at boot" if cpu else "no CPU clock limit at boot", clock_step),
+            (
+                f"CPU clock limit {cpu} MHz{per_core} at boot"
+                if cpu
+                else (
+                    f"{len(extras.core_max_mhz)} per-core CPU clock limit(s) at boot"
+                    if per_core
+                    else "no CPU clock limit at boot"
+                ),
+                clock_step,
+            ),
         ]
     )
 

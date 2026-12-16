@@ -51,7 +51,7 @@ from corecycler.gui.zensmu_tab import (
     _remember,
     _StockRow,
 )
-from corecycler.power import cpu_online, fmax_floor, os_power_mode, zenwatt_profile
+from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode, zenwatt_profile
 from corecycler.power.igpu_clock import IgpuClock
 from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ
 from corecycler.power.zensmu import APU_MODES, ZenSmu
@@ -73,6 +73,7 @@ FILE_CO = "From the profile file"
 log = logging.getLogger(__name__)
 
 YES = QMessageBox.StandardButton.Yes
+RUN_ACTIVE = "A tuning, stress or check run is open (paused counts). Stop the run first."
 _btn = ZenSmuTab._button  # shared button helper
 
 # Values the firmware does not report: their "now" shows what was applied this boot.
@@ -108,6 +109,7 @@ _SECTIONS = (
     ("time", "Time & temperature"),
     ("pbo", "PBO"),
     ("cores", "CPU cores"),
+    ("core_limits", "Per-core limits"),
     ("co", "Curve Optimizer results"),
 )
 
@@ -221,8 +223,10 @@ class ProfilesPanel(QGroupBox):
         boot_source: Callable[[], str | None] | None = None,
         allow_extreme: Callable[[], bool] | None = None,
         capper: Callable[[], FreqCapper | None] | None = None,
+        cpu_sysfs: Path | None = None,
     ) -> None:
         super().__init__("Profiles")
+        self._cpu_sysfs = cpu_sysfs  # None: the real /sys (tests give a fake tree)
         self._clock_guard = clock_guard
         self._zen = zen or ZenSmu()
         self._igpu = igpu or IgpuClock()
@@ -245,6 +249,8 @@ class ProfilesPanel(QGroupBox):
         self._call.connect(lambda fn: fn())
         self._notice_shown = False  # the "not copied" notice is shown once per opening
         self._dirty: set[str] = set()  # profile fields the user edited since the profile was loaded
+        self._core_edits: dict[int, int | None] = {}  # cores the user changed (None: limit removed)
+        self._core_cleared = False  # Clear limits was pressed since the profile was loaded
         self._loading = False
         self._build()
         self._track_edits()
@@ -494,6 +500,134 @@ class ProfilesPanel(QGroupBox):
         self._gpu.setToolTip("The tuned iGPU offset this profile applies (and keeps at boot).")
         self._sections["co"].form.addRow("CPU result", self._cpu)
         self._sections["co"].form.addRow("GPU result", self._gpu)
+        self._build_core_rows()
+
+    def _sysfs(self) -> Path:
+        return self._cpu_sysfs or core_limits.SYS_CPU
+
+    def _build_core_rows(self) -> None:
+        """One row per core, each prefilled with that core's current limit."""
+        sec = self._sections["core_limits"]
+        sec.toggle.setToolTip(
+            "A clock limit for one core (both of its threads). It only ever lowers a core: "
+            "the lower of the all-core limit (Fmax) and this one applies."
+        )
+        self._core_spins: dict[int, QSpinBox] = {}
+        threads = core_limits.core_threads(self._sysfs())
+        if not threads:
+            sec.form.addRow(QLabel("Per-core limits are not available: no CPU topology was found."))
+            return
+        floor = core_limits.floor_mhz(self._sysfs())
+        self._core_max = core_limits.max_mhz(self._sysfs())
+        for core, cpus in threads.items():
+            sp = QSpinBox()
+            # The floor is the lowest limit the driver takes as written: nothing below it is offered.
+            sp.setRange(max(floor.get(core, core_limits.MIN_MHZ), core_limits.MIN_MHZ), core_limits.MAX_MHZ)
+            sp.setSuffix(" MHz")
+            where = f"CPUs {', '.join(map(str, cpus))}" if cpus else "offline now"
+            tip = (
+                f"Clock limit for core {core} ({where}). Starts at what this profile gives the core: its own "
+                "limit, else the profile's Fmax, else the hardware maximum. Only a value you change is saved."
+            )
+            sp.setToolTip(tip)
+            sp.setAccessibleDescription(tip)
+            sp.setAccessibleName(f"Core {core} clock limit")
+            sp.valueChanged.connect(lambda v, c=core: self._core_changed(c, v))
+            self._core_spins[core] = sp
+            sec.form.addRow(f"C{core}", self._with_now(f"core{core}", sp))
+        row = QHBoxLayout()
+        _btn(
+            "Fill weak",
+            "Lower the limit of the cores the chosen CPU tuning result did not prove (weak or failed) "
+            "to the clock that result was proven at. Changes nothing without result data.",
+            self._fill_core_from_results,
+            row,
+        )
+        _btn(
+            "Clear limits",
+            "Remove every per-core limit from this profile; the boxes show the current limits again.",
+            self._clear_core_limits,
+            row,
+        )
+        row.addStretch()
+        sec.form.addRow(row)
+
+    def _core_changed(self, core: int, value: int) -> None:
+        if not self._loading:
+            self._core_edits[core] = value
+
+    def _set_core_spin(self, core: int, value: int) -> None:
+        sp = self._core_spins[core]
+        sp.blockSignals(True)
+        sp.setValue(value)
+        sp.blockSignals(False)
+
+    def refresh_core_now(self) -> dict[int, int | None]:
+        """Show each core's current limit; {core: MHz or None}."""
+        now = core_limits.now_mhz(self._sysfs()) if self._core_spins else {}
+        for core in self._core_spins:
+            v = now.get(core)
+            self.set_now(**{f"core{core}": f"{v} MHz" if v else None})
+        return now
+
+    def _core_baseline(self, stored: dict[int, int] | None, fmax: float | None) -> dict[int, int | None]:
+        """What the profile itself gives each core: its own limit, else its
+        Fmax (all-core limit), else the hardware maximum."""
+        hw = getattr(self, "_core_max", {})
+        out: dict[int, int | None] = {}
+        for core in self._core_spins:
+            v = (stored or {}).get(core)
+            if v is None and fmax is not None:
+                v = int(fmax)
+            out[core] = v if v is not None else hw.get(core)
+        return out
+
+    def _show_core_limits(self, stored: dict[int, int] | None, fmax: float | None = None) -> None:
+        """Fill the boxes with the profile's baseline; the "now" labels show the live limits."""
+        self.refresh_core_now()
+        base = self._core_baseline(stored, fmax)
+        for core, sp in self._core_spins.items():
+            v = base.get(core)
+            sp.setEnabled(v is not None)
+            if v is not None:
+                self._set_core_spin(core, v)
+        self._core_edits.clear()
+        self._core_cleared = False
+
+    def _clear_core_limits(self) -> None:
+        self.refresh_core_now()
+        prof = self._from_editor()
+        base = self._core_baseline(None, prof.fmax_mhz)
+        self._core_cleared = True
+        for core in self._core_spins:
+            self._core_edits[core] = None
+            if base.get(core) is not None:
+                self._set_core_spin(core, base[core])  # type: ignore[arg-type]
+        self._say("Per-core limits removed from the editor; Save to keep that")
+
+    def _fill_core_from_results(self) -> None:
+        chosen = self._cpu.currentData() or self._selected_result()
+        prof = self._from_editor()
+        base = self._core_baseline(prof.core_max_mhz, prof.fmax_mhz)
+        out, msg = core_limits.fill_from_results(self._results, chosen, base)
+        for core, mhz in out.items():
+            self._set_core_spin(core, mhz)
+            self._core_edits[core] = mhz
+        self._say(msg)
+
+    def _merge_core_edits(self, prof: wl.WorkloadProfile) -> None:
+        """The profile's limits: those it holds, with the cores the user changed."""
+        if not self._core_edits:
+            return
+        merged = dict(prof.core_max_mhz or {})
+        if self._core_cleared:  # Clear limits drops what the file held, invalid or not
+            prof.core_max_error = None
+        for core, mhz in self._core_edits.items():
+            if mhz is None:
+                merged.pop(core, None)
+            else:
+                merged[core] = mhz
+        prof.core_max_mhz = merged or None
 
     def _flat_changed(self, on: bool) -> None:
         self._slow.setEnabled(not on)
@@ -706,13 +840,18 @@ class ProfilesPanel(QGroupBox):
         self._loaded = None
         if e is None:
             self._editing = None
+            self._show_core_limits(None)
             return
         if e.profile is None:
             self._editing = None
+            self._show_core_limits(None)  # no edits or values carried over from another profile
             self._say(f"{e.name} cannot be read: {e.error}")
             return
         p = e.profile
         self._editing = e.path
+        self._show_core_limits(p.core_max_mhz, p.fmax_mhz)
+        if p.core_max_error:
+            self._say(p.core_max_error)
         self._name.setText(p.name)
         for combo, rid in ((self._cpu, p.cpu_result), (self._gpu, p.gpu_result)):
             i = combo.findData(rid)
@@ -771,6 +910,7 @@ class ProfilesPanel(QGroupBox):
         loaded = getattr(self, "_loaded", None)
         if self._editing is None or loaded is None:
             raw.clock_limit_mhz = fmax_floor.stored_split(raw.fmax_mhz)[1]
+            self._merge_core_edits(raw)
             return raw
         prof = copy.deepcopy(loaded)
         prof.name = raw.name
@@ -781,6 +921,7 @@ class ProfilesPanel(QGroupBox):
             setattr(prof, attr, getattr(raw, attr))
         if "fmax_mhz" in dirty:
             prof.clock_limit_mhz = fmax_floor.stored_split(prof.fmax_mhz)[1]
+        self._merge_core_edits(prof)
         return prof
 
     def _raw_editor(self) -> wl.WorkloadProfile:
@@ -960,14 +1101,14 @@ class ProfilesPanel(QGroupBox):
             if self._is_tuning():
                 return None, None, None
             cur, card = wl.current_state(self._zen, self._igpu)
-            return cur, card, wl.plan_apply(prof, self._results, cur, True, card)
+            return cur, card, wl.plan_apply(prof, self._results, cur, True, card, capper=self._capper())
 
         self._bg(work, lambda out: self._confirm_apply(prof, *out))
 
     def _confirm_apply(self, prof: wl.WorkloadProfile, cur, card, plan: wl.Plan | None) -> None:
         if plan is None:
             self._busy = False
-            self._say("A tuning session is running; profiles cannot be applied now")
+            self._say(RUN_ACTIVE)
             return
         if plan.refused:
             self._busy = False
@@ -1055,6 +1196,7 @@ class ProfilesPanel(QGroupBox):
             _remember("apu", values)
             self._show_remembered()
         limit_hint.refresh_all()
+        self.refresh_core_now()
         self.applied.emit()
 
     # --- auto-switch -------------------------------------------------------------

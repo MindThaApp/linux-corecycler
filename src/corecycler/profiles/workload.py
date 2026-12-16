@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from corecycler.power import cpu_online, fmax_floor, os_power_mode
+from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode
 from corecycler.power.zensmu import (
     APU_MODES,
     CO_RESET,
@@ -96,6 +96,10 @@ class WorkloadProfile:
     co_igpu: int | None = None
     # The Linux clock limit the profile file stores for its Fmax (what Use at boot sets).
     clock_limit_mhz: int | None = None
+    # Per-core Linux clock limits (core number -> MHz); a core listed here only ever runs lower.
+    core_max_mhz: dict[int, int] | None = None
+    # Set when the file's core_max_mhz is invalid: the profile is refused, never applied without them.
+    core_max_error: str | None = None
 
     def limits(self) -> tuple[int | None, int | None, int | None]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
@@ -284,6 +288,7 @@ class Step:
     os_mode: str | None = None  # a power-profiles-daemon mode
     fmax: int | None = None  # the requested Fmax (written through fmax_floor)
     fmax_limit: int | None = None  # the profile's stored clock limit (decides without floor or read-back)
+    core_mhz: tuple[tuple[int, int], ...] | None = None  # per-core clock limits (core, MHz)
 
 
 @dataclass(frozen=True)
@@ -328,6 +333,11 @@ def _cpu_co_step(profile: WorkloadProfile, cpu: TuningResult | None) -> Step | N
     return None
 
 
+def _core_step(cores: dict[int, int]) -> Step:
+    text = core_limits.label(cores) if cores else "Lift per-core clock limits"
+    return Step(text, core_mhz=tuple(sorted(cores.items())))
+
+
 def plan_apply(
     profile: WorkloadProfile,
     results: Iterable[TuningResult],
@@ -335,11 +345,19 @@ def plan_apply(
     allow_unproven: bool = False,
     card_max_mhz: int | None = None,
     cpu_base: Path | None = None,
+    capper: FreqCapper | None = None,
 ) -> Plan:
     """Ordered writes for what the profile sets; settings it leaves unset get
     no step. Lowering a clock: clock first, then its CO. Raising: CO first,
     then the clock, so deep CO never meets a higher clock. Limits are lowered
-    before everything, raised after everything."""
+    before everything, raised after everything.
+
+    Order: CPU cores (SMT/online) first, so the per-core limits reach every
+    thread that will run; then per-core limits that go down; the CO, Fmax,
+    iGPU and power steps; per-core limits that go up or are lifted; the OS
+    power mode last. Per-core limits travel with Curve Optimizer: a profile
+    that sets a CPU CO or holds per-core limits makes the set match it exactly
+    (an empty one lifts them); one that sets neither leaves them as they are."""
     results = list(results)
     cur = current or CurrentState()
     proof = check(profile, results, card_max_mhz)
@@ -358,6 +376,14 @@ def plan_apply(
     bad = _bad_number(profile)
     if bad:
         return Plan(refused=bad, proof=proof)
+    if profile.core_max_error:
+        return Plan(refused=profile.core_max_error, proof=proof)
+    try:
+        want_cores = core_limits.parse(
+            None if profile.core_max_mhz is None else {str(c): v for c, v in profile.core_max_mhz.items()}
+        )
+    except core_limits.InvalidLimits as e:
+        return Plan(refused=str(e), proof=proof)
     if profile.cores is not None and profile.cores not in cpu_online.MODES:
         return Plan(refused=f"Cores must be one of {', '.join(cpu_online.MODES)}", proof=proof)
     cpu = find_result(results, profile.cpu_result) if profile.cpu_result is not None else None
@@ -414,8 +440,25 @@ def plan_apply(
     body = [s for s in (*cpu_steps, *gpu_steps) if s is not None]
     steps = [*body, *limit_steps] if limits_raise else [*limit_steps, *body]
     cbase = cpu_base or cpu_online.SYS_CPU
+    cores_step = None
     if profile.cores is not None and (profile.cores != "all" or not cpu_online.current_state(cbase).all_online):
-        steps.append(Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores))
+        cores_step = Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores)
+    now_cores = core_limits.current(capper)
+    if co_cpu is not None or want_cores:
+        try:
+            if want_cores:
+                core_limits.cpu_khz(want_cores, cpu_base or (capper.base if capper is not None else cbase))
+        except ValueError as e:
+            return Plan(refused=f"Per-core clock limits not set: {e}; nothing was changed", proof=proof)
+        before, after = core_limits.steps(now_cores, want_cores)
+    else:  # neither CO nor per-core limits: the set in force stays; online threads get it again
+        before, after = (now_cores if cores_step is not None and now_cores else None), None
+    if before is not None:
+        steps.insert(0, _core_step(before))
+    if after is not None:
+        steps.append(_core_step(after))
+    if cores_step is not None:
+        steps.insert(0, cores_step)
     if profile.os_power_mode is not None:
         label = f"Set OS power mode to {os_power_mode.LABELS[profile.os_power_mode]}"
         steps.append(Step(label, os_mode=profile.os_power_mode))
@@ -478,7 +521,7 @@ def apply(
     if (is_tuning or default_is_tuning)():
         return ApplyReport(False, "A tuning session is running; profiles cannot be applied now")
     results = list_results() if results is None else list(results)
-    plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base)
+    plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base, capper)
     if plan.refused:
         return ApplyReport(False, plan.refused)
     report = ApplyReport(True, "")
@@ -492,6 +535,8 @@ def apply(
                 report.ok = False
                 report.message = f"Preview failed ({s.label}): {text}; nothing was changed"
                 return report
+    before_cores = core_limits.current(capper) if any(s.core_mhz is not None for s in plan.steps) else {}
+    smu_written = igpu_written = limits_written = False
     for s in plan.steps:
         if s.os_mode is not None:  # last step; no firmware rollback for a failed OS mode
             ok, text = os_power_mode.set_mode(s.os_mode)
@@ -508,30 +553,68 @@ def apply(
                 report.message = f"{s.label} failed: {cr.message}"
                 return report
             report.done.append(s.label)
+            # CPUs back online get their recorded clock limits (or their originals) again.
+            synced, sync_text = core_limits.after_cores_change(capper)
+            if not synced:
+                log.warning("after %s: %s", s.label, sync_text)
             continue
-        if s.fmax is not None:
+        if s.core_mhz is not None:
+            ok, text = core_limits.apply(dict(s.core_mhz), capper)
+            limits_written = limits_written or ok
+        elif s.fmax is not None:
+            smu_written = True
             r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme, stored_limit=s.fmax_limit)
             ok, text = r.ok, r.message
         elif s.argv is not None:
+            smu_written = True
             ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme))
         elif s.igpu and s.igpu[0] == "set_max":
+            igpu_written = True
             ok, text = igpu.set_max(s.igpu[1])
         else:
+            igpu_written = True
             ok, text = igpu.reset()
         if not ok:
-            rb_ok, _ = zensmu.run_write(list(ROLLBACK), allow_extreme=allow_extreme)
-            ig_ok, _ = igpu.reset()
-            # A Linux clock limit set by this apply must not outlive its Fmax.
-            rb_ok = fmax_floor.sync(zensmu, capper) and rb_ok
             report.ok = False
-            report.rolled_back = rb_ok and ig_ok
-            report.message = f"{s.label} failed: {text}. " + (
-                "Rolled back." if report.rolled_back else "Rollback was incomplete; check the Power & Clocks tab."
+            report.rolled_back, notes = _roll_back(
+                zensmu, igpu, capper, allow_extreme, smu_written, igpu_written, limits_written, before_cores
             )
+            report.message = f"{s.label} failed: {text}. " + notes
             return report
         report.done.append(s.label)
     report.message = f"Applied {profile.name}"
     return report
+
+
+def _roll_back(
+    zensmu: ZenSmu,
+    igpu: IgpuClock,
+    capper: FreqCapper | None,
+    allow_extreme: bool,
+    smu: bool,
+    gpu: bool,
+    limits: bool,
+    before_cores: dict[int, int],
+) -> tuple[bool, str]:
+    """Undo only what this apply wrote: the firmware (ZenSMU rollback, and the
+    Linux limit that stood for its Fmax), the iGPU clock, then, once the CO is
+    back, the per-core set that was in force before. (complete, message)."""
+    if not (smu or gpu or limits):
+        return True, "Nothing else was changed."
+    ok = True
+    if smu:
+        rb_ok, _ = zensmu.run_write(list(ROLLBACK), allow_extreme=allow_extreme)
+        # A Linux clock limit set by this apply must not outlive its Fmax.
+        ok = fmax_floor.sync(zensmu, capper) and rb_ok
+    if gpu:
+        ig_ok, _ = igpu.reset()
+        ok = ok and ig_ok
+    if limits:
+        if ok:
+            ok, _ = core_limits.apply(before_cores, capper)
+        else:  # the CO may still be the new one: the lower limits stay
+            log.warning("firmware rollback incomplete: the per-core clock limits set by this apply stay")
+    return ok, "Rolled back." if ok else "Rollback was incomplete; check the Power & Clocks tab."
 
 
 # --- CLI helpers ----------------------------------------------------------

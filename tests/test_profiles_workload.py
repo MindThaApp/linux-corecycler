@@ -168,7 +168,17 @@ def test_apply_rolls_back_on_failure():
     rep = wl.apply(_p(), zen, igpu, RESULTS, is_tuning=lambda: False, current=wl.CurrentState(4800, 2900, (45, 45, 55)))
     assert not rep.ok and rep.rolled_back
     assert (("rollback",), False) in calls
-    igpu.reset.assert_called()
+    igpu.reset.assert_not_called()  # the failed Fmax came first: the iGPU clock was never written
+
+
+def test_rollback_resets_the_igpu_clock_only_after_this_apply_set_it():
+    zen, igpu, calls = _hw(fail_on=("co", "set"))
+    prof = _p(cpu_result=None, fmax_mhz=None)
+    rep = wl.apply(prof, zen, igpu, RESULTS, is_tuning=lambda: False, current=wl.CurrentState(4800, 2900, (45, 45, 55)))
+    assert not rep.ok and rep.rolled_back
+    igpu.set_max.assert_called_once_with(2400)
+    igpu.reset.assert_called_once()
+    assert (("rollback",), False) in calls
 
 
 def test_apply_preview_failure_changes_nothing():

@@ -204,17 +204,32 @@ def test_main_window_tuning_state_feeds_panel(monkeypatch):
     from types import SimpleNamespace
 
     from corecycler.gui.main_window import MainWindow
+    from corecycler.power import co_effect, core_limits
 
-    fake = SimpleNamespace(_tuner_tab=SimpleNamespace(is_running=False), _igpu_tab=SimpleNamespace(is_running=False))
-    monkeypatch.setattr("corecycler.service.service_running", lambda: False)
+    fake = SimpleNamespace(
+        _tuner_tab=SimpleNamespace(has_open_run=False),
+        _igpu_tab=SimpleNamespace(is_running=False),
+        _worker=None,
+        _mem_stress_running=False,
+    )
+    monkeypatch.setattr(core_limits, "tuner_elsewhere", lambda: False)
     assert MainWindow._tuning_active(fake) is False
     fake._igpu_tab.is_running = True
     assert MainWindow._tuning_active(fake) is True
     fake._igpu_tab.is_running = False
-    fake._tuner_tab.is_running = True
+    fake._tuner_tab.has_open_run = True  # running or paused here
     assert MainWindow._tuning_active(fake) is True
-    fake._tuner_tab.is_running = False
-    monkeypatch.setattr("corecycler.service.service_running", lambda: True)
+    fake._tuner_tab.has_open_run = False
+    fake._worker = SimpleNamespace(isRunning=lambda: True)  # a manual stress test
+    assert MainWindow._tuning_active(fake) is True
+    fake._worker = None
+    fake._mem_stress_running = True
+    assert MainWindow._tuning_active(fake) is True
+    fake._mem_stress_running = False
+    monkeypatch.setattr(co_effect, "_RUNNING", 1)
+    assert MainWindow._tuning_active(fake) is True
+    monkeypatch.setattr(co_effect, "_RUNNING", 0)
+    monkeypatch.setattr(core_limits, "tuner_elsewhere", lambda: True)  # the service or a CLI run
     assert MainWindow._tuning_active(fake) is True
 
 

@@ -456,6 +456,15 @@ def main() -> int:
         except Exception as e:
             print(f"exit cleanup: CPU clock cap restore failed: {e}", file=sys.stderr)
 
+        try:  # per-core limits lifted for a run that is still open come back (not under a service run)
+            from corecycler.power import core_limits
+
+            ok, msg = core_limits.put_back()
+            if msg:
+                print(f"exit cleanup: {msg}", file=sys.stderr if not ok else sys.stdout)
+        except Exception as e:
+            print(f"exit cleanup: per-core clock limits not put back: {e}", file=sys.stderr)
+
     atexit.register(_cleanup_on_exit)
 
     # Handle SIGTERM/SIGINT/SIGHUP gracefully — save tuner state on exit

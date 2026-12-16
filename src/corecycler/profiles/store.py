@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user, user_home
-from corecycler.power import cpu_online, fmax_floor, os_power_mode, zenwatt_profile
+from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode, zenwatt_profile
 from corecycler.power.zensmu import APU_MODES, dump_toml, unique_path
 from corecycler.profiles import workload as wl
 from corecycler.profiles.results import TuningResult, find_result, profiles_dir
@@ -103,7 +103,9 @@ def _raw_sidecar(toml: Path) -> dict | None:
     except (OSError, UnicodeDecodeError) as e:
         raise ValueError(f"{side.name}: {e}") from None
     try:
-        zenwatt_profile.parse_sidecar(text)  # the checks the boot path relies on
+        # The checks the boot path relies on; bad per-core limits are kept as
+        # stored and refused at apply (core_max_error), so the rest stays editable.
+        zenwatt_profile.parse_sidecar(text, check_core_limits=False)
     except ValueError as e:
         raise ValueError(f"{side.name}: {e}") from None
     return json.loads(text)
@@ -148,6 +150,10 @@ def from_files(name: str, data: dict, side: dict | None) -> wl.WorkloadProfile:
         co_igpu=_num(co.get("igpu")),
         clock_limit_mhz=limit,
     )
+    try:
+        prof.core_max_mhz = core_limits.parse(side.get("core_max_mhz")) or None
+    except core_limits.InvalidLimits as e:
+        prof.core_max_error = str(e)
     for attr, key in TOML_APU:
         setattr(prof, attr, _num(apu.get(key)))
     for attr, key in TOML_PBO:
@@ -330,10 +336,16 @@ def to_files(
     for attr in ("cpu_result", "gpu_result", "cores"):
         if changed(attr):
             _put(side, attr, getattr(prof, attr))
+    if changed("core_max_mhz"):  # unchanged: kept exactly as stored, even when invalid
+        if prof.core_max_error:  # one core edited over a bad map would drop the rest unseen
+            raise ValueError(core_limits.EDIT_INVALID)
+        new = {str(c): v for c, v in sorted((prof.core_max_mhz or {}).items())}
+        core_limits.parse(new)  # raises InvalidLimits (a ValueError) for a bad edit
+        _put(side, "core_max_mhz", new or None)
     if changed("flat_power"):
         _put(side, "flat_power", True if prof.flat_power else None)
     side_text = json.dumps(side, indent=2) + "\n"
-    zenwatt_profile.parse_sidecar(side_text)  # what the boot path reads must stay valid
+    zenwatt_profile.parse_sidecar(side_text, check_core_limits=False)  # what the boot path reads stays valid
     toml_text = dump_toml(data)
     # Read both back before anything is written: a file that would not say
     # exactly what was meant is never written.

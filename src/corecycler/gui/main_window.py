@@ -32,6 +32,7 @@ from corecycler.engine.backends import get_backend, load_all
 from corecycler.engine.backends.base import StressConfig, StressResult
 from corecycler.engine.scheduler import CoreScheduler, CoreTestStatus, SchedulerConfig
 from corecycler.engine.topology import CPUTopology, detect_topology
+from corecycler.gui import core_limits_prompt
 from corecycler.gui.clock_raise_dialog import ClockGuard
 from corecycler.gui.config_tab import ConfigTab
 from corecycler.gui.history_tab import HistoryTab
@@ -272,10 +273,21 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self._tabs, stretch=2)
 
     def _tuning_active(self) -> bool:
-        """True while the Auto-Tuner tab tunes in this window or the background service runs."""
-        from corecycler.service import service_running
+        """True while any run is open, so profiles wait: tuning here (paused
+        too), iGPU tuning, a manual or memory stress test, the undervolt check,
+        or a tuner in another process (the background service, a CLI run)."""
+        from corecycler.power import co_effect, core_limits
 
-        return self._tuner_tab.is_running or self._igpu_tab.is_running or service_running()
+        worker = getattr(self, "_worker", None)
+        stress = worker is not None and worker.isRunning()
+        return (
+            self._tuner_tab.has_open_run
+            or self._igpu_tab.is_running
+            or stress
+            or getattr(self, "_mem_stress_running", False)
+            or co_effect.running()
+            or core_limits.tuner_elsewhere()
+        )
 
     def _setup_toolbar(self) -> None:
         """Restore good and Panic sit in the tab bar's right corner: no strip of its own."""
@@ -465,6 +477,13 @@ class MainWindow(QMainWindow):
                 if reply != QMessageBox.StandardButton.Yes:
                     return
 
+        if not core_limits_prompt.clear_for_run(self):
+            return
+        self._launch_test()
+        if self._worker is None or not self._worker.isRunning():
+            core_limits_prompt.put_back(self)  # the test did not start: the limits come back now
+
+    def _launch_test(self) -> None:
         profile = self._config_tab.get_profile()
 
         # select backend
@@ -745,6 +764,7 @@ class MainWindow(QMainWindow):
 
     def _cleanup_worker(self) -> None:
         """Reset UI state after worker finishes or crashes."""
+        core_limits_prompt.put_back(self)  # the stress processes are gone: per-core limits lifted for it come back
         self._start_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
         self._tuner_tab.set_test_running(False)
