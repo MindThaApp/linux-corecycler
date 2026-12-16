@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user, user_home
 from corecycler.power.zensmu import SIDECAR_SUFFIX, unique_path
 
 if TYPE_CHECKING:
@@ -357,6 +358,7 @@ def duplicate(toml: Path) -> tuple[bool, str, Path | None]:
             data = src.read_bytes()
             with open(dst, "xb") as f:  # "x": never overwrite
                 f.write(data)
+            fix_sudo_ownership(dst)  # only the file just created
     except OSError as e:
         return False, f"Could not duplicate: {e}", None
     return True, f"Duplicated as {dest.name}", dest
@@ -377,8 +379,16 @@ def trash(
     targets = [str(p) for p in files(toml)]
     if not targets:
         return False, "The profile file is gone"
+    argv = [gio, "trash", "--", *targets]
+    if os.geteuid() == 0:
+        # As root the files would land in root's Trash, out of the owner's reach.
+        user = os.environ.get("SUDO_USER")
+        runuser = shutil.which("runuser")
+        if not user or user == "root" or runuser is None:
+            return False, "Cannot use your Trash while running as root without sudo; nothing deleted"
+        argv = [runuser, "-u", user, "--", *argv]
     try:
-        r = run([gio, "trash", "--", *targets], capture_output=True, text=True, timeout=30, check=False)
+        r = run(argv, capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"Could not move to the Trash: {e}"
     if r.returncode != 0:
@@ -387,6 +397,13 @@ def trash(
 
 
 # --- export and import ----------------------------------------------------------
+
+
+def _under(path: Path, folder: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(folder.resolve())
+    except OSError:
+        return False
 
 
 def bundle_name(toml: Path) -> str:
@@ -415,6 +432,8 @@ def export_bundle(toml: Path, dest: Path, overwrite: bool = False) -> tuple[bool
             f.write(buf.getvalue())
     except OSError as e:
         return False, f"Could not write {dest.name}: {e}"
+    if _under(dest, user_home()):
+        fix_sudo_ownership(tmp)  # our new temp file; it becomes the export
     try:
         if overwrite:
             os.replace(tmp, dest)
@@ -509,13 +528,15 @@ def import_profile(path: Path, directory: Path, zen, allow_extreme: bool = False
     if err:
         name = "imported"
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        mkdir_for_user(directory)
         dest = unique_path(directory, name)
         if extras is not None:
             with open(sidecar_path(dest), "x", encoding="utf-8") as f:
                 f.write(sidecar_text(extras))
+            fix_sudo_ownership(sidecar_path(dest))  # only the file just created
         with open(dest, "x", encoding="utf-8") as f:
             f.write(toml_text)
+        fix_sudo_ownership(dest)
     except OSError as e:
         return False, f"Could not save the import: {e}", None
     return True, f"Imported as {dest.name} (not applied)", dest

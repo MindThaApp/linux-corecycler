@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from corecycler.config.paths import user_home
+from corecycler.config.paths import mkdir_for_user, user_home
 from corecycler.config.settings import load_settings
 from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui.style import theme
@@ -1542,7 +1542,7 @@ class ZenSmuTab(QWidget):
 
     def _open_profile_dir(self) -> None:
         with contextlib.suppress(OSError):
-            self._profile_dir.mkdir(parents=True, exist_ok=True)
+            mkdir_for_user(self._profile_dir)
         self._say(zenwatt_profile.open_folder(self._profile_dir)[1])
 
     # --- persistence and undo --------------------------------------------------

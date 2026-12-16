@@ -272,15 +272,20 @@ class ZenSmu:
             except (OSError, ValueError) as exc:
                 return False, f"could not read captured profile: {exc}", None
         merge_live(data, per_core, fast_w, cores)
+        from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user
+
         try:
-            directory.mkdir(parents=True, exist_ok=True)
+            mkdir_for_user(directory)
             dest = unique_path(directory, name)
             if sidecar is not None:
                 # Sidecar first: a TOML never shows up without its settings.
-                with open(dest.with_name(dest.stem + SIDECAR_SUFFIX), "x", encoding="utf-8") as f:
+                side = dest.with_name(dest.stem + SIDECAR_SUFFIX)
+                with open(side, "x", encoding="utf-8") as f:
                     f.write(sidecar)
+                fix_sudo_ownership(side)  # only the file just created
             with open(dest, "x", encoding="utf-8") as f:
                 f.write(dump_toml(data))
+            fix_sudo_ownership(dest)
         except OSError as exc:
             return False, f"could not write profile: {exc}", None
         return True, f"Saved {dest}", dest

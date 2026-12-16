@@ -542,3 +542,76 @@ def test_tab_buttons_have_tooltips_and_no_text_under_them(tab):
     ):
         assert btn.toolTip() and len(btn.text()) <= 16
         assert btn.accessibleDescription() == btn.toolTip()
+
+
+# --- running as root under sudo ----------------------------------------------------------
+
+
+@pytest.fixture
+def as_sudo_root(monkeypatch):
+    import os
+
+    chowned: list = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", lambda p, uid, gid: chowned.append((Path(p).name, uid, gid)))
+    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("SUDO_UID", "1000")
+    monkeypatch.setenv("SUDO_GID", "1001")
+    return chowned
+
+
+def test_trash_runs_as_the_desktop_user_under_sudo(tmp_path, monkeypatch, as_sudo_root):
+    toml = _profile(tmp_path, "a", Extras(3550, None))
+    monkeypatch.setattr(zenwatt_profile.shutil, "which", lambda n: f"/usr/bin/{n}")
+    run = MagicMock(return_value=SimpleNamespace(returncode=0, stderr=""))
+    assert zenwatt_profile.trash(toml, run=run)[0]
+    assert run.call_args.args[0] == [
+        "/usr/bin/runuser",
+        "-u",
+        "alice",
+        "--",
+        "/usr/bin/gio",
+        "trash",
+        "--",
+        str(toml),
+        str(tmp_path / "a.zenwatt.json"),
+    ]
+
+
+def test_trash_as_plain_root_deletes_nothing(tmp_path, monkeypatch, as_sudo_root):
+    toml = _profile(tmp_path, "a")
+    monkeypatch.setattr(zenwatt_profile.shutil, "which", lambda n: f"/usr/bin/{n}")
+    monkeypatch.delenv("SUDO_USER")
+    run = MagicMock()
+    ok, msg = zenwatt_profile.trash(toml, run=run)
+    assert not ok and "nothing deleted" in msg
+    run.assert_not_called()
+    assert toml.exists()
+
+
+def test_new_files_are_handed_to_the_user_and_existing_ones_are_not(tmp_path, as_sudo_root):
+    toml = _profile(tmp_path / "profiles", "a", Extras(3550, None))
+    zenwatt_profile.duplicate(toml)
+    assert sorted(as_sudo_root) == [("a (2).toml", 1000, 1001), ("a (2).zenwatt.json", 1000, 1001)]
+    as_sudo_root.clear()
+    with patch(RUN, side_effect=_fake_save):
+        ZenSmu(binary=EXE).save_profile(tmp_path / "profiles", "a", sidecar=zenwatt_profile.sidecar_text(Extras()))
+    assert sorted(n for n, *_ in as_sudo_root) == ["a (3).toml", "a (3).zenwatt.json"]
+    as_sudo_root.clear()
+    ok, _, new = zenwatt_profile.import_profile(toml, tmp_path / "new" / "dir", _checker())
+    assert ok
+    assert [n for n, *_ in as_sudo_root] == ["new", "dir", "a.toml"]  # folders made here, then the file
+    as_sudo_root.clear()
+    zenwatt_profile.rename(new, "b")  # a hard link keeps the owner: nothing to change
+    assert as_sudo_root == []
+
+
+def test_export_under_the_home_folder_is_handed_to_the_user(tmp_path, monkeypatch, as_sudo_root):
+    toml = _profile(tmp_path / "profiles", "a")
+    monkeypatch.setattr(zenwatt_profile, "user_home", lambda: tmp_path)
+    assert zenwatt_profile.export_bundle(toml, tmp_path / "a.zenwatt-profile.zip")[0]
+    assert as_sudo_root == [(".a.zenwatt-profile.zip.tmp", 1000, 1001)]  # renamed to the export
+    as_sudo_root.clear()
+    monkeypatch.setattr(zenwatt_profile, "user_home", lambda: tmp_path / "elsewhere")
+    assert zenwatt_profile.export_bundle(toml, tmp_path / "b.zenwatt-profile.zip")[0]
+    assert as_sudo_root == []
