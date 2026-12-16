@@ -34,6 +34,26 @@ _GLMARK2_NAMES = ("glmark2", "glmark2-wayland", "glmark2-drm")
 # Where distributions put vkmark's window-system plugins; the headless one
 # lets the load run without a window.
 _VKMARK_WINSYS_DIRS = ("/usr/lib/vkmark", "/usr/lib64/vkmark", "/usr/local/lib/vkmark", "/usr/lib/*/vkmark")
+# Where ggml's Vulkan backend lives: distribution packages load it as a module,
+# release builds ship it beside the binary. Without it llama-bench runs on the CPU.
+_GGML_VULKAN_GLOBS = (
+    "/usr/lib/*/ggml/*/libggml-vulkan*.so*",
+    "/usr/lib/*/ggml/libggml-vulkan*.so*",
+    "/usr/lib/*/libggml-vulkan*.so*",
+    "/usr/lib64/libggml-vulkan*.so*",
+    "/usr/lib64/ggml/*/libggml-vulkan*.so*",
+    "/usr/local/lib/libggml-vulkan*.so*",
+    "/usr/local/lib/ggml/*/libggml-vulkan*.so*",
+)
+# Distribution packages for each load (Debian/Ubuntu names).
+INSTALL_PACKAGES = {
+    VKMARK: ("vkmark",),
+    GLMARK2: ("glmark2-x11",),
+    LLAMA: ("llama.cpp-tools", "libggml0-backend-vulkan"),
+}
+NOT_INSTALLED = "not installed"
+NEEDS_VULKAN = "needs the Vulkan backend"
+NEEDS_MODEL = "needs a model file"
 
 MIXED_HEAVY_S = 45.0
 MIXED_GAPS_S = (2.0, 5.0, 15.0, 30.0)
@@ -74,30 +94,68 @@ def _vkmark_headless(binary: str, globber: Callable[[str], list[str]] | None = N
     return any(globber(f"{d}/headless.so") for d in dirs)
 
 
+def _llama_vulkan(binary: str, globber: Callable[[str], list[str]] | None = None) -> bool:
+    """ggml's Vulkan backend is installed for this llama-bench."""
+    import glob
+
+    globber = globber or glob.glob
+    here = Path(binary).resolve().parent
+    patterns = [*_GGML_VULKAN_GLOBS, f"{here}/libggml-vulkan*.so*", f"{here.parent}/lib/libggml-vulkan*.so*"]
+    return any(globber(p) for p in patterns)
+
+
 def find_tools(
     which: Callable[[str], str | None] = shutil.which,
     llama_model: str = "",
     headless: Callable[[str], bool] = _vkmark_headless,
+    llama_gpu: Callable[[str], bool] = _llama_vulkan,
 ) -> dict[str, LoadTool]:
     """Every usable load tool, keyed by name, in preference order."""
     found: dict[str, LoadTool] = {}
     vk = which(VKMARK)
     if vk:
         # Mailbox renders flat out without waiting for vsync and, unlike immediate,
-        # is offered by every driver tried (RADV headless lacks immediate).
-        argv = [vk, "--present-mode", "mailbox", "--run-forever"]
+        # is offered by every driver tried (RADV headless lacks immediate). Phong
+        # shading and the edge filter at 4K keep the iGPU fully busy at full power.
+        argv = [vk, "--present-mode", "mailbox", "--run-forever", "--size", "3840x2160"]
+        argv += ["-b", "shading:shading=phong:duration=30", "-b", "effect2d:kernel=edge:duration=30"]
         if headless(vk):
             argv += ["--winsys", "headless"]
         found[VKMARK] = LoadTool(VKMARK, vk, tuple(argv))
     for name in _GLMARK2_NAMES:
         gl = which(name)
         if gl:
-            found[GLMARK2] = LoadTool(GLMARK2, gl, (gl, "--off-screen", "--run-forever"))
+            found[GLMARK2] = LoadTool(GLMARK2, gl, (gl, "--off-screen", "--size", "3840x2160", "--run-forever"))
             break
     llama = which(LLAMA)
-    if llama and llama_model and Path(llama_model).is_file():
+    if llama and llama_model and Path(llama_model).is_file() and llama_gpu(llama):
+        # -ngl 99 offloads every layer to the GPU backend ggml loads at start.
         found[LLAMA] = LoadTool(LLAMA, llama, (llama, "-m", llama_model, "-ngl", "99", "-p", "512", "-n", "128"))
     return found
+
+
+def tool_problems(
+    which: Callable[[str], str | None] = shutil.which,
+    llama_model: str = "",
+    llama_gpu: Callable[[str], bool] = _llama_vulkan,
+) -> dict[str, str]:
+    """Why each load choice cannot run: '' when it can, else NOT_INSTALLED,
+    NEEDS_VULKAN or NEEDS_MODEL (auto: '' when any tool can run)."""
+    out = {
+        VKMARK: "" if which(VKMARK) else NOT_INSTALLED,
+        GLMARK2: "" if any(which(n) for n in _GLMARK2_NAMES) else NOT_INSTALLED,
+    }
+    llama = which(LLAMA)
+    if not llama:
+        out[LLAMA] = NOT_INSTALLED
+    elif not llama_gpu(llama):
+        out[LLAMA] = NEEDS_VULKAN
+    elif not (llama_model and Path(llama_model).is_file()):
+        out[LLAMA] = NEEDS_MODEL
+    else:
+        out[LLAMA] = ""
+    out[AUTO] = "" if not all(out[k] for k in (VKMARK, GLMARK2, LLAMA)) else NOT_INSTALLED
+    return out
 
 
 def pick_tool(choice: str, tools: dict[str, LoadTool]) -> LoadTool | None:
@@ -115,7 +173,12 @@ def doctor_lines(which: Callable[[str], str | None] = shutil.which) -> list[str]
     gl = next((p for p in (which(n) for n in _GLMARK2_NAMES) if p), None)
     lines.append(f"  {GLMARK2:<12} {gl or 'missing'}")
     llama = which(LLAMA)
-    lines.append(f"  {LLAMA:<12} {(llama + ' (needs a model file)') if llama else 'missing (optional AI-like load)'}")
+    if llama:
+        lines.append(
+            f"  {LLAMA:<12} {llama} ({NEEDS_MODEL}" + ("" if _llama_vulkan(llama) else f", {NEEDS_VULKAN}") + ")"
+        )
+    else:
+        lines.append(f"  {LLAMA:<12} missing (optional AI-like load)")
     if not (vk or gl or llama):
         lines.append("  no GPU load tool found: iGPU tuning is disabled (install vkmark or glmark2)")
     return lines

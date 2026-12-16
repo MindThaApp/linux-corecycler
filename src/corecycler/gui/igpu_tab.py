@@ -15,13 +15,14 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -37,7 +38,11 @@ from PySide6.QtWidgets import (
 
 from corecycler import service as svc
 from corecycler.engine.backends import gpu_load as gl
+from corecycler.engine.backends import llama_model
+from corecycler.gui import tuner_tab as tt
 from corecycler.gui.style import button_qss, font_mono, theme
+from corecycler.gui.widgets import limit_hint
+from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
 from corecycler.tuner import igpu_tuner as igt
 
 if TYPE_CHECKING:
@@ -57,6 +62,21 @@ CAUTION_TEXT = (
     "(Auto-Tuner tab) is recommended: a crash is then counted and the search backs off on its own."
 )
 STOP_WAIT_MS = 15_000
+
+_LOAD_LABELS = (
+    (gl.AUTO, "Automatic (vkmark, else glmark2)"),
+    (gl.VKMARK, "vkmark (Vulkan)"),
+    (gl.GLMARK2, "glmark2 (OpenGL)"),
+    (gl.LLAMA, "llama-bench (AI-like load)"),
+)
+_PROBLEM_TIPS = {
+    gl.NOT_INSTALLED: "Not installed. Install adds it from your distribution's packages (asks first).",
+    gl.NEEDS_VULKAN: (
+        "llama-bench is installed without ggml's Vulkan backend, so it would run on the CPU.\n"
+        "Install adds the Vulkan backend (asks first)."
+    ),
+    gl.NEEDS_MODEL: "Needs a GGUF model file: Browse for one, or Download model.",
+}
 
 
 class CautionDialog(QDialog):
@@ -157,17 +177,13 @@ class IgpuTab(QWidget):
         )
         self.temp_spin = _dspin(50, 105, 95, " °C", "A test stops and the session pauses at this GPU temperature.")
         self.load_combo = QComboBox()
-        for key, label in (
-            (gl.AUTO, "Automatic (vkmark, else glmark2)"),
-            (gl.VKMARK, "vkmark (Vulkan)"),
-            (gl.GLMARK2, "glmark2 (OpenGL)"),
-            (gl.LLAMA, "llama-bench (AI-like load)"),
-        ):
+        for key, label in _LOAD_LABELS:
             self.load_combo.addItem(label, key)
-        self.load_combo.setToolTip("The GPU load each test runs. Tools are used as installed; nothing is downloaded.")
+        self.load_combo.setToolTip("The GPU load each test runs. Tools are used as installed.")
         self.model_edit = QLineEdit()
         self.model_edit.setPlaceholderText("model file for llama-bench")
         self.model_edit.setToolTip("A GGUF model file; only used by the llama-bench load.")
+        self.model_edit.editingFinished.connect(self._refresh_load_choices)
         for label, w in (
             ("Start", self.start_spin),
             ("Step", self.step_spin),
@@ -177,10 +193,13 @@ class IgpuTab(QWidget):
             ("Confirm", self.confirm_spin),
             ("Temperature limit", self.temp_spin),
             ("Load", self._load_row()),
-            ("llama-bench model", self.model_edit),
+            ("llama-bench model", self._model_row()),
         ):
             form.addRow(label, w)
-        root.addWidget(box)
+        boxes = QHBoxLayout()
+        boxes.addWidget(box, 3)
+        boxes.addWidget(self._build_session_box(), 2)
+        root.addLayout(boxes)
 
         row = QHBoxLayout()
         self.start_btn = _button("Start", "Start a new iGPU search (asks first).", row)
@@ -255,7 +274,112 @@ class IgpuTab(QWidget):
 
     # --- state ---
 
+    def _build_session_box(self) -> QGroupBox:
+        """Session clock and limits, as in the Auto-Tuner: a box you have not
+        changed shows the value in force now, and that value is kept."""
+        box = QGroupBox("Session clock and limits")
+        box.setToolTip(
+            "Set when the session starts and kept for all of it; the iGPU clock from before\n"
+            "goes back when a run ends, pauses or stops, and after a crash on the next run."
+        )
+        form = QFormLayout(box)
+        self._filling_session = False
+        self.session_profile_combo = tt._PopupRefreshCombo(self._reload_session_profiles)
+        self.session_profile_combo.setToolTip(
+            "Fill the power limits and iGPU clock from a workload profile.\n"
+            "Changing a value by hand switches back to (manual)."
+        )
+        self.session_profile_combo.addItem(tt.MANUAL_LIMITS, None)
+        self.session_profile_combo.activated.connect(self._on_session_profile_chosen)
+        form.addRow("Use profile", self.session_profile_combo)
+        self.session_clock_spin = tt._LeaveSpin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz", 50)
+        self.session_clock_spin.setToolTip(
+            "iGPU maximum clock for the whole session, recorded as the clock the result is proven at.\n"
+            "Automatic/Leave keeps the clock in force at the start."
+        )
+        form.addRow("iGPU max clock", self.session_clock_spin)
+        self.clock_steps_edit = QLineEdit("100")
+        self.clock_steps_edit.setToolTip(
+            "Percentages of the session clock, e.g. 100, 80, 60. Each test's load time is split\n"
+            "across them, so a value is proven at lower clocks too (undervolt failures often\n"
+            "appear there). 100 = the session clock only."
+        )
+        form.addRow("Clock steps (%)", self.clock_steps_edit)
+        power_row = QHBoxLayout()
+        self.session_power_spins: list[tt._LeaveSpin] = []
+        for label, key in (("STAPM", "stapm"), ("Slow", "slow"), ("Fast", "fast")):
+            spin = tt._LeaveSpin(WATTS_MIN, WATTS_MAX, " W", 1)
+            spin.setToolTip(f"{label} power limit for this session (all three or none); needs ZenSMU.")
+            power_row.addWidget(limit_hint.with_hint(spin, key))
+            self.session_power_spins.append(spin)
+        form.addRow("Power", power_row)
+        for spin in (self.session_clock_spin, *self.session_power_spins):
+            spin.valueChanged.connect(self._on_session_value_edited)
+        return box
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        QTimer.singleShot(0, self._refresh_session_current)  # zensmu takes a moment
+
+    def _refresh_session_current(self) -> None:
+        """Fill each session box the user has not changed with the value in force now."""
+        read = tt._read_current_limits()
+        cur, card_max = read if read else (None, None)
+        self._filling_session = True  # not a hand edit: keep the profile choice
+        try:
+            limits = cur.limits if cur and cur.limits else (None, None, None)
+            for spin, watts in zip(self.session_power_spins, limits, strict=True):
+                spin.show_current(watts)
+            cap = cur.igpu_max_mhz if cur else None
+            if cap is not None and card_max is not None and cap >= card_max:
+                # No cap set: filling in the card maximum would turn automatic into a fixed cap.
+                self.session_clock_spin.show_current(None, "Automatic")
+            else:
+                self.session_clock_spin.show_current(cap)
+        finally:
+            self._filling_session = False
+
+    def _reload_session_profiles(self) -> None:
+        from corecycler.profiles import workload as wl
+
+        combo = self.session_profile_combo
+        current = combo.currentData()
+        try:
+            names = [p.name for p in wl.list_profiles()]
+        except OSError as e:
+            log.info("Workload profiles not readable: %s", e)
+            names = []
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(tt.MANUAL_LIMITS, None)
+        for name in names:
+            combo.addItem(name, name)
+        idx = combo.findData(current) if current else 0
+        combo.setCurrentIndex(max(idx, 0))
+        combo.blockSignals(False)
+
+    def _on_session_profile_chosen(self, index: int) -> None:
+        from corecycler.profiles import workload as wl
+
+        name = self.session_profile_combo.itemData(index)
+        prof = wl.get_profile(name) if name else None
+        if prof is None:
+            self.session_profile_combo.setCurrentIndex(0)
+            return
+        self._filling_session = True
+        try:
+            for spin, watts in zip(self.session_power_spins, prof.limits(), strict=True):
+                spin.setValue(int(watts))
+            self.session_clock_spin.setValue(int(prof.igpu_max_mhz or 0))
+        finally:
+            self._filling_session = False
+
+    def _on_session_value_edited(self, *_args) -> None:
+        if not self._filling_session and self.session_profile_combo.currentIndex() != 0:
+            self.session_profile_combo.setCurrentIndex(0)
+
     def config(self) -> igt.IgpuTuneConfig:
+        watts = [sp.value() for sp in self.session_power_spins]
         return igt.IgpuTuneConfig(
             start=self.start_spin.value(),
             step=self.step_spin.value(),
@@ -266,6 +390,9 @@ class IgpuTab(QWidget):
             load=self.load_combo.currentData(),
             llama_model=self.model_edit.text().strip(),
             allow_below_hard_floor=self.allow_below_check.isChecked(),
+            session_igpu_mhz=self.session_clock_spin.value(),
+            clock_steps=tt.parse_clock_steps(self.clock_steps_edit.text()),
+            session_power_w=watts if all(watts) else [],
         )
 
     def _on_allow_below_toggled(self, on: bool) -> None:
@@ -321,7 +448,17 @@ class IgpuTab(QWidget):
             self.live_label.setText("")
         idle = not running
         resumable = st is not None and st.status in igt.RESUMABLE
-        for w in (self.start_spin, self.step_spin, self.floor_spin, self.soak_spin, self.confirm_spin):
+        for w in (
+            self.start_spin,
+            self.step_spin,
+            self.floor_spin,
+            self.soak_spin,
+            self.confirm_spin,
+            self.session_profile_combo,
+            self.session_clock_spin,
+            self.clock_steps_edit,
+            *self.session_power_spins,
+        ):
             w.setEnabled(idle)
         self.start_btn.setEnabled(idle)
         self.pause_btn.setEnabled(running)
@@ -585,42 +722,109 @@ class IgpuTab(QWidget):
     def _append(self, line: str) -> None:
         self.log_view.appendPlainText(line)
 
-    # --- GPU load tool install ---------------------------------------------------
+    # --- GPU load tool: choices, install, llama model ---------------------------------
 
     install_done = Signal(bool, str)
+    download_progress = Signal(int)
+    download_done = Signal(bool, str, str)
 
     def _load_row(self) -> QWidget:
         w = QWidget()
         lay = QHBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.load_combo, 1)
-        self.install_btn = QPushButton("Install vkmark")
-        self.install_btn.setToolTip(
-            "No GPU load tool is installed. Installs vkmark from your distribution's packages (asks first)."
-        )
+        self.install_btn = QPushButton("Install")
+        self.install_btn.setToolTip("Install the selected load tool from your distribution's packages (asks first).")
         self.install_btn.clicked.connect(lambda: self._install_gpu_tool())
         lay.addWidget(self.install_btn)
         self._install_run = _run_install
+        self._tool_problems = lambda model: gl.tool_problems(llama_model=model)
         self.install_done.connect(self._on_install_done)
-        self._refresh_install_btn()
+        self.load_combo.currentIndexChanged.connect(lambda _i: self._refresh_install_btn())
         return w
 
+    def _model_row(self) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.model_edit, 1)
+        self.browse_btn = QPushButton("Browse…")
+        self.browse_btn.setToolTip("Choose a GGUF model file for llama-bench.")
+        self.browse_btn.clicked.connect(self.browse_model)
+        lay.addWidget(self.browse_btn)
+        self.download_btn = QPushButton("Download model")
+        self.download_btn.setToolTip(
+            f"Download {llama_model.TITLE} ({llama_model.SIZE / 1e9:.1f} GB) from Hugging Face to\n"
+            "the models folder in your home folder (asks first). An existing file is never replaced."
+        )
+        self.download_btn.clicked.connect(lambda: self.download_model())
+        lay.addWidget(self.download_btn)
+        self._pick_file = self._pick_file_dialog
+        self._download = llama_model.download
+        self.download_progress.connect(self._on_download_progress)
+        self.download_done.connect(self._on_download_done)
+        self._refresh_load_choices()
+        return w
+
+    def _problems_now(self) -> dict[str, str]:
+        try:
+            return self._tool_problems(self.model_edit.text().strip())
+        except Exception as e:  # an unreadable folder must not break the tab
+            log.info("GPU load tools not checked: %s", e)
+            return {}
+
+    def _refresh_load_choices(self) -> None:
+        """Mark each load choice that cannot run, with the reason in its tooltip."""
+        problems = self._problems_now()
+        for i, (key, label) in enumerate(_LOAD_LABELS):
+            why = problems.get(key, "")
+            if key == gl.AUTO and why:
+                text, tip = f"{label} (no tool installed)", "No GPU load tool is installed. Install adds vkmark."
+            elif why:
+                pkgs = " ".join(gl.INSTALL_PACKAGES.get(key, ()))
+                text = f"{label} ({why})"
+                tip = _PROBLEM_TIPS.get(why, why) + (f"\nPackages: {pkgs}" if why != gl.NEEDS_MODEL else "")
+            else:
+                text, tip = label, "Installed and ready."
+            self.load_combo.setItemText(i, text)
+            self.load_combo.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
+        self._problems_cache = problems
+        self._refresh_install_btn()
+
+    def _install_key(self) -> str | None:
+        """The tool Install would add for the selected choice, or None."""
+        problems = getattr(self, "_problems_cache", None)
+        if problems is None:
+            problems = self._problems_now()
+        key = self.load_combo.currentData()
+        if key == gl.AUTO:
+            return gl.VKMARK if problems.get(gl.AUTO) else None
+        return key if problems.get(key) in (gl.NOT_INSTALLED, gl.NEEDS_VULKAN) else None
+
     def _refresh_install_btn(self) -> None:
-        tools = gl.find_tools()
-        self.install_btn.setVisible(not any(k in tools for k in (gl.VKMARK, gl.GLMARK2)))
+        key = self._install_key()
+        self.install_btn.setVisible(key is not None)
+        if key is not None:
+            pkgs = " ".join(gl.INSTALL_PACKAGES[key])
+            tip = f"Install {key} for this load from your distribution's packages ({pkgs}); asks first."
+            self.install_btn.setToolTip(tip)
+            self.install_btn.setAccessibleDescription(tip)
 
     def _install_gpu_tool(self, wait: bool = False) -> None:
+        key = self._install_key() or gl.VKMARK
+        pkgs = list(gl.INSTALL_PACKAGES[key])
         apt = shutil.which("apt-get")
         if not apt:
             QMessageBox.information(
-                self, "Install vkmark", "Install vkmark (or glmark2) with your distribution's package manager."
+                self, f"Install {key}", f"Install {key} ({' '.join(pkgs)}) with your distribution's package manager."
             )
             return
-        argv = [apt, "install", "-y", "vkmark"]
+        argv = [apt, "install", "-y", *pkgs]
         if os.geteuid() != 0:
             argv = ["pkexec", *argv]
-        if not self._ask("Install vkmark", "Download and install vkmark from your distribution's packages?"):
+        if not self._ask(f"Install {key}", f"Download and install {' '.join(pkgs)} from your distribution's packages?"):
             return
+        self._installing = key
         self.install_btn.setEnabled(False)
         self.install_btn.setText("Installing…")
 
@@ -634,13 +838,86 @@ class IgpuTab(QWidget):
             threading.Thread(target=work, daemon=True).start()
 
     def _on_install_done(self, ok: bool, msg: str) -> None:
+        key = getattr(self, "_installing", "the load tool")
         self.install_btn.setEnabled(True)
-        self.install_btn.setText("Install vkmark")
-        self._refresh_install_btn()
+        self.install_btn.setText("Install")
+        self._refresh_load_choices()
         if ok:
-            self._append("vkmark installed.")
+            self._append(f"{key} installed.")
         else:
-            QMessageBox.warning(self, "Install vkmark", f"Install failed:\n\n{msg}")
+            QMessageBox.warning(self, f"Install {key}", f"Install failed:\n\n{msg}")
+
+    def _pick_file_dialog(self) -> str:
+        start = self.model_edit.text().strip() or str(llama_model.model_dir())
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a GGUF model", start, "GGUF models (*.gguf)")
+        return path
+
+    def browse_model(self) -> None:
+        path = self._pick_file()
+        if path:
+            self.model_edit.setText(path)
+            self._refresh_load_choices()
+
+    def download_model(self, wait: bool = False) -> None:
+        dest = llama_model.default_path()
+        if llama_model.is_valid(dest):
+            self._use_model(dest, f"Using the model already in {dest}")
+            return
+        if dest.exists():
+            QMessageBox.warning(
+                self,
+                "Download model",
+                f"{dest} exists but is not the expected model, so it was left as it is. Choose a model with Browse.",
+            )
+            return
+        size = llama_model.SIZE
+        if not self._ask(
+            "Download model",
+            f"Download {llama_model.NAME} ({llama_model.TITLE}, {size / 1e9:.2f} GB, {size:,} bytes)\n"
+            f"from Hugging Face:\n{llama_model.URL}\n\nto {dest}?",
+        ):
+            return
+        self.download_btn.setEnabled(False)
+        self.download_btn.setText("Downloading 0%")
+        self._append(f"Downloading {llama_model.NAME} to {dest}")
+        last = {"pct": -1}
+
+        def progress(got: int, total: int) -> None:
+            pct = int(got * 100 / total) if total else 0
+            if pct != last["pct"]:
+                last["pct"] = pct
+                self.download_progress.emit(pct)
+
+        def work() -> None:
+            try:
+                ok, msg = self._download(dest, progress=progress)
+            except Exception as e:  # the button must come back whatever happens
+                ok, msg = False, str(e)
+            self.download_done.emit(ok, msg, str(dest))
+
+        if wait:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
+    def _on_download_progress(self, pct: int) -> None:
+        self.download_btn.setText(f"Downloading {pct}%")
+
+    def _on_download_done(self, ok: bool, msg: str, dest: str) -> None:
+        self.download_btn.setEnabled(True)
+        self.download_btn.setText("Download model")
+        if ok:
+            from pathlib import Path
+
+            self._use_model(Path(dest), msg)
+        else:
+            self._append(msg)
+            QMessageBox.warning(self, "Download model", msg)
+
+    def _use_model(self, path, line: str) -> None:
+        self.model_edit.setText(str(path))
+        self._append(line)
+        self._refresh_load_choices()
 
     def _ask_box(self, title: str, text: str) -> bool:
         reply = QMessageBox.question(

@@ -326,15 +326,31 @@ def test_find_tools_order_and_flags(tmp_path):
     model = tmp_path / "m.gguf"
     model.write_text("x")
     have = {"vkmark": "/usr/bin/vkmark", "glmark2-wayland": "/usr/bin/glmark2-wayland", "llama-bench": "/b/llama-bench"}
-    tools = gl.find_tools(have.get, llama_model=str(model), headless=lambda _b: True)
+    tools = gl.find_tools(have.get, llama_model=str(model), headless=lambda _b: True, llama_gpu=lambda _b: True)
     assert list(tools) == [gl.VKMARK, gl.GLMARK2, gl.LLAMA]
-    assert tools[gl.VKMARK].argv[1:] == ("--present-mode", "mailbox", "--run-forever", "--winsys", "headless")
-    assert "--off-screen" in tools[gl.GLMARK2].argv
+    assert tools[gl.VKMARK].argv[1:] == (
+        "--present-mode",
+        "mailbox",
+        "--run-forever",
+        "--size",
+        "3840x2160",
+        "-b",
+        "shading:shading=phong:duration=30",
+        "-b",
+        "effect2d:kernel=edge:duration=30",
+        "--winsys",
+        "headless",
+    )
+    assert tools[gl.GLMARK2].argv[1:] == ("--off-screen", "--size", "3840x2160", "--run-forever")
+    assert tools[gl.LLAMA].argv[1:] == ("-m", str(model), "-ngl", "99", "-p", "512", "-n", "128")
+    # without ggml's Vulkan backend llama-bench would run on the CPU: not offered
+    assert gl.LLAMA not in gl.find_tools(have.get, llama_model=str(model), llama_gpu=lambda _b: False)
     assert gl.pick_tool(gl.AUTO, tools).key == gl.VKMARK
     # llama-bench needs a model file; nothing found disables the mode
     assert gl.LLAMA not in gl.find_tools(have.get, llama_model="", headless=lambda _b: False)
     assert gl.pick_tool(gl.AUTO, gl.find_tools(lambda _n: None)) is None
     lines = gl.doctor_lines(lambda _n: None)
+    assert "--winsys" not in gl.find_tools(have.get, headless=lambda _b: False)[gl.VKMARK].argv
     assert any("disabled" in line for line in lines)
 
 
@@ -578,6 +594,41 @@ def test_automatic_session_resets_a_cap_set_since_and_puts_it_back(tmp_path):
     assert hw.cap_writes == [None, 2000] and hw.cap == 2000
     st = igt.load_state(hw.path)
     assert st.clock_before is None and st.proven_igpu_mhz == 2900
+
+
+def test_tool_problems_name_what_each_load_needs(tmp_path):
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"GGUF")
+    none = gl.tool_problems(lambda _n: None)
+    assert none == {
+        gl.VKMARK: gl.NOT_INSTALLED,
+        gl.GLMARK2: gl.NOT_INSTALLED,
+        gl.LLAMA: gl.NOT_INSTALLED,
+        gl.AUTO: gl.NOT_INSTALLED,
+    }
+    llama = {"llama-bench": "/usr/bin/llama-bench"}.get
+    assert gl.tool_problems(llama, llama_gpu=lambda _b: False)[gl.LLAMA] == gl.NEEDS_VULKAN
+    assert gl.tool_problems(llama, llama_gpu=lambda _b: True)[gl.LLAMA] == gl.NEEDS_MODEL
+    ok = gl.tool_problems(llama, llama_model=str(model), llama_gpu=lambda _b: True)
+    assert ok[gl.LLAMA] == "" and ok[gl.AUTO] == ""
+    assert gl.tool_problems({"glmark2": "/usr/bin/glmark2"}.get)[gl.GLMARK2] == ""
+
+
+def test_llama_vulkan_backend_found_in_package_or_beside_the_binary(tmp_path):
+    import glob
+
+    seen = []
+
+    def globber(pattern):
+        seen.append(pattern)
+        return ["x"] if pattern.startswith("/usr/lib/*/ggml/*/") else []
+
+    assert gl._llama_vulkan("/usr/bin/llama-bench", globber)
+    beside = tmp_path / "bin"
+    beside.mkdir()
+    (beside / "libggml-vulkan.so").write_text("")
+    assert gl._llama_vulkan(str(beside / "llama-bench"), lambda p: [] if p.startswith("/usr") else glob.glob(p))
+    assert not gl._llama_vulkan("/opt/x/llama-bench", lambda _p: [])
 
 
 # --- session clock, clock steps, power limits ---------------------------------------------------

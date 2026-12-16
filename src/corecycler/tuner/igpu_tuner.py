@@ -365,11 +365,11 @@ def preflight(config: IgpuTuneConfig, zen=None, which=None, source_picker=None) 
         problems.append("zensmu reports no iGPU Curve Optimizer support on this machine")
     tools = gl.find_tools(which or shutil.which, llama_model=config.llama_model)
     if gl.pick_tool(config.load, tools) is None:
-        problems.append(
-            "no GPU load tool found (install vkmark or glmark2)"
-            if config.load == gl.AUTO
-            else f"the load {config.load!r} is not available"
-        )
+        if config.load == gl.AUTO:
+            problems.append("no GPU load tool found (install vkmark or glmark2)")
+        else:
+            why = gl.tool_problems(which or shutil.which, llama_model=config.llama_model).get(config.load)
+            problems.append(f"the load {config.load!r} is not available" + (f" ({why})" if why else ""))
     if (source_picker or gm.pick_source)() is None:
         problems.append("the kernel log cannot be read, so GPU failures could not be seen (run as root)")
     return problems

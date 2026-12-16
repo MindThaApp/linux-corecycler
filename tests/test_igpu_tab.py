@@ -30,6 +30,8 @@ def _home(tmp_path, monkeypatch):
 
     monkeypatch.setattr(paths, "user_home", lambda: tmp_path / "home")
     monkeypatch.setattr(igt, "LOAD_EXIT_GRACE_S", 0.0)
+    monkeypatch.setattr(igt, "_read_cap", lambda: None)  # never the real sysfs
+    monkeypatch.setattr(it.tt, "_read_current_limits", lambda: None)
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a[2]))
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
     warnings.clear()
@@ -74,6 +76,8 @@ def _tab(zen=None, *, confirm=True, problems=(), answers=True, service=False):
             "scan": lambda _s: None,
             "boot_id": lambda: "b",
             "read_cap": lambda: None,
+            "set_cap": lambda mhz: (True, "ok"),
+            "reset_cap": lambda: (True, "ok"),
             "card_max": lambda: 2900,
         },
     )
@@ -281,29 +285,236 @@ def test_caution_text_names_no_single_machine():
     assert "this machine" not in it._IGPU_WARNING
 
 
-class TestInstallGpuTool:
-    def test_button_shows_only_without_a_tool(self, monkeypatch):
-        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {})
+def _problems(**over):
+    out = {gl.AUTO: "", gl.VKMARK: "", gl.GLMARK2: gl.NOT_INSTALLED, gl.LLAMA: gl.NOT_INSTALLED}
+    out.update(over)
+    return out
+
+
+def _select(tab, key):
+    tab.load_combo.setCurrentIndex(tab.load_combo.findData(key))
+
+
+class TestLoadChoices:
+    def test_each_choice_that_cannot_run_is_marked_with_its_reason(self):
         tab, _, _ = _tab()
-        tab._refresh_install_btn()
-        assert not tab.install_btn.isHidden()
-        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {"vkmark": object()})
-        tab._refresh_install_btn()
+        tab._tool_problems = lambda _m: _problems(**{gl.LLAMA: gl.NEEDS_MODEL})
+        tab._refresh_load_choices()
+        combo = tab.load_combo
+        texts = [combo.itemText(i) for i in range(combo.count())]
+        assert texts[1] == "vkmark (Vulkan)"
+        assert texts[2] == "glmark2 (OpenGL) (not installed)"
+        assert texts[3] == "llama-bench (AI-like load) (needs a model file)"
+        tip = combo.itemData(2, it.Qt.ItemDataRole.ToolTipRole)
+        assert "Not installed" in tip and "glmark2-x11" in tip
+        assert "Browse" in combo.itemData(3, it.Qt.ItemDataRole.ToolTipRole)
+
+    def test_nothing_installed_marks_automatic_and_offers_vkmark(self):
+        tab, _, _ = _tab()
+        tab._tool_problems = lambda _m: _problems(**{gl.AUTO: gl.NOT_INSTALLED, gl.VKMARK: gl.NOT_INSTALLED})
+        tab._refresh_load_choices()
+        assert "no tool installed" in tab.load_combo.itemText(0)
+        assert not tab.install_btn.isHidden() and "vkmark" in tab.install_btn.toolTip()
+
+    def test_install_shows_only_while_the_selected_tool_is_missing(self):
+        tab, _, _ = _tab()
+        tab._tool_problems = lambda _m: _problems(**{gl.LLAMA: gl.NEEDS_VULKAN})
+        tab._refresh_load_choices()
+        assert tab.install_btn.isHidden()  # automatic: vkmark is there
+        _select(tab, gl.GLMARK2)
+        assert not tab.install_btn.isHidden() and "glmark2-x11" in tab.install_btn.toolTip()
+        _select(tab, gl.LLAMA)
+        assert not tab.install_btn.isHidden() and "libggml0-backend-vulkan" in tab.install_btn.toolTip()
+        _select(tab, gl.VKMARK)
         assert tab.install_btn.isHidden()
 
-    def test_install_asks_then_runs_apt_for_vkmark(self, monkeypatch):
-        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {})
-        monkeypatch.setattr(it.shutil, "which", lambda n: "/usr/bin/apt-get" if n == "apt-get" else None)
-        calls = []
+    def test_a_missing_model_is_not_an_install(self):
         tab, _, _ = _tab()
-        tab._install_run = lambda argv: (calls.append(argv), (True, ""))[1]
-        tab._install_gpu_tool(wait=True)
-        assert calls and calls[0][-1] == "vkmark" and "install" in calls[0]
+        tab._tool_problems = lambda _m: _problems(**{gl.LLAMA: gl.NEEDS_MODEL})
+        tab._refresh_load_choices()
+        _select(tab, gl.LLAMA)
+        assert tab.install_btn.isHidden()
 
-    def test_install_declined_runs_nothing(self, monkeypatch):
-        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {})
+    @pytest.mark.parametrize(
+        ("key", "packages"),
+        [
+            (gl.VKMARK, ["vkmark"]),
+            (gl.GLMARK2, ["glmark2-x11"]),
+            (gl.LLAMA, ["llama.cpp-tools", "libggml0-backend-vulkan"]),
+        ],
+    )
+    def test_install_asks_then_runs_apt_for_the_selected_tool(self, monkeypatch, key, packages):
+        monkeypatch.setattr(it.shutil, "which", lambda n: "/usr/bin/apt-get" if n == "apt-get" else None)
+        calls, state = [], {"installed": False}
+        tab, _, _ = _tab()
+        tab._tool_problems = lambda _m: (
+            _problems(**{key: ""}) if state["installed"] else _problems(**{key: gl.NOT_INSTALLED})
+        )
+        tab._refresh_load_choices()
+        _select(tab, key)
+
+        def run(argv):
+            calls.append(argv)
+            state["installed"] = True
+            return True, ""
+
+        tab._install_run = run
+        tab._install_gpu_tool(wait=True)
+        QApplication.processEvents()
+        assert calls and calls[0][-len(packages) :] == packages and "install" in calls[0]
+        assert tab.install_btn.isHidden()  # refreshed after the install
+        assert "(not installed)" not in tab.load_combo.currentText()
+
+    def test_install_declined_runs_nothing(self):
         calls = []
         tab, _, _ = _tab(answers=False)
+        tab._tool_problems = lambda _m: _problems(**{gl.VKMARK: gl.NOT_INSTALLED, gl.AUTO: gl.NOT_INSTALLED})
+        tab._refresh_load_choices()
         tab._install_run = lambda argv: (calls.append(argv), (True, ""))[1]
         tab._install_gpu_tool(wait=True)
         assert calls == []
+
+    def test_real_tool_check_uses_find_tools_rules(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(it.gl, "tool_problems", lambda **kw: seen.append(kw) or _problems())
+        tab, _, _ = _tab()
+        tab.model_edit.setText("/m/x.gguf")
+        tab._refresh_load_choices()
+        assert seen[-1] == {"llama_model": "/m/x.gguf"}
+
+
+class TestLlamaModel:
+    def test_browse_fills_the_model_path(self):
+        tab, _, _ = _tab()
+        tab._pick_file = lambda: "/models/a.gguf"
+        tab.browse_model()
+        assert tab.model_edit.text() == "/models/a.gguf"
+        tab._pick_file = lambda: ""  # cancelled
+        tab.browse_model()
+        assert tab.model_edit.text() == "/models/a.gguf"
+
+    def test_download_asks_naming_file_source_and_size_then_fills_the_path(self, tmp_path):
+        from corecycler.engine.backends import llama_model as lm
+
+        asked, got = [], []
+        tab, _, _ = _tab()
+        tab._ask = lambda title, text: asked.append(text) or True
+
+        def fake(dest, progress=None):
+            got.append(dest)
+            progress(lm.SIZE // 2, lm.SIZE)
+            return True, f"Downloaded {dest}"
+
+        tab._download = fake
+        tab.download_model(wait=True)
+        QApplication.processEvents()
+        dest = tmp_path / "home" / "models" / lm.NAME
+        assert got == [dest]
+        assert lm.NAME in asked[0] and "huggingface.co" in asked[0] and "1,117,320,736 bytes" in asked[0]
+        assert tab.model_edit.text() == str(dest)
+        assert tab.download_btn.text() == "Download model" and tab.download_btn.isEnabled()
+
+    def test_download_declined_fetches_nothing(self):
+        got = []
+        tab, _, _ = _tab(answers=False)
+        tab._download = lambda dest, progress=None: got.append(dest) or (True, "")
+        tab.download_model(wait=True)
+        assert got == [] and tab.model_edit.text() == ""
+
+    def test_an_existing_valid_model_is_selected_without_a_download(self, tmp_path, monkeypatch):
+        from corecycler.engine.backends import llama_model as lm
+
+        dest = tmp_path / "home" / "models" / lm.NAME
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"GGUF" + b"\0" * 12)
+        monkeypatch.setattr(lm, "SIZE", 16)
+        got = []
+        tab, _, _ = _tab()
+        tab._download = lambda dest, progress=None: got.append(dest) or (True, "")
+        tab.download_model(wait=True)
+        assert got == [] and tab.model_edit.text() == str(dest)
+
+    def test_a_failed_download_says_so_and_keeps_the_path(self):
+        tab, _, _ = _tab()
+        tab._download = lambda dest, progress=None: (False, "Download failed: timed out")
+        tab.download_model(wait=True)
+        QApplication.processEvents()
+        assert tab.model_edit.text() == "" and any("timed out" in w for w in warnings)
+        assert tab.download_btn.isEnabled()
+
+
+class TestSessionBox:
+    def _state(self, cap=2400, card=2900, limits=(40, 45, 50)):
+        from corecycler.profiles.workload import CurrentState
+
+        return CurrentState(fmax_mhz=5100.0, igpu_max_mhz=cap, limits=limits), card
+
+    def test_boxes_fill_in_the_values_in_force(self, monkeypatch):
+        tab, _, _ = _tab()
+        monkeypatch.setattr(it.tt, "_read_current_limits", lambda: self._state())
+        tab._refresh_session_current()
+        assert tab.session_clock_spin.value() == 2400
+        assert [s.value() for s in tab.session_power_spins] == [40, 45, 50]
+
+    def test_automatic_clock_is_not_turned_into_a_cap(self, monkeypatch):
+        tab, _, _ = _tab()
+        monkeypatch.setattr(it.tt, "_read_current_limits", lambda: self._state(cap=2900))
+        tab._refresh_session_current()
+        assert tab.session_clock_spin.value() == 0 and tab.session_clock_spin.specialValueText() == "Automatic"
+        assert tab.config().session_igpu_mhz == 0
+
+    def test_a_changed_box_is_kept_by_a_refresh(self, monkeypatch):
+        tab, _, _ = _tab()
+        monkeypatch.setattr(it.tt, "_read_current_limits", lambda: self._state())
+        tab._refresh_session_current()
+        tab.session_clock_spin.setValue(1800)
+        tab._refresh_session_current()
+        assert tab.session_clock_spin.value() == 1800
+
+    def test_profile_fills_power_and_clock_and_an_edit_goes_back_to_manual(self):
+        from corecycler.profiles import workload as wl
+
+        tab, _, _ = _tab()
+        combo = tab.session_profile_combo
+        tab._reload_session_profiles()
+        idx = combo.findText("Quiet")
+        assert idx > 0
+        quiet = wl.get_profile("Quiet")
+        combo.setCurrentIndex(idx)
+        combo.activated.emit(idx)
+        assert [s.value() for s in tab.session_power_spins] == list(quiet.limits())
+        assert tab.session_clock_spin.value() == (quiet.igpu_max_mhz or 0)
+        tab.session_power_spins[0].setValue(33)
+        assert combo.currentIndex() == 0
+
+    def test_config_carries_the_session_options(self):
+        tab, _, _ = _tab()
+        tab.session_clock_spin.setValue(1800)
+        tab.clock_steps_edit.setText("100, 80 60")
+        for spin, w in zip(tab.session_power_spins, (40, 45, 50), strict=True):
+            spin.setValue(w)
+        cfg = tab.config()
+        assert (cfg.session_igpu_mhz, cfg.clock_steps, cfg.session_power_w) == (1800, [100, 80, 60], [40, 45, 50])
+        assert cfg.validate() == []
+        tab.clock_steps_edit.setText("100, fast")
+        assert tab.config().validate()
+        tab.session_power_spins[2].setValue(0)
+        tab.clock_steps_edit.setText("100")
+        assert tab.config().session_power_w == []  # all three or none
+
+    def test_default_session_options_are_todays_behaviour(self):
+        tab, _, _ = _tab()
+        cfg = tab.config()
+        assert (cfg.session_igpu_mhz, cfg.clock_steps, cfg.session_power_w) == (0, [100], [])
+
+    def test_service_start_carries_the_session_options(self, monkeypatch):
+        from corecycler import service_install
+
+        monkeypatch.setattr(service_install.TunerService, "start", lambda self, spec=None: (True, ""))
+        monkeypatch.setattr(service_install, "current_spec", lambda: None)
+        tab, _, _ = _tab(service=True)
+        tab.session_clock_spin.setValue(1800)
+        tab.clock_steps_edit.setText("100, 70")
+        tab.start()
+        cfg = igt.IgpuTuneConfig.from_json(svc.take_request()["config"])
+        assert cfg.session_igpu_mhz == 1800 and cfg.clock_steps == [100, 70]
