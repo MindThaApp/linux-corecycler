@@ -495,8 +495,12 @@ def merge_live(data: dict, per_core: dict[int, int] | None, fast_w: float | None
         else:
             co["per_core"] = {str(k): int(v) for k, v in sorted(per_core.items())}
     apu = data.get("apu")
-    if fast_w is not None and isinstance(apu, dict) and "fast_w" not in apu:
-        apu["fast_w"] = round(fast_w)
+    pbo = data.get("pbo") if isinstance(data.get("pbo"), dict) else {}
+    # On an APU, PPT is the Fast limit (one SMU command) and zensmu requires
+    # pbo.ppt_w and apu.fast_w to agree, so PPT wins over the telemetry value.
+    fast = pbo.get("ppt_w", fast_w)
+    if fast is not None and isinstance(apu, dict) and "fast_w" not in apu:
+        apu["fast_w"] = round(fast)
 
 
 def _toml_val(v: object) -> str:

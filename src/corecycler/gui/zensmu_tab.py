@@ -706,7 +706,14 @@ class ZenSmuTab(QWidget):
         note = ""
         want = self._boot.mhz
         drifted = st.level != "manual" or st.od_max != want
-        if heal and self._boot.enabled and want is not None and not self._drift_off and drifted:
+        if (
+            heal
+            and self._boot.enabled
+            and self._boot.check_minutes
+            and want is not None
+            and not self._drift_off
+            and drifted
+        ):
             was = st.od_max
             done, msg = self._igpu_clock.set_max(want)
             log.warning("iGPU clock drifted (mode %s, %s MHz): %s", st.level, was, msg)

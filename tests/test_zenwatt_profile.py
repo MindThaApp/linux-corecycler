@@ -76,7 +76,7 @@ def test_save_writes_toml_with_fast_and_all_core_and_sidecar(tmp_path):
         )
     assert ok and path.name == "full.toml"
     data = tomllib.loads(path.read_text())
-    assert data["apu"]["fast_w"] == 152
+    assert data["apu"]["fast_w"] == data["pbo"]["ppt_w"] == 154  # zensmu: they must agree on an APU
     assert data["curve_optimizer"]["all"] == -20 and "per_core" not in data["curve_optimizer"]
     assert zenwatt_profile.load_sidecar(path) == (Extras(3550, 2600), None)
 
@@ -91,6 +91,12 @@ def test_save_never_overwrites_either_file(tmp_path):
     assert (tmp_path / "p (3).zenwatt.json").exists()
     assert (tmp_path / "p.toml").read_text() == "keep toml"
     assert (tmp_path / "p (2).zenwatt.json").read_text() == "keep stray sidecar"
+
+
+def test_merge_live_uses_telemetry_fast_without_ppt():
+    data = {"apu": {"stapm_w": 60}}
+    merge_live(data, None, 151.6)
+    assert data["apu"]["fast_w"] == 152
 
 
 def test_merge_live_keeps_per_core_when_values_differ_and_never_replaces_fast():
