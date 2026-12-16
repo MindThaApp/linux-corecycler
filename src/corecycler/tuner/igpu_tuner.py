@@ -70,15 +70,47 @@ class IgpuTuneConfig:
     load: str = gl.AUTO
     llama_model: str = ""
     allow_below_hard_floor: bool = False  # advanced; never offered in the window
+    # iGPU maximum clock for the whole session; 0 keeps the one in force at the start.
+    session_igpu_mhz: int = 0
+    # Each slot's load time is split across these percentages of the session clock.
+    clock_steps: list[int] = field(default_factory=lambda: [100])
+    # STAPM, Slow, Fast watts for the session; empty keeps the limits in force.
+    session_power_w: list[int] = field(default_factory=list)
 
     def validate(self) -> list[str]:
+        from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
+
         errors = []
-        for name in ("start", "step", "floor"):
+        for name in ("start", "step", "floor", "session_igpu_mhz"):
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, int):
                 errors.append(f"{name} must be a whole number")
         if errors:
             return errors
+        if self.session_igpu_mhz and not IGPU_MIN_MHZ <= self.session_igpu_mhz <= IGPU_MAX_MHZ:
+            errors.append(f"the session iGPU clock must be 0 (keep) or {IGPU_MIN_MHZ}-{IGPU_MAX_MHZ} MHz")
+        steps = self.clock_steps
+        if (
+            not isinstance(steps, list)
+            or not steps
+            or not all(isinstance(p, int) and not isinstance(p, bool) and 10 <= p <= 100 for p in steps)
+        ):
+            errors.append("clock steps must be whole percentages 10-100")
+        elif len(steps) > 8:
+            errors.append("clock steps allow at most 8 steps")
+        elif isinstance(self.soak_min, (int, float)) and self.soak_min * 60 / len(steps) < 10:
+            errors.append("the soak is too short for the clock steps (needs 10 s or more per step)")
+        watts = self.session_power_w
+        if not isinstance(watts, list) or (
+            watts
+            and (
+                len(watts) != 3
+                or not all(
+                    isinstance(w, int) and not isinstance(w, bool) and WATTS_MIN <= w <= WATTS_MAX for w in watts
+                )
+            )
+        ):
+            errors.append(f"session power limits must be empty or three whole watts {WATTS_MIN}-{WATTS_MAX}")
         lowest = ABSOLUTE_FLOOR if self.allow_below_hard_floor else HARD_FLOOR
         if not 1 <= self.step <= 5:
             errors.append("step must be 1-5")
@@ -130,7 +162,11 @@ class IgpuState:
     note: str = ""
     resumes: int = 0
     crash_streak: int = 0
-    igpu_cap_mhz: int | None = None  # the clock cap at session start (None = automatic)
+    igpu_cap_mhz: int | None = None  # the session's clock cap (None = automatic)
+    # The cap in force before a run set the session's: {"mhz": int | None, "boot_id": str}.
+    # Written before the clock changes and cleared once it is put back, so a
+    # crash leaves it here for the next run to restore.
+    clock_before: dict | None = None
     result_value: int | None = None
     result_id: str | None = None
     proven_igpu_mhz: int | None = None
@@ -184,21 +220,32 @@ def save_state(state: IgpuState, path: Path | None = None) -> None:
 
 
 def new_session(
-    config: IgpuTuneConfig, path: Path | None = None, read_cap: Callable[[], int | None] | None = None
+    config: IgpuTuneConfig,
+    path: Path | None = None,
+    read_cap: Callable[[], int | None] | None = None,
+    boot: Callable[[], str] | None = None,
 ) -> IgpuState:
-    """A fresh search. An earlier state file is kept under a new name, never replaced."""
+    """A fresh search. An earlier state file is kept under a new name, never replaced.
+
+    The session clock is the chosen one, else the cap in force now (None =
+    automatic). A clock an earlier session left to restore in this boot is
+    carried over, so the new session's end still puts the user's own back."""
     errors = config.validate()
     if errors:
         raise ValueError("; ".join(errors))
     path = path or state_path()
+    before = None
+    old = load_state(path) if path.exists() else None
+    if old is not None and old.clock_before and old.clock_before.get("boot_id") == (boot or boot_id)():
+        before = old.clock_before
     if path.exists():
         n = 1
         while (keep := path.with_name(f"{path.stem}-{n}{path.suffix}")).exists():
             n += 1
         path.replace(keep)
     now = time.time()
-    cap = (read_cap or _read_cap)()
-    st = IgpuState(config=config, next_value=config.start, igpu_cap_mhz=cap, created=now)
+    cap = config.session_igpu_mhz or (read_cap or _read_cap)()
+    st = IgpuState(config=config, next_value=config.start, igpu_cap_mhz=cap, clock_before=before, created=now)
     save_state(st, path)
     return st
 
@@ -260,7 +307,9 @@ def tests_summary(st: IgpuState) -> str:
     for t in st.tests:
         if t.get("kind") == CONFIRM and t.get("verdict") == PASS:
             parts.append(f"confirmed {t['value']} for {cfg.confirm_min:g} min mixed load")
-    return f"iGPU CO, load {cfg.load}: " + "; ".join(parts)
+    steps = cfg.clock_steps if isinstance(cfg.clock_steps, list) else [100]
+    clocks = f", clock steps {'/'.join(str(p) for p in steps)}%" if steps != [100] else ""
+    return f"iGPU CO, load {cfg.load}{clocks}: " + "; ".join(parts)
 
 
 # --- hardware helpers ------------------------------------------------------------------
@@ -283,6 +332,16 @@ def _set_cap(mhz: int) -> tuple[bool, str]:
     from corecycler.power.igpu_clock import IgpuClock
 
     return IgpuClock().set_max(mhz)
+
+
+def _reset_cap() -> tuple[bool, str]:
+    from corecycler.power.igpu_clock import IgpuClock
+
+    return IgpuClock().reset()
+
+
+def _clock_text(mhz: int | None) -> str:
+    return "automatic" if mhz is None else f"{mhz} MHz"
 
 
 def boot_id() -> str:
@@ -365,7 +424,9 @@ class IgpuTuner:
         scan: Callable[[float], object] = gm.scan_since,
         read_cap: Callable[[], int | None] = _read_cap,
         set_cap: Callable[[int], tuple[bool, str]] = _set_cap,
+        reset_cap: Callable[[], tuple[bool, str]] = _reset_cap,
         card_max: Callable[[], int | None] = _card_max,
+        apply_power: Callable[[list[int]], tuple[bool, list[str]]] | None = None,
         results_base: Path | None = None,
         on_log: Callable[[str], None] | None = None,
         pause_requested: Callable[[], bool] | None = None,
@@ -382,13 +443,16 @@ class IgpuTuner:
         self._scan = scan
         self._read_cap = read_cap
         self._set_cap = set_cap
+        self._reset_cap = reset_cap
         self._card_max = card_max
+        self._apply_power = apply_power or self._power_via_zen
         self._results_base = results_base
         self._on_log = on_log
         self._pause_poll = pause_requested or (lambda: False)
         self._stop_req = threading.Event()
         self._pause_req = threading.Event()
         self._zero_error = ""
+        self._clock_error = ""
         self.progress: dict = {}
 
     # --- control (any thread) ---
@@ -424,7 +488,7 @@ class IgpuTuner:
                 st.status = RUNNING
             if st.status == RUNNING:
                 st.note = ""
-                self._check_clock()
+                self._enter_session()
             self._save()
             while st.status == RUNNING:
                 why = self._interrupt()
@@ -437,10 +501,11 @@ class IgpuTuner:
             if st.status == RUNNING:
                 st.status, st.note = PAUSED, f"Stopped by an error: {e}"
         finally:
-            # Whatever happened, the iGPU leaves this run at 0.
+            # Whatever happened, the iGPU leaves this run at 0 and its clock goes back.
             if not self._write_zero("at the end of the run") and st.status == RUNNING:
                 st.status = PAUSED
             st.inflight = None
+            self._leave_clock()
             self._save()
             self._log(f"iGPU tuning {st.status}" + (f": {st.note}" if st.note else ""))
         return st.status
@@ -508,11 +573,19 @@ class IgpuTuner:
                 self._write_zero(f"after: {w.label}")
                 tripped.set()
 
+        steps = self._step_clocks()
+        if isinstance(steps, str):
+            return SlotOutcome(PAUSE, steps)
+        stepped = len(steps) > 1
         monitor = self._monitor_factory(on_warning, st.config.temp_limit_c)
         load = None
         start = self._clock()
         interrupted = None
         try:
+            if stepped:
+                bad = self._clock_step(0, steps)
+                if bad:
+                    return SlotOutcome(PAUSE, bad)
             monitor.start()
             ok, msg = self._zen.run_write(co_args(value))
             if not ok:
@@ -523,31 +596,49 @@ class IgpuTuner:
                 load.start()
                 if tripped.is_set():
                     load.stop(wait=False)
+                part = seconds / len(steps)
                 deadline = start + seconds
-                while not tripped.is_set():
-                    if load.done.is_set():
-                        tripped.wait(LOAD_EXIT_GRACE_S)
+                for i in range(len(steps)):
+                    if tripped.is_set() or interrupted is not None or load.done.is_set():
                         break
-                    interrupted = self._interrupt()
-                    if interrupted is not None:
-                        break
-                    left = deadline - self._clock()
-                    if left <= 0:
-                        break
-                    self.progress = {
-                        "value": value,
-                        "kind": kind,
-                        "left_s": left,
-                        "temp_c": getattr(monitor, "last_temp", None),
-                    }
-                    tripped.wait(min(1.0, left))
+                    if i:
+                        bad = self._clock_step(i, steps)
+                        if bad:
+                            interrupted = PAUSE
+                            self._clock_error = bad
+                            break
+                    step_end = start + part * (i + 1) if i < len(steps) - 1 else deadline
+                    while not tripped.is_set():
+                        if load.done.is_set():
+                            tripped.wait(LOAD_EXIT_GRACE_S)
+                            break
+                        interrupted = self._interrupt()
+                        if interrupted is not None:
+                            break
+                        now = self._clock()
+                        left = step_end - now
+                        if left <= 0:
+                            break
+                        self.progress = {
+                            "value": value,
+                            "kind": kind,
+                            "left_s": deadline - now,
+                            "temp_c": getattr(monitor, "last_temp", None),
+                            **({"step": f"{i + 1}/{len(steps)}", "clock_mhz": steps[i][1]} if stepped else {}),
+                        }
+                        tripped.wait(min(1.0, left))
         finally:
             if load is not None:
                 load.stop()
             monitor.stop()
             self._write_zero("at the slot end")
+            if stepped:
+                self._back_to_session_clock()
             self.progress = {}
         took = self._clock() - start
+        if self._clock_error and not hits:
+            reason, self._clock_error = self._clock_error, ""
+            return SlotOutcome(PAUSE, reason, took)
         return self._verdict(hits, interrupted, load, started_wall, took)
 
     def _verdict(self, hits, interrupted, load, started_wall: float, took: float) -> SlotOutcome:
@@ -608,25 +699,122 @@ class IgpuTuner:
             st.status = PAUSED
             st.note = f"{st.crash_streak} crashes in a row. Check the log, then Resume."
 
-    def _check_clock(self) -> None:
-        """Tune under the iGPU clock cap the session started with."""
+    # --- session clock and power ---
+
+    def _enter_session(self) -> None:
+        """Put the session's power limits and iGPU clock in force for this run.
+
+        The cap in force now is recorded (and saved) before the clock changes,
+        unless an earlier run of this boot left one to restore: that one is
+        the user's own and stays. A failure pauses: tuning never runs under
+        other conditions than the session's."""
         st = self.state
+        cfg = st.config
+        errors = cfg.validate()
+        if errors:
+            st.status, st.note = PAUSED, "The session's settings are not valid: " + "; ".join(errors)
+            return
+        if cfg.session_power_w:
+            try:
+                ok, lines = self._apply_power(list(cfg.session_power_w))
+            except Exception as e:
+                ok, lines = False, [f"Session power limits could not be set: {e}"]
+            for line in lines:
+                self._log(line)
+            if not ok:
+                st.status, st.note = PAUSED, lines[-1] if lines else "Session power limits could not be set"
+                return
         now = self._read_cap()
-        if now == st.igpu_cap_mhz:
-            return
-        if st.igpu_cap_mhz is None:
+        boot = self._boot_id()
+        rec = st.clock_before
+        if rec is not None and rec.get("boot_id") != boot:
+            self._log("The machine restarted since the last run; the iGPU clock in force now counts as your own")
+            rec = None
+        if rec is None:
+            st.clock_before = {"mhz": now, "boot_id": boot}
+            self._save()  # recorded BEFORE the clock changes
+        ok, msg = self._apply_clock(st.igpu_cap_mhz, now)
+        if not ok:
             st.status = PAUSED
-            st.note = (
-                f"The iGPU clock is capped at {now} MHz now; the session started on automatic. "
-                "Reset the iGPU clock, then Resume."
-            )
+            st.note = f"The session's iGPU clock cap ({_clock_text(st.igpu_cap_mhz)}) could not be restored: {msg}"
             return
-        ok, msg = self._set_cap(st.igpu_cap_mhz)
+        if msg:
+            self._log(f"Session iGPU max clock: {_clock_text(st.igpu_cap_mhz)} (was {_clock_text(now)})")
+        steps = cfg.clock_steps
+        if len(steps) > 1:
+            self._log("Clock steps: " + ", ".join(f"{p}%" for p in steps) + " of the session clock in each test")
+
+    def _apply_clock(self, mhz: int | None, now: int | None | object = ...) -> tuple[bool, str]:
+        """Make ``mhz`` (None = automatic) the cap in force. (ok, message); the
+        message is empty when nothing had to change."""
+        if now is ...:
+            now = self._read_cap()
+        if now == mhz:
+            return True, ""
+        try:
+            return self._reset_cap() if mhz is None else self._set_cap(mhz)
+        except Exception as e:
+            return False, str(e)
+
+    def _leave_clock(self) -> None:
+        """Put back the cap that was in force before the session set its own."""
+        st = self.state
+        rec = st.clock_before
+        if rec is None:
+            return
+        if rec.get("boot_id") != self._boot_id():
+            st.clock_before = None  # a restart already reset the clock
+            return
+        mhz = rec.get("mhz")
+        if isinstance(mhz, bool) or not (mhz is None or isinstance(mhz, int)):
+            mhz = None
+        ok, msg = self._apply_clock(mhz)
         if ok:
-            self._log(f"Put the session's iGPU clock cap back: {st.igpu_cap_mhz} MHz")
+            st.clock_before = None
+            if msg:
+                self._log(f"iGPU max clock back to {_clock_text(mhz)}")
             return
-        st.status = PAUSED
-        st.note = f"The session's iGPU clock cap ({st.igpu_cap_mhz} MHz) could not be restored: {msg}"
+        self._log(f"Could not put the iGPU max clock back to {_clock_text(mhz)}: {msg}")
+        if st.status == RUNNING:
+            st.status = PAUSED
+        st.note = (
+            f"{st.note} " if st.note else ""
+        ) + f"The iGPU clock from before the session ({_clock_text(mhz)}) could not be put back: {msg}"
+
+    def _session_max(self) -> int | None:
+        st = self.state
+        return st.igpu_cap_mhz if st.igpu_cap_mhz is not None else self._card_max()
+
+    def _step_clocks(self) -> list[tuple[int, int | None]] | str:
+        """(percent, cap) per clock step; cap None = the session's own clock.
+        A message (str) when the steps cannot be worked out."""
+        steps = self.state.config.clock_steps or [100]
+        if len(steps) == 1 and steps[0] == 100:
+            return [(100, None)]
+        top = self._session_max()
+        if top is None:
+            return "The iGPU clock range could not be read, so the clock steps cannot be set. Paused."
+        return [(p, None if p == 100 else round(top * p / 100)) for p in steps]
+
+    def _clock_step(self, i: int, steps: list[tuple[int, int | None]]) -> str:
+        """Set step ``i``'s clock; '' when it is in force, else why not."""
+        pct, mhz = steps[i]
+        target = self.state.igpu_cap_mhz if mhz is None else mhz
+        ok, msg = self._apply_clock(target)
+        if not ok:
+            return f"Clock step {pct}% ({_clock_text(target)}) could not be set: {msg}. Paused."
+        self._log(f"Clock step {i + 1}/{len(steps)}: {pct}% = {_clock_text(target)}")
+        return ""
+
+    def _back_to_session_clock(self) -> None:
+        ok, msg = self._apply_clock(self.state.igpu_cap_mhz)
+        if not ok:
+            self._log(f"Could not put the session's iGPU clock back after the clock steps: {msg}")
+
+    def _power_via_zen(self, watts: list[int]) -> tuple[bool, list[str]]:
+        from corecycler.tuner.session_limits import apply_power_limits
+
+        return apply_power_limits(watts, self._zen)
 
     # --- result ---
 

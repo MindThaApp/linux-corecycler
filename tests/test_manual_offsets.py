@@ -203,16 +203,38 @@ class TestSessionLimits:
                 self.calls.append(list(w))
                 return True, "ok"
 
-        class Igpu:
-            def set_max(self, mhz):
-                return True, f"{mhz}"
-
         zen = Zen()
+        # An old config's iGPU clock is not applied: the iGPU Tuning tab owns that clock.
         ok, lines = apply_session_limits(
-            TunerConfig(session_fmax_mhz=4400, session_power_w=[30, 35, 40], session_igpu_mhz=1500), zen, Igpu()
+            TunerConfig(session_fmax_mhz=4400, session_power_w=[30, 35, 40], session_igpu_mhz=1500), zen
         )
-        assert ok and len(lines) == 3
+        assert ok and len(lines) == 2 and not any("iGPU" in line for line in lines)
         assert zen.calls == [["pbo", "set", "--fmax", "4400"], [30, 35, 40]]
+
+    def test_an_old_igpu_clock_alone_changes_nothing_and_is_logged(self, db, topo_single_ccd, mock_backend):
+        from corecycler.tuner import session_limits
+
+        cfg = TunerConfig(session_igpu_mhz=1800)
+        assert not session_limits.wanted(cfg)
+        assert "ignored" in session_limits.ignored_igpu_note(cfg)
+        assert session_limits.ignored_igpu_note(TunerConfig()) == ""
+        eng = make_engine(db, topo_single_ccd, mock_backend, session_igpu_mhz=1800)
+        applied, logged = [], []
+        eng._apply_session_limits = lambda cfg: (applied.append(cfg) or True, [])
+        eng.log_message.connect(logged.append)
+        eng.start()
+        assert applied == [] and eng.session_id is not None
+        assert any("1800 MHz; it is ignored" in line for line in logged)
+        # Resuming the saved session logs it again and still leaves the iGPU clock alone.
+        sid = eng.session_id
+        eng.pause()
+        again = make_engine(db, topo_single_ccd, mock_backend)
+        again._apply_session_limits = lambda cfg: (applied.append(cfg) or True, [])
+        later: list[str] = []
+        again.log_message.connect(later.append)
+        again.resume(sid)
+        assert any("1800 MHz; it is ignored" in line for line in later)
+        assert applied == []
 
     def test_config_validation(self):
         assert TunerConfig(session_power_w=[30, 35]).validate()

@@ -221,11 +221,10 @@ class TestTunerTabOptions:
         tab._session_fmax_spin.setValue(4500)
         for spin, w in zip(tab._session_power_spins, (40, 45, 50), strict=True):
             spin.setValue(w)
-        tab._session_igpu_spin.setValue(1800)
         cfg = tab._get_config()
         assert (cfg.clock_wobble_pct, cfg.clock_sweep, cfg.clock_sweep_min_pct) == (5, True, 50)
         assert cfg.start_offsets == {"0": 0, "1": -12}
-        assert (cfg.session_fmax_mhz, cfg.session_power_w, cfg.session_igpu_mhz) == (4500, [40, 45, 50], 1800)
+        assert (cfg.session_fmax_mhz, cfg.session_power_w, cfg.session_igpu_mhz) == (4500, [40, 45, 50], 0)
         assert cfg.validate() == []
         tab._apply_config_to_ui(TunerConfig())
         assert tab._get_config().start_offsets == {} and tab._get_config().clock_wobble_pct == 0

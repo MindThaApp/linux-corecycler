@@ -65,8 +65,6 @@ from corecycler.power import cpu_online
 from corecycler.power.limits_ranges import (
     FMAX_MAX_MHZ,
     FMAX_MIN_MHZ,
-    IGPU_MAX_MHZ,
-    IGPU_MIN_MHZ,
     WATTS_MAX,
     WATTS_MIN,
 )
@@ -1044,7 +1042,6 @@ class TunerTab(QWidget):
             session_power_w=[sp.value() for sp in self._session_power_spins]
             if all(sp.value() for sp in self._session_power_spins)
             else [],
-            session_igpu_mhz=self._session_igpu_spin.value(),
         )
 
     def _build_session_limits_group(self) -> QGroupBox:
@@ -1058,8 +1055,8 @@ class TunerTab(QWidget):
         form.setSpacing(6)
         self._session_profile_combo = _PopupRefreshCombo(self._reload_session_profiles)
         self._session_profile_combo.setToolTip(
-            "Fill Fmax, power and iGPU clock from a workload profile. Changing a value\n"
-            "by hand switches back to (manual). An automatic iGPU cap fills Leave."
+            "Fill Fmax and power from a workload profile. Changing a value\n"
+            "by hand switches back to (manual). The iGPU clock is set in the iGPU Tuning tab."
         )
         self._session_profile_combo.activated.connect(self._on_session_profile_chosen)
         self._filling_session_limits = False
@@ -1077,10 +1074,7 @@ class TunerTab(QWidget):
             power_row.addWidget(limit_hint.with_hint(spin, key))
             self._session_power_spins.append(spin)
         form.addRow("Power:", power_row)
-        self._session_igpu_spin = _LeaveSpin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz", 50)
-        self._session_igpu_spin.setToolTip("iGPU maximum clock for this session.")
-        form.addRow("iGPU clock:", self._session_igpu_spin)
-        for spin in (self._session_fmax_spin, *self._session_power_spins, self._session_igpu_spin):
+        for spin in (self._session_fmax_spin, *self._session_power_spins):
             spin.valueChanged.connect(self._on_session_limit_edited)
         return box
 
@@ -1092,19 +1086,13 @@ class TunerTab(QWidget):
     def _refresh_session_current(self) -> None:
         """Fill each box the user has not changed with the value in force now."""
         read = _read_current_limits()
-        cur, card_max = read if read else (None, None)
+        cur = read[0] if read else None
         self._filling_session_limits = True  # not a hand edit: keep the profile choice
         try:
             self._session_fmax_spin.show_current(cur.fmax_mhz if cur else None)
             limits = cur.limits if cur and cur.limits else (None, None, None)
             for spin, watts in zip(self._session_power_spins, limits, strict=True):
                 spin.show_current(watts)
-            cap = cur.igpu_max_mhz if cur else None
-            if cap is not None and card_max is not None and cap >= card_max:
-                # No cap set: filling in the card maximum would turn automatic into a fixed cap.
-                self._session_igpu_spin.show_current(None, "Automatic")
-            else:
-                self._session_igpu_spin.show_current(cap)
         finally:
             self._filling_session_limits = False
         limit_hint.refresh_all()  # a session start may have taught a new ceiling
@@ -1142,7 +1130,6 @@ class TunerTab(QWidget):
             self._session_fmax_spin.setValue(int(prof.fmax_mhz))
             for spin, watts in zip(self._session_power_spins, prof.limits(), strict=True):
                 spin.setValue(int(watts))
-            self._session_igpu_spin.setValue(int(prof.igpu_max_mhz or 0))
         finally:
             self._filling_session_limits = False
 
@@ -1225,7 +1212,6 @@ class TunerTab(QWidget):
         self._session_fmax_spin.setValue(cfg.session_fmax_mhz)
         for spin, w in zip(self._session_power_spins, cfg.session_power_w or [0, 0, 0], strict=False):
             spin.setValue(w)
-        self._session_igpu_spin.setValue(cfg.session_igpu_mhz)
         # A saved "keep what is in force" is 0: show the real value again. Hidden,
         # the next showEvent does it (building the tab reads nothing).
         if self.isVisible():

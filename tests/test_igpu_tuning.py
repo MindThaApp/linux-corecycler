@@ -120,10 +120,16 @@ class Hw:
         self.scan_hit = None
         self.results = tmp_path / "profiles"
         self.cap = None
+        self.cap_writes: list[object] = []  # every cap the tuner set (None = reset to automatic)
+        self.cap_fail: set = set()
+        self.cap_times: list[float] = []
+        self.power: list[list[int]] = []
         self.config = igt.IgpuTuneConfig(**{"soak_min": 5, "confirm_min": 20, **cfg})
 
+    tick = 5000.0
+
     def clock(self):
-        self.t += 5000.0
+        self.t += self.tick
         return self.t
 
     def load_factory(self, mixed):
@@ -134,7 +140,26 @@ class Hw:
         return self.monitor
 
     def new(self):
-        return igt.new_session(self.config, self.path, read_cap=lambda: self.cap)
+        return igt.new_session(self.config, self.path, read_cap=lambda: self.cap, boot=lambda: self.boot)
+
+    def set_cap(self, mhz):
+        if mhz in self.cap_fail:
+            return False, "write refused"
+        self.cap_writes.append(mhz)
+        self.cap_times.append(self.t)
+        self.cap = mhz
+        return True, "ok"
+
+    def reset_cap(self):
+        if None in self.cap_fail:
+            return False, "reset refused"
+        self.cap_writes.append(None)
+        self.cap = None
+        return True, "ok"
+
+    def apply_power(self, watts):
+        self.power.append(watts)
+        return True, [f"Session power limits set to {'/'.join(map(str, watts))} W"]
 
     def tuner_for(self, st):
         self.tuner = igt.IgpuTuner(
@@ -149,7 +174,9 @@ class Hw:
             boot_id=lambda: self.boot,
             scan=lambda _since: self.scan_hit,
             read_cap=lambda: self.cap,
-            set_cap=lambda mhz: (True, "ok"),
+            set_cap=self.set_cap,
+            reset_cap=self.reset_cap,
+            apply_power=self.apply_power,
             card_max=lambda: 2900,
             results_base=self.results,
             pause_requested=lambda: self.pause_flag,
@@ -543,13 +570,229 @@ def test_zero_write_failure_pauses(tmp_path):
     assert [v for v in hw.zen.values if v] == []  # nothing is tried when 0 cannot be written first
 
 
-def test_clock_cap_changed_since_the_start_pauses(tmp_path):
+def test_automatic_session_resets_a_cap_set_since_and_puts_it_back(tmp_path):
+    hw = Hw(tmp_path, floor=-2)
+    st = hw.new()
+    hw.cap = 2000  # the user capped the clock after the session started on automatic
+    assert hw.tuner_for(st).run() == igt.COMPLETED
+    assert hw.cap_writes == [None, 2000] and hw.cap == 2000
+    st = igt.load_state(hw.path)
+    assert st.clock_before is None and st.proven_igpu_mhz == 2900
+
+
+# --- session clock, clock steps, power limits ---------------------------------------------------
+
+
+def test_session_options_default_to_todays_behaviour_and_validate():
+    cfg = igt.IgpuTuneConfig()
+    assert (cfg.session_igpu_mhz, cfg.clock_steps, cfg.session_power_w) == (0, [100], [])
+    old = igt.IgpuTuneConfig.from_dict({"start": -2, "soak_min": 3})  # saved before these options existed
+    assert old.clock_steps == [100] and old.session_igpu_mhz == 0 and old.validate() == []
+    assert (
+        igt.IgpuTuneConfig(clock_steps=[100, 80, 60], session_igpu_mhz=1800, session_power_w=[30, 35, 40]).validate()
+        == []
+    )
+    for bad in (
+        {"clock_steps": []},
+        {"clock_steps": [0]},
+        {"clock_steps": [100, 5]},
+        {"clock_steps": [101]},
+        {"clock_steps": [100, 90, 80, 70, 60, 50, 40, 30, 20]},
+        {"clock_steps": [100, 80, 60, 40], "soak_min": 0.5},  # under 10 s per step
+        {"session_igpu_mhz": 100},
+        {"session_igpu_mhz": 9000},
+        {"session_power_w": [30, 35]},
+        {"session_power_w": [30, 35, 900]},
+    ):
+        assert igt.IgpuTuneConfig(**bad).validate(), bad
+
+
+def test_old_state_file_without_the_new_fields_loads(tmp_path):
     hw = Hw(tmp_path)
     st = hw.new()
+    data = st.to_dict()
+    data.pop("clock_before")
+    for k in ("session_igpu_mhz", "clock_steps", "session_power_w"):
+        data["config"].pop(k)
+    hw.path.write_text(json.dumps(data))
+    st = igt.load_state(hw.path)
+    assert st.clock_before is None and st.config.clock_steps == [100]
+    assert hw.run(st) == igt.COMPLETED
+
+
+def test_session_clock_is_set_kept_recorded_and_put_back(tmp_path):
+    from corecycler.profiles import results
+
+    hw = Hw(tmp_path, floor=-2, session_igpu_mhz=1800)
+    hw.cap = 2400  # the user's own cap
+    st = hw.new()
+    assert st.igpu_cap_mhz == 1800
+    assert hw.run(st) == igt.COMPLETED
+    assert hw.cap_writes == [1800, 2400] and hw.cap == 2400
+    st = igt.load_state(hw.path)
+    assert st.proven_igpu_mhz == 1800 and st.clock_before is None
+    assert results.load_store(hw.results)["gpu"][-1]["proven_igpu_mhz"] == 1800
+    assert any("Session iGPU max clock: 1800 MHz (was 2400 MHz)" in line for line in st.log)
+    assert any("iGPU max clock back to 2400 MHz" in line for line in st.log)
+
+
+def test_session_clock_zero_keeps_the_cap_in_force(tmp_path):
+    hw = Hw(tmp_path, floor=-2)
+    hw.cap = 2400
+    assert hw.run() == igt.COMPLETED
+    assert hw.cap_writes == [] and igt.load_state(hw.path).proven_igpu_mhz == 2400
+
+
+@pytest.mark.parametrize("act", ["pause", "stop", "boom"])
+def test_session_clock_is_put_back_on_pause_stop_and_error(tmp_path, act):
+    hw = Hw(tmp_path, script={-4: act}, session_igpu_mhz=1800)
+    hw.cap = None  # automatic before the session
+    hw.run()
+    assert hw.cap_writes == [1800, None] and hw.cap is None
+    assert igt.load_state(hw.path).clock_before is None
+
+
+def test_session_clock_is_put_back_after_crash_recovery(tmp_path):
+    hw = Hw(tmp_path, session_igpu_mhz=1800)
+    st = _interrupted(hw, boot="boot-1")  # same boot: the app or desktop crashed mid-slot
+    st.clock_before = {"mhz": 2400, "boot_id": "boot-1"}
+    igt.save_state(st, hw.path)
+    hw.cap = 1800  # left in force by the crashed run
+    assert hw.run(igt.load_state(hw.path)) == igt.COMPLETED
+    assert hw.cap == 2400 and hw.cap_writes == [2400]  # the user's cap, not the stale session one
+    assert igt.load_state(hw.path).clock_before is None
+
+
+def test_a_restart_drops_the_clock_record_of_the_old_boot(tmp_path):
+    hw = Hw(tmp_path, session_igpu_mhz=1800)
+    st = _interrupted(hw, boot="boot-0")
+    st.clock_before = {"mhz": 2400, "boot_id": "boot-0"}
+    igt.save_state(st, hw.path)
+    hw.cap = None  # the reboot reset the clock to automatic
+    hw.run(igt.load_state(hw.path))
+    assert hw.cap is None and hw.cap_writes == [1800, None]
+
+
+def test_a_cap_that_cannot_be_put_back_pauses_and_is_kept_for_the_next_run(tmp_path):
+    hw = Hw(tmp_path, script={-2: "pause"}, session_igpu_mhz=1800)
+    hw.cap = 2400
+    hw.cap_fail = {2400}
+    assert hw.run() == igt.PAUSED
+    st = igt.load_state(hw.path)
+    assert "could not be put back" in st.note and st.clock_before == {"mhz": 2400, "boot_id": "boot-1"}
+    hw.cap_fail, hw.script, hw.pause_flag = set(), {}, False
+    assert hw.run(st) == igt.COMPLETED
+    assert hw.cap == 2400 and igt.load_state(hw.path).clock_before is None
+
+
+def test_a_session_clock_that_cannot_be_set_pauses_before_any_value(tmp_path):
+    hw = Hw(tmp_path, session_igpu_mhz=1800)
+    hw.cap = 2400
+    hw.cap_fail = {1800}
+    assert hw.run() == igt.PAUSED
+    st = igt.load_state(hw.path)
+    assert "could not be restored" in st.note and st.clock_before is None
+    assert [v for v in hw.zen.values if v] == [] and hw.cap == 2400
+
+
+def test_clock_steps_split_each_slot_and_are_logged(tmp_path):
+    hw = Hw(tmp_path, floor=-2, session_igpu_mhz=2000, clock_steps=[100, 80, 60])
     hw.cap = 2000
-    assert hw.tuner_for(st).run() == igt.PAUSED
-    assert "capped" in igt.load_state(hw.path).note
-    assert [v for v in hw.zen.values if v] == []
+    assert hw.run() == igt.COMPLETED
+    st = igt.load_state(hw.path)
+    slots = len(st.tests)  # soak 0, soak -2, confirm -2
+    assert slots == 3
+    assert hw.cap_writes == [1600, 1200, 2000] * slots
+    assert sum("Clock step 2/3: 80% = 1600 MHz" in line for line in st.log) == slots
+    assert any("Clock steps: 100%, 80%, 60%" in line for line in st.log)
+    assert st.proven_igpu_mhz == 2000  # the session's max clock, not a step
+    assert "clock steps 100/80/60%" in igt.tests_summary(st)
+
+
+def test_clock_steps_share_the_soak_time(tmp_path):
+    hw = Hw(tmp_path, floor=-2, session_igpu_mhz=2000, clock_steps=[100, 50], soak_min=1)
+    hw.tick = 20.0  # each clock read moves 20 s on
+    hw.cap = 2000
+    tuner = hw.tuner_for(hw.new())
+    tuner.run_slot(-2, igt.SOAK, 60)
+    start = 20.0
+    assert hw.cap_writes[:2] == [1000, 2000]
+    assert start + 30 <= hw.cap_times[0] < start + 60  # the 50% step starts half way
+
+
+def test_clock_steps_on_an_automatic_session_use_the_card_max(tmp_path):
+    hw = Hw(tmp_path, floor=-2, clock_steps=[100, 50])
+    assert hw.run() == igt.COMPLETED
+    assert hw.cap_writes[:2] == [1450, None]  # 50% of 2900, then back to automatic
+
+
+def test_a_clock_step_that_cannot_be_set_pauses(tmp_path):
+    hw = Hw(tmp_path, session_igpu_mhz=2000, clock_steps=[100, 80])
+    hw.cap_fail = {1600}
+    assert hw.run() == igt.PAUSED
+    st = igt.load_state(hw.path)
+    assert "Clock step 80%" in st.note and st.fail_bound is None and hw.zen.values[-1] == 0
+
+
+def test_resume_keeps_the_steps_and_the_session_clock(tmp_path):
+    hw = Hw(tmp_path, script={-4: "pause"}, session_igpu_mhz=1800, clock_steps=[100, 70])
+    hw.cap = 2400
+    assert hw.run() == igt.PAUSED
+    assert hw.cap == 2400
+    hw.script, hw.cap_writes, hw.pause_flag = {}, [], False
+    st = igt.load_state(hw.path)
+    assert st.config.clock_steps == [100, 70] and st.igpu_cap_mhz == 1800
+    assert hw.run(st) == igt.COMPLETED
+    assert hw.cap_writes[:3] == [1800, 1260, 1800] and hw.cap == 2400
+    assert igt.load_state(hw.path).proven_igpu_mhz == 1800
+
+
+def test_session_power_limits_are_applied_every_run(tmp_path):
+    hw = Hw(tmp_path, script={-2: "pause"}, session_power_w=[40, 45, 50])
+    hw.run()
+    hw.script, hw.pause_flag = {}, False
+    hw.run(igt.load_state(hw.path))
+    assert hw.power == [[40, 45, 50], [40, 45, 50]]
+    assert any("Session power limits set to 40/45/50 W" in line for line in igt.load_state(hw.path).log)
+
+
+def test_session_power_limits_that_fail_pause(tmp_path):
+    hw = Hw(tmp_path, session_power_w=[40, 45, 50])
+    hw.apply_power = lambda w: (False, ["Session power limits 40/45/50 W could not be set: no"])
+    assert hw.run() == igt.PAUSED
+    assert "could not be set" in igt.load_state(hw.path).note and [v for v in hw.zen.values if v] == []
+
+
+def test_power_limits_go_through_session_limits(tmp_path):
+    class PowerZen(Zen):
+        def __init__(self):
+            super().__init__()
+            self.limits = []
+
+        def set_limits(self, *w, allow_extreme=False):
+            self.limits.append((list(w), allow_extreme))
+            return True, "ok"
+
+    hw = Hw(tmp_path, session_power_w=[40, 45, 50])
+    tuner = igt.IgpuTuner(hw.new(), zen=PowerZen(), load_factory=None, monitor_factory=None, path=hw.path)
+    ok, lines = tuner._apply_power([40, 45, 50])
+    assert ok and tuner._zen.limits == [([40, 45, 50], True)] and "40/45/50" in lines[0]
+
+
+def test_new_options_survive_the_service_request(tmp_path):
+    cfg = igt.IgpuTuneConfig(session_igpu_mhz=1800, clock_steps=[100, 60], session_power_w=[30, 35, 40])
+    back = igt.IgpuTuneConfig.from_json(cfg.to_json())
+    assert back == cfg
+
+
+def test_new_session_carries_a_clock_to_restore_from_this_boot(tmp_path):
+    hw = Hw(tmp_path)
+    st = hw.new()
+    st.clock_before = {"mhz": 2400, "boot_id": "boot-1"}
+    igt.save_state(st, hw.path)
+    assert hw.new().clock_before == {"mhz": 2400, "boot_id": "boot-1"}
+    hw.boot = "boot-2"
+    assert hw.new().clock_before is None
 
 
 # --- crash recovery --------------------------------------------------------------------------------

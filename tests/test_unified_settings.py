@@ -71,7 +71,7 @@ def test_profile_editor_uses_shared_ranges(qapp):
 def test_tuner_session_spins_use_shared_ranges(qapp):
     tab = _tuner_tab()
     assert tab._session_fmax_spin.maximum() == lr.FMAX_MAX_MHZ
-    assert tab._session_igpu_spin.maximum() == lr.IGPU_MAX_MHZ
+    assert not hasattr(tab, "_session_igpu_spin")  # the iGPU clock lives in the iGPU Tuning tab
     for spin in tab._session_power_spins:
         assert spin.maximum() == lr.WATTS_MAX
     # 0 stays "Leave"; anything else is held inside the shared range.
@@ -182,22 +182,10 @@ def test_use_profile_fills_spins_and_edit_reverts_to_manual(qapp):
     combo.activated.emit(idx)
     assert tab._session_fmax_spin.value() == quiet.fmax_mhz
     assert [s.value() for s in tab._session_power_spins] == list(quiet.limits())
-    assert tab._session_igpu_spin.value() == quiet.igpu_max_mhz
     assert combo.currentIndex() == idx
     tab._session_power_spins[0].setValue(50)
     assert combo.currentIndex() == 0
     assert combo.currentText() == "(manual)"
-
-
-def test_use_profile_automatic_igpu_fills_leave(qapp):
-    tab = _tuner_tab()
-    combo = tab._session_profile_combo
-    tab._reload_session_profiles()
-    idx = combo.findText("AI GPU")
-    tab._session_igpu_spin.setValue(1500)
-    combo.setCurrentIndex(idx)
-    combo.activated.emit(idx)
-    assert tab._session_igpu_spin.value() == 0
 
 
 # --- Leave shows the value in force ------------------------------------------------
@@ -213,7 +201,6 @@ def test_session_boxes_fill_in_the_current_values():
         tab._refresh_session_current()
     assert tab._session_fmax_spin.value() == 5100
     assert [s.value() for s in tab._session_power_spins] == [132, 152, 154]
-    assert tab._session_igpu_spin.value() == 2800
 
 
 def test_a_changed_box_is_not_overwritten_by_a_refresh():
@@ -228,18 +215,6 @@ def test_a_changed_box_is_not_overwritten_by_a_refresh():
         tab._refresh_session_current()
     assert tab._session_fmax_spin.value() == 4500
     assert tab._session_power_spins[0].value() == 132
-
-
-def test_automatic_igpu_is_not_turned_into_a_cap():
-    from corecycler.gui import tuner_tab as tt
-    from corecycler.profiles.workload import CurrentState
-
-    tab = _tuner_tab()
-    state = CurrentState(fmax_mhz=5100.0, igpu_max_mhz=2900, limits=(132, 152, 154))
-    with patch.object(tt, "_read_current_limits", return_value=(state, 2900)):
-        tab._refresh_session_current()
-    assert tab._session_igpu_spin.value() == 0
-    assert tab._session_igpu_spin.specialValueText() == "Automatic"
 
 
 def test_session_boxes_unreadable_say_leave():

@@ -765,6 +765,7 @@ class TunerEngine(QObject):
 
     def _session_limits_applied(self) -> bool:
         """Apply the configured per-session limits; False refuses the start."""
+        self._note_ignored_igpu_clock()
         if not session_limits.wanted(self._config):
             return True
         try:
@@ -774,8 +775,14 @@ class TunerEngine(QObject):
         for line in lines:
             self.log_message.emit(line)
         if not ok:
-            self.log_message.emit("Cannot start: the session's Fmax, power or iGPU clock settings were not applied.")
+            self.log_message.emit("Cannot start: the session's Fmax or power settings were not applied.")
         return ok
+
+    def _note_ignored_igpu_clock(self) -> None:
+        """Older sessions may carry an iGPU clock; the Auto-Tuner no longer sets it."""
+        line = session_limits.ignored_igpu_note(self._config)
+        if line:
+            self.log_message.emit(line)
 
     def _log_zensmu_limits(self) -> None:
         """Log the Fmax and APU power limits ZenSMU reports (if installed) and
@@ -853,6 +860,7 @@ class TunerEngine(QObject):
 
         self._config = TunerConfig.from_json(session.config_json)
         self._apply_stop_temperature()
+        self._note_ignored_igpu_clock()
         if self._smu is not None:
             self._config.clamp_max_offset(self._smu.commands.co_range)
         self._retest = rt.load_spec(session.retest_json)
