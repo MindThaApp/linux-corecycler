@@ -146,11 +146,14 @@ class FreqCapper:
         tol = self.tolerance(cpu)
         self._write(cpu, value)
         deadline = time.monotonic() + self.settle_s
-        while True:
+        # Bounded by count too: never spin on a clock that does not move.
+        polls = int(self.settle_s / self.poll_s) + 1 if self.poll_s > 0 else 100
+        for _ in range(polls):
             got = self._read(cpu, "scaling_max_freq")
             if abs(got - value) <= tol or time.monotonic() >= deadline:
-                return got
+                break
             self._sleep(self.poll_s)
+        return got
 
     def all_cpus(self) -> list[int]:
         """Every CPU with a cpufreq ``scaling_max_freq`` (online CPUs)."""
