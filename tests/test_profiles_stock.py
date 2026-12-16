@@ -407,21 +407,64 @@ def test_only_stock_plans_carry_the_extreme_flag(tmp_path):
     assert limit_steps(sp) and all(s.extreme for s in limit_steps(sp))
     assert limit_steps(up) and not any(s.extreme for s in limit_steps(up))
     assert not any(s.extreme for s in sp.steps if s not in limit_steps(sp))
-    # apply() passes it to zensmu for Stock only
+
+
+def _run_apply(prof, results, refuse_text=None):
+    """apply() against a fake zensmu; returns (report, [(args, allow_extreme, preview)])."""
+    calls = []
     zen = MagicMock()
-    zen.run_write.return_value = (True, "ok")
+
+    def run_write(args, allow_extreme=False, preview=False, **_kw):
+        calls.append((list(args), allow_extreme, preview))
+        if refuse_text and not allow_extreme and "--ppt" in args:
+            return False, refuse_text
+        return True, "ok"
+
+    zen.run_write.side_effect = run_write
     ig = MagicMock()
     ig.set_max.return_value = (True, "ok")
     cur = wl.CurrentState(fmax_mhz=4800.0, igpu_max_mhz=2000, limits=(100, 100, 100))
-    with patch.object(wl.fmax_floor, "apply_fmax", return_value=MagicMock(ok=True, message="ok")):
-        wl.apply(stock, zen, ig, results, is_tuning=lambda: False, current=cur, card_max_mhz=2900)
-    pbo = [c for c in zen.run_write.call_args_list if c.args[0][:2] == ["pbo", "set"] and "--ppt" in c.args[0]]
-    assert pbo and all(c.kwargs.get("allow_extreme") for c in pbo)
-    zen.reset_mock()
-    with patch.object(wl.fmax_floor, "apply_fmax", return_value=MagicMock(ok=True, message="ok")):
-        wl.apply(user, zen, ig, results, is_tuning=lambda: False, current=cur, card_max_mhz=2900)
-    pbo = [c for c in zen.run_write.call_args_list if c.args[0][:2] == ["pbo", "set"] and "--ppt" in c.args[0]]
-    assert pbo and not any(c.kwargs.get("allow_extreme") for c in pbo)
+    with (
+        patch.object(wl.fmax_floor, "apply_fmax", return_value=MagicMock(ok=True, message="ok")),
+        patch.object(wl.os_power_mode, "set_mode", return_value=(True, "ok")),
+    ):
+        rep = wl.apply(prof, zen, ig, results, is_tuning=lambda: False, current=cur, card_max_mhz=2900)
+    return rep, calls
+
+
+def _ppt_ext(calls):
+    """allow_extreme of every call of the PBO step that sets the factory PPT."""
+    return [ext for a, ext, _p in calls if "--ppt" in a]
+
+
+def test_stock_applies_without_extreme_when_the_guard_does_not_refuse(tmp_path):
+    results = list_results(base=tmp_path, rows=[])
+    rep, calls = _run_apply(builtin.stock_profile(FUSED), results)
+    assert rep.ok and _ppt_ext(calls) == [False, False]  # preview and write; no zenwatt-extreme, no password
+
+
+def test_only_the_refused_step_escalates(tmp_path):
+    results = list_results(base=tmp_path, rows=[])
+    rep, calls = _run_apply(builtin.stock_profile(FUSED), results, "value exceeds the soft limit; use --allow-extreme")
+    assert rep.ok
+    assert _ppt_ext(calls) == [False, True, True]  # preview refused, retried with the flag, then written
+    # the other steps (e.g. the Fmax step and the APU limits) keep their own rule
+    assert not any(ext for a, ext, _p in calls if "--ppt" not in a and a[0] == "co")
+
+
+def test_another_preview_failure_stays_a_failure(tmp_path):
+    results = list_results(base=tmp_path, rows=[])
+    rep, calls = _run_apply(builtin.stock_profile(FUSED), results, "zensmu: device busy")
+    assert not rep.ok and "device busy" in rep.message
+    assert _ppt_ext(calls) == [False]  # one preview, no retry with the flag
+
+
+def test_a_user_profile_never_escalates_by_itself(tmp_path):
+    results = list_results(base=tmp_path, rows=[])
+    user = copy.deepcopy(builtin.stock_profile(FUSED))
+    user.factory = False
+    rep, calls = _run_apply(user, results, "exceeds the soft limit; use --allow-extreme")
+    assert not rep.ok and _ppt_ext(calls) == [False]
 
 
 def test_stock_copy_is_an_ordinary_profile(panel, tmp_path):
