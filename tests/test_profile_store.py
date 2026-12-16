@@ -632,3 +632,25 @@ def test_a_users_own_toml_with_the_same_name_is_never_taken_over(tmp_path):
     store.migrate(pdir, legacy, RESULTS, TARGET)
     assert mine.read_text() == BOOT_TOML and not zenwatt_profile.sidecar_path(mine).exists()
     assert sorted(e.name for e in store.list_entries(pdir)) == ["A", "A (2)"]
+
+
+def test_fast_ppt_follows_a_lowered_ppt_it_was_copied_from(tmp_path):
+    path = store.create(tmp_path, wl.WorkloadProfile("p", ppt_w=152, fast_w=None), RESULTS, TARGET)
+    for ppt in (140, 130):
+        prof = store.load(path)
+        prof.ppt_w = ppt
+        store.save(path, prof)
+        data = tomllib.loads(path.read_text())
+        assert data["pbo"]["ppt_w"] == ppt and data["apu"]["fast_w"] == ppt
+
+
+def test_an_explicit_fast_ppt_below_ppt_is_still_refused(tmp_path):
+    path = store.create(tmp_path, wl.WorkloadProfile("p", ppt_w=152, fast_w=None), RESULTS, TARGET)
+    prof = store.load(path)
+    prof.fast_w = 120
+    with pytest.raises(ValueError, match="same limit"):
+        store.save(path, prof)
+    prof = store.load(path)
+    prof.ppt_w, prof.fast_w = 140, 120
+    with pytest.raises(ValueError, match="same limit"):
+        store.save(path, prof)

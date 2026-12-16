@@ -274,8 +274,10 @@ def to_files(
             _put(apu, key, getattr(prof, attr))
     if changed("ppt_w"):
         _put(pbo, "ppt_w", prof.ppt_w)
-        if prof.ppt_w is not None and apu.get("fast_w") is None:
-            apu["fast_w"] = prof.ppt_w
+        fast_untouched = orig is not None and limits[2] == old_limits[2]
+        follows = fast_untouched and orig.fast_w is not None and orig.fast_w == orig.ppt_w
+        if prof.ppt_w is not None and (apu.get("fast_w") is None or follows):
+            apu["fast_w"] = prof.ppt_w  # Fast PPT is the same limit; it follows PPT unless set on its own
     # ZenSMU requires pbo.ppt_w and apu.fast_w to agree on an APU.
     if pbo.get("ppt_w") is not None and apu.get("fast_w") is not None and pbo["ppt_w"] != apu["fast_w"]:
         raise ValueError(
