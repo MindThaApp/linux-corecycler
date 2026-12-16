@@ -1,4 +1,4 @@
-"""Workload profiles: store, proof, plan ordering, apply, rollback."""
+"""Profiles: the old store reader, proof, plan ordering, apply, rollback."""
 
 from __future__ import annotations
 
@@ -19,50 +19,25 @@ def _p(**kw):
     return wl.WorkloadProfile(**{**base, **kw})
 
 
-# --- store -------------------------------------------------------------------
+# --- store (the one-time copy and profile files: tests/test_profile_store.py) ---------
 
 
-def test_presets_seeded_once(tmp_path):
-    names = [p.name for p in wl.list_profiles(tmp_path)]
-    assert names[:2] == ["Game GPU-heavy", "Game CPU-heavy"] and len(names) == 6
-    assert wl.delete_profile("Quiet", tmp_path)
-    assert "Quiet" not in [p.name for p in wl.list_profiles(tmp_path)]  # not re-seeded
-    quiet = wl.get_profile("Game GPU-heavy", tmp_path)
-    assert quiet.flat_power and quiet.igpu_max_mhz == 2900 and quiet.fmax_mhz == 4200
-
-
-def test_unique_names_and_replace_only_one(tmp_path):
-    wl.add_profile(_p(name="mine"), tmp_path)
-    with pytest.raises(ValueError):
-        wl.add_profile(_p(name="mine", fmax_mhz=1000), tmp_path)
-    assert wl.get_profile("mine", tmp_path).fmax_mhz == 4400
-    wl.update_profile("mine", _p(name="mine", fmax_mhz=4300), tmp_path)
-    assert wl.get_profile("mine", tmp_path).fmax_mhz == 4300
-    assert len(wl.list_profiles(tmp_path)) == 7
-    with pytest.raises(ValueError):
-        wl.update_profile("mine", _p(name="Quiet"), tmp_path)
-    copy = wl.duplicate_profile("mine", tmp_path)
-    assert copy.name == "mine (2)"
-    assert not list(tmp_path.glob("*.tmp"))
-
-
-def test_rename_updates_autoswitch_references(tmp_path):
-    wl.update_profile("Quiet", _p(name="Calm"), tmp_path)
-    assert wl.load_store(tmp_path)["autoswitch"]["default"] == "Calm"
-
-
-def test_corrupt_file_not_overwritten(tmp_path):
-    (tmp_path / "workloads.json").write_text("{broken")
-    assert wl.list_profiles(tmp_path) == []
-    with pytest.raises(OSError):
-        wl.add_profile(_p(), tmp_path)
-    assert (tmp_path / "workloads.json").read_text() == "{broken"
-
-
-def test_autoswitch_defaults_disabled(tmp_path):
-    auto = wl.load_store(tmp_path)["autoswitch"]
+def test_old_store_is_read_without_writing(tmp_path):
+    assert wl.read_legacy(tmp_path) is None
+    assert not list(tmp_path.iterdir())
+    (tmp_path / "workloads.json").write_text('{"seeded": false}')
+    profiles, auto = wl.read_legacy(tmp_path)
+    assert [p.name for p in profiles][:2] == ["Game GPU-heavy", "Game CPU-heavy"] and len(profiles) == 6
     assert auto["enabled"] is False and auto["default"] == "Quiet"
     assert auto["rules"][0] == {"pattern": "Cities2.exe", "profile": "Game CPU-heavy"}
+    assert (tmp_path / "workloads.json").read_text() == '{"seeded": false}'
+
+
+def test_corrupt_old_store_raises_and_stays(tmp_path):
+    (tmp_path / "workloads.json").write_text("{broken")
+    with pytest.raises(ValueError):
+        wl.read_legacy(tmp_path)
+    assert (tmp_path / "workloads.json").read_text() == "{broken"
 
 
 # --- proof ---------------------------------------------------------------------
@@ -241,3 +216,30 @@ def test_power_step_lifts_zensmu_100w_guard_only_for_power():
     wl.apply(_p(), zen, igpu, RESULTS, is_tuning=lambda: False)
     assert ("apu", True) in seen
     assert all(extreme is False for group, extreme in seen if group != "apu")
+
+
+@pytest.mark.parametrize(
+    ("kw", "word"),
+    [
+        ({"co_all": -15}, "CPU"),
+        ({"co_per_core": {0: 0, 3: -20}}, "CPU"),
+        ({"co_igpu": -10}, "iGPU"),
+    ],
+)
+def test_file_offsets_without_a_result_are_unproven(kw, word):
+    st = wl.check(_p(cpu_result=None, gpu_result=None, **kw), RESULTS, 2900)
+    assert not st.proven and any(word in r and "offset" in r for r in st.reasons)
+
+
+def test_zero_file_offsets_or_offsets_from_a_result_stay_proven():
+    zero = _p(cpu_result=None, gpu_result=None, co_all=0, co_per_core={0: 0}, co_igpu=0)
+    assert wl.check(zero, RESULTS, 2900).proven
+    # A chosen result replaces the file offsets, so they are not judged.
+    tuned = _p(co_all=-30, co_igpu=-30)
+    assert wl.check(tuned, RESULTS, 2400).proven
+
+
+def test_unproven_file_offsets_are_never_applied_without_allow(tmp_path):
+    p = _p(cpu_result=None, gpu_result=None, co_all=-15)
+    plan = wl.plan_apply(p, RESULTS, None, False, 2900, cpu_base=tmp_path)
+    assert plan.refused and "unproven" in plan.refused.lower()

@@ -26,7 +26,6 @@ def _zensmu_tab():
     zen.telemetry.return_value = None
     zen.pbo_get.return_value = None
     zen.persist_status.return_value = None
-    zen.profile_list.return_value = []
     clock = MagicMock()
     clock.read.return_value = None
     with patch("corecycler.gui.zensmu_tab.threading.Thread"):
@@ -48,24 +47,17 @@ def _config_tab():
 # --- one range per knob ---------------------------------------------------------
 
 
-def test_zensmu_tab_uses_shared_ranges(qapp):
-    tab = _zensmu_tab()
-    for key in ("stapm", "slow", "fast"):
-        assert tab._apu[key].maximum() == lr.WATTS_MAX
-        assert tab._apu[key].minimum() == lr.WATTS_MIN - 1  # the "unchanged" slot
-    assert tab._pbo["fmax"].maximum() == lr.FMAX_MAX_MHZ
-    assert tab._pbo["fmax"].minimum() == lr.FMAX_MIN_MHZ - 1
-    assert (tab._igpu_clk.minimum(), tab._igpu_clk.maximum()) == (lr.IGPU_MIN_MHZ, lr.IGPU_MAX_MHZ)
-
-
-def test_profile_editor_uses_shared_ranges(qapp):
+def test_profile_editor_uses_shared_ranges(qapp, tmp_path):
     from corecycler.gui.profiles_panel import ProfilesPanel
 
-    panel = ProfilesPanel(MagicMock(spec=ZenSmu), MagicMock(), async_io=False)
-    assert (panel._fmax.minimum(), panel._fmax.maximum()) == (lr.FMAX_MIN_MHZ, lr.FMAX_MAX_MHZ)
-    assert (panel._igpu_mhz.minimum(), panel._igpu_mhz.maximum()) == (lr.IGPU_MIN_MHZ, lr.IGPU_MAX_MHZ)
+    panel = ProfilesPanel(MagicMock(spec=ZenSmu), MagicMock(), async_io=False, directory=tmp_path, base=tmp_path)
+    # The lowest step of each box is "Not set"; values run over the shared range.
+    assert (panel._fmax.minimum() + 1, panel._fmax.maximum()) == (lr.FMAX_MIN_MHZ, lr.FMAX_MAX_MHZ)
+    assert (panel._igpu_mhz.minimum() + 1, panel._igpu_mhz.maximum()) == (lr.IGPU_MIN_MHZ, lr.IGPU_MAX_MHZ)
     for spin in (panel._stapm, panel._slow, panel._fast):
-        assert (spin.minimum(), spin.maximum()) == (lr.WATTS_MIN, lr.WATTS_MAX)
+        assert (spin.minimum() + 1, spin.maximum()) == (lr.WATTS_MIN, lr.WATTS_MAX)
+        spin.setValue(spin.minimum())
+        assert spin.text() == "Not set" and spin.opt() is None
 
 
 def test_tuner_session_spins_use_shared_ranges(qapp):
@@ -84,28 +76,30 @@ def test_tuner_session_spins_use_shared_ranges(qapp):
     assert tab._session_fmax_spin.value() == 0
 
 
-# --- ZenSMU advanced group --------------------------------------------------------
+# --- one profile system ---------------------------------------------------------
 
 
-def test_advanced_group_collapsed_by_default(qapp):
+def test_one_profile_editor_and_no_live_or_boot_profile_sections(qapp):
+    from PySide6.QtWidgets import QGroupBox
+
     tab = _zensmu_tab()
-    adv = tab._groups["advanced"]
-    assert adv.title() == "Live on the chip (applies now)"
-    assert "override" in adv.toolTip()
-    for key in ("apu", "pbo", "igpu_clock"):
-        assert adv.isAncestorOf(tab._groups[key])
-    assert not adv.isAncestorOf(tab._groups["live"])
-    assert tab._adv_body.isHidden()
+    titles = {b.title() for b in tab.findChildren(QGroupBox)}
+    assert not {t for t in titles if "Live on the chip" in t or "Boot profiles" in t}
+    assert {"advanced", "apu", "pbo", "igpu_clock"}.isdisjoint(tab._groups)
+    assert tab._groups["profiles"] is tab._workload_panel
+    panel = tab._workload_panel
+    # Common settings in view, the rest in folded sections.
+    for key in ("stapm", "slow", "fast", "fmax"):
+        assert not any(sec.body.isAncestorOf(panel._rows_w[key]) for sec in panel._sections.values()), key
+    for w in (panel._igpu_mhz, panel._os_mode):
+        assert not any(sec.body.isAncestorOf(w) for sec in panel._sections.values())
+    for key, sec in panel._sections.items():
+        assert sec.body.isHidden(), key
+    assert panel._sections["pbo"].body.isAncestorOf(panel._spins["ppt"])
+    assert panel._sections["time"].body.isAncestorOf(panel._spins["stapm_time"])
+    # Use at boot and its re-check sit with the profile actions.
+    assert panel.isAncestorOf(tab._prof_boot_btn) and panel.isAncestorOf(tab._igpu_check)
     assert not tab._groups["live"].isHidden()
-    tab._adv_toggle.setChecked(True)
-    assert not tab._adv_body.isHidden()
-    # The startup cap line stays inside the iGPU clock group; it is set by the boot profile.
-    assert tab._groups["igpu_clock"].isAncestorOf(tab._igpu_enforced_lbl)
-
-
-def test_boot_profiles_group_renamed(qapp):
-    tab = _zensmu_tab()
-    assert tab._groups["profiles"]._base_title == "Boot profiles (ZenSMU)"
 
 
 # --- one CPU stop temperature -------------------------------------------------------

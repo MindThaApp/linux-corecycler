@@ -1,4 +1,4 @@
-"""Offscreen panel: badges, editor, apply flow with mocked confirmations."""
+"""Offscreen panel: badges, editor, file actions, apply flow with mocked confirmations."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 from PySide6.QtWidgets import QMessageBox
 
 from corecycler.gui.profiles_panel import ProfilesPanel
-from corecycler.profiles import workload as wl
+from corecycler.profiles import store
 
 Q = "corecycler.gui.profiles_panel.QMessageBox.question"
 YES = QMessageBox.StandardButton.Yes
@@ -51,9 +51,28 @@ def panel(tmp_path):
 
     QApplication.instance() or QApplication([])
     zen, ig = _zen(), _igpu()
-    p = ProfilesPanel(zen, ig, base=tmp_path, snapshot_rows=lambda: [ROW], is_tuning=lambda: False, async_io=False)
+    p = ProfilesPanel(
+        zen,
+        ig,
+        base=tmp_path,
+        snapshot_rows=lambda: [ROW],
+        is_tuning=lambda: False,
+        async_io=False,
+        directory=tmp_path / "profiles",
+    )
     p._zen_mock, p._igpu_mock = zen, ig
     return p
+
+
+def _get(tmp_path, name):
+    e = store.find(name, tmp_path / "profiles")
+    return e.profile if e else None
+
+
+def _set_cpu_result(tmp_path, name, rid):
+    e = store.find(name, tmp_path / "profiles")
+    e.profile.cpu_result = rid
+    store.save(e.path, e.profile)
 
 
 def _select(p, name):
@@ -73,9 +92,7 @@ def test_builds_with_badges(panel):
 
 def test_unproven_badge_and_tooltip(panel, tmp_path):
     rid = next(r.id for r in panel._results if not r.stock)
-    p = wl.get_profile("Max", tmp_path)
-    p.cpu_result = rid
-    wl.update_profile("Max", p, tmp_path)
+    _set_cpu_result(tmp_path, "Max", rid)
     panel.reload()
     _select(panel, "Max")
     item = panel._list.currentItem()
@@ -102,9 +119,7 @@ def test_apply_declined_writes_nothing(panel):
 
 def test_unproven_apply_needs_warning_confirm(panel, tmp_path):
     rid = next(r.id for r in panel._results if not r.stock)
-    p = wl.get_profile("Max", tmp_path)
-    p.cpu_result = rid
-    wl.update_profile("Max", p, tmp_path)
+    _set_cpu_result(tmp_path, "Max", rid)
     panel.reload()
     _select(panel, "Max")
     with patch(Q, return_value=NO) as q:
@@ -122,29 +137,40 @@ def test_apply_refused_while_tuning(panel):
     assert "tuning" in panel._status.text()
 
 
-def test_delete_asks_first(panel, tmp_path):
+def test_delete_asks_first_and_uses_the_trash(panel, tmp_path):
     _select(panel, "Quiet")
-    with patch(Q, return_value=NO):
+    trashed = []
+
+    def trash(path, boot=None):
+        trashed.append(path)
+        path.unlink()  # stands in for the Trash in this throwaway folder
+        return True, "Moved Quiet to the Trash"
+
+    with patch(Q, return_value=NO), patch("corecycler.gui.profiles_panel.zenwatt_profile.trash", trash):
         panel._delete()
-    assert wl.get_profile("Quiet", tmp_path)
-    with patch(Q, return_value=YES):
+    assert _get(tmp_path, "Quiet") and not trashed
+    with patch(Q, return_value=YES), patch("corecycler.gui.profiles_panel.zenwatt_profile.trash", trash):
         panel._delete()
-    assert wl.get_profile("Quiet", tmp_path) is None
+    assert _get(tmp_path, "Quiet") is None and trashed == [tmp_path / "profiles" / "Quiet.toml"]
 
 
 def test_new_duplicate_save_and_unique(panel, tmp_path):
     _select(panel, "Quiet")
     panel._duplicate()
-    assert wl.get_profile("Quiet (2)", tmp_path)
+    assert _get(tmp_path, "Quiet (2)")
     panel._name.setText("Max")
     panel._save()
     assert "already exists" in panel._status.text()
     panel._name.setText("Renamed")
     panel._fmax.setValue(3000)
     panel._save()
-    assert wl.get_profile("Renamed", tmp_path).fmax_mhz == 3000
+    assert _get(tmp_path, "Renamed").fmax_mhz == 3000
+    assert _get(tmp_path, "Quiet (2)") is None  # renamed, not copied
     panel._new()
-    assert wl.get_profile("New profile 1", tmp_path)
+    assert _get(tmp_path, "New profile 1")
+    with patch("corecycler.gui.profiles_panel.QInputDialog.getText", return_value=("Calm", True)):
+        panel._rename()
+    assert _get(tmp_path, "Calm") and _get(tmp_path, "New profile 1") is None
 
 
 def test_rename_and_hide_result(panel, tmp_path):
@@ -166,11 +192,11 @@ def test_autoswitch_enable_confirm_and_save(panel, tmp_path):
     with patch(Q, return_value=YES):
         panel._auto.setChecked(True)
         panel._toggle_auto(True)
-    assert wl.load_store(tmp_path)["autoswitch"]["enabled"] is True
+    assert store.load_autoswitch(tmp_path / "profiles")["enabled"] is True
     assert panel._timer.isActive()
     panel._add_rule_row("steam", "AI GPU")
     panel._save_rules()
-    assert {"pattern": "steam", "profile": "AI GPU"} in wl.load_store(tmp_path)["autoswitch"]["rules"]
+    assert {"pattern": "steam", "profile": "AI GPU"} in store.load_autoswitch(tmp_path / "profiles")["rules"]
     panel._timer.stop()
 
 
@@ -205,7 +231,7 @@ def test_showing_the_panel_reloads_it(panel):
 
 
 def _profile_files(tmp_path):
-    return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and "clock-caps" not in p.parts}
+    return {p: p.read_bytes() for p in (tmp_path / "profiles").rglob("*") if p.is_file()}
 
 
 def test_try_now_applies_unsaved_values_without_saving(panel, tmp_path):
@@ -217,7 +243,7 @@ def test_try_now_applies_unsaved_values_without_saving(panel, tmp_path):
         panel._try_now()
     assert q.called
     panel._igpu_mock.set_max.assert_called_with(1500)
-    assert wl.get_profile("Quiet", tmp_path).igpu_max_mhz != 1500
+    assert _get(tmp_path, "Quiet").igpu_max_mhz != 1500
     assert _profile_files(tmp_path) == before  # no profile file written
     assert "Try now" in panel._try_btn.text() and "without saving" in panel._try_btn.toolTip()
 
@@ -256,3 +282,242 @@ def test_now_labels_show_values_and_question_mark(panel):
     panel.set_now(stapm="55 W", fmax=None)
     assert panel._now["stapm"].text() == "now 55 W"
     assert panel._now["fmax"].text() == "now ?"
+
+
+# --- one profile system ---------------------------------------------------------------
+
+BOOT_TOML = """schema = 1
+
+[target]
+codename = "strix-halo"
+
+[curve_optimizer]
+all = -17
+igpu = -20
+
+[pbo]
+fmax_mhz = 5150
+tdc_a = 160
+
+[apu]
+stapm_w = 132
+stapm_time_s = 300
+"""
+
+
+def test_a_boot_profile_file_is_in_the_list_with_its_values(panel, tmp_path):
+    (tmp_path / "profiles" / "daily.toml").write_text(BOOT_TOML)
+    panel.reload()
+    _select(panel, "daily")
+    assert panel._fmax.value() == 5150 and panel._spins["tdc"].value() == 160
+    assert panel._spins["stapm_time"].value() == 300
+    assert panel._slow.text() == "Not set" and panel._igpu_mhz.text() == "Not set"
+    assert panel._cpu.currentText() == "From the profile file" and panel._cpu.currentData() is None
+    prof = panel._from_editor()
+    assert (prof.co_all, prof.co_igpu, prof.igpu_set, prof.cores) == (-17, -20, False, None)
+
+
+def test_not_set_fields_stay_out_of_the_saved_profile(panel, tmp_path):
+    _select(panel, "Quiet")
+    panel._slow.set_opt(None)
+    panel._spins["tdc_soc"].setValue(60)
+    panel._igpu_auto.setChecked(False)
+    panel._igpu_mhz.set_opt(None)
+    panel._save()
+    q = _get(tmp_path, "Quiet")
+    assert q.slow_w is None and q.tdc_soc_a == 60 and not q.igpu_set
+    assert "slow_w" not in (tmp_path / "profiles" / "Quiet.toml").read_text()
+    _select(panel, "Max")
+    _select(panel, "Quiet")
+    assert panel._slow.text() == "Not set" and panel._spins["tdc_soc"].value() == 60
+
+
+def test_saving_the_boot_profile_says_to_use_it_at_boot_again(panel, tmp_path):
+    path = tmp_path / "profiles" / "Quiet.toml"
+    panel._boot_source = lambda: str(path)
+    panel.reload()
+    _select(panel, "Quiet")
+    assert panel._list.currentItem().text().endswith("Quiet (at boot)")
+    panel._save()
+    assert "Use at boot again" in panel._status.text()
+    panel._name.setText("Other")
+    panel._save()
+    assert "used at boot" in panel._status.text() and path.exists()
+
+
+def test_profile_buttons_are_short_with_tooltips(panel):
+    from PySide6.QtWidgets import QPushButton
+
+    for btn in panel.findChildren(QPushButton):
+        if btn.text() in ("Stock", "Max"):
+            continue
+        assert btn.toolTip(), btn.text()
+        assert len(btn.text()) <= 12, btn.text()
+
+
+def test_saving_a_file_with_comments_asks_first(panel, tmp_path):
+    path = tmp_path / "profiles" / "daily.toml"
+    path.write_text("# my notes\n" + BOOT_TOML)
+    panel.reload()
+    _select(panel, "daily")
+    panel._spins["stapm"].setValue(100)
+    with patch(Q, return_value=NO):
+        panel._save()
+    assert path.read_text().startswith("# my notes")
+    with patch(Q, return_value=YES):
+        panel._save()
+    assert _get(tmp_path, "daily").stapm_w == 100
+
+
+def test_an_unreadable_autoswitch_file_is_left_alone(panel, tmp_path):
+    path = tmp_path / "profiles" / store.AUTOSWITCH_NAME
+    path.write_text("{broken")
+    panel.reload()
+    assert "could not be read" in panel._status.text()
+    with patch(Q, return_value=YES):
+        panel._auto.setChecked(True)
+        panel._toggle_auto(True)
+    assert not panel._auto.isChecked() and not panel._timer.isActive()
+    panel._add_rule_row("steam", "AI GPU")
+    panel._save_rules()
+    assert "could not be read" in panel._status.text()
+    _select(panel, "Quiet")
+    with patch("corecycler.gui.profiles_panel.QInputDialog.getText", return_value=("Calm", True)):
+        panel._rename()
+    assert _get(tmp_path, "Calm") is not None
+    assert path.read_text() == "{broken"
+
+
+def test_renaming_by_save_says_when_rules_could_not_follow(panel, tmp_path):
+    path = tmp_path / "profiles" / store.AUTOSWITCH_NAME
+    path.write_text("{broken")
+    _select(panel, "Quiet")
+    panel._name.setText("Calm")
+    panel._save()
+    assert "Saved Calm" in panel._status.text() and "not updated" in panel._status.text()
+    assert path.read_text() == "{broken"
+
+
+ODD = """schema = 1
+
+[apu]
+stapm_w = 132.5
+slow_w = 146
+fast_w = 154
+stapm_time_s = 9999
+power_mode = "turbo"
+
+[pbo]
+ppt_w = 154
+tdc_a = 999
+scalar = 2.5
+fmax_mhz = 4150
+"""
+
+
+def test_untouched_boxes_save_the_file_values_exactly(panel, tmp_path):
+    import json
+    import tomllib
+
+    path = tmp_path / "profiles" / "odd.toml"
+    path.write_text(ODD)
+    side = tmp_path / "profiles" / "odd.zenwatt.json"
+    side.write_text(json.dumps({"schema": 1, "cpu_clock_limit_mhz": 3550, "cores": "weird"}))
+    panel.reload()
+    _select(panel, "odd")
+    assert panel._stapm.value() == 132.5 and panel._spins["scalar"].value() == 2.5  # decimals shown
+    panel._slow.setValue(140)
+    panel._save()
+    data = tomllib.loads(path.read_text())
+    want = tomllib.loads(ODD)
+    want["apu"]["slow_w"] = 140
+    assert data == want
+    assert json.loads(side.read_text()) == {
+        "schema": 1,
+        "cpu_clock_limit_mhz": 3550,
+        "cores": "weird",
+        "os_power_mode": None,
+    }
+    _select(panel, "odd")
+    panel._stapm.setValue(120.5)
+    panel._save()
+    assert tomllib.loads(path.read_text())["apu"]["stapm_w"] == 120.5
+
+
+def test_rules_naming_a_missing_profile_show_it_and_keep_it(panel, tmp_path):
+    pdir = tmp_path / "profiles"
+    (pdir / "Broken.toml").write_text("not [valid")
+    store.save_autoswitch(
+        {
+            "enabled": False,
+            "rules": [{"pattern": "a", "profile": "Gone"}, {"pattern": "b", "profile": "Broken"}],
+            "default": "Gone",
+        },
+        pdir,
+    )
+    panel.reload()
+    texts = [panel._rules.cellWidget(i, 1).currentText() for i in range(panel._rules.rowCount())]
+    assert texts == ["Gone (missing)", "Broken (missing)"]
+    assert panel._default.currentText() == "Gone (missing)"
+    panel._save_rules()
+    auto = store.load_autoswitch(pdir)
+    assert [r["profile"] for r in auto["rules"]] == ["Gone", "Broken"] and auto["default"] == "Gone"
+    sw = panel._make_switcher()
+    applied = []
+    sw._apply = lambda name: applied.append(name) or True
+    assert not sw._proven("Gone") and not sw._proven("Broken")
+
+
+def test_a_clamped_box_says_so_and_any_edit_counts(panel, tmp_path):
+    import tomllib
+
+    path = tmp_path / "profiles" / "big.toml"
+    path.write_text("schema = 1\n\n[pbo]\nedc_a = 9000\nfmax_mhz = 4800\n")
+    panel.reload()
+    _select(panel, "big")
+    edc = panel._spins["edc"]
+    shown = edc.value()
+    assert shown < 9000 and "9000" in edc.toolTip()
+    panel._save()  # untouched: the file value stays
+    assert tomllib.loads(path.read_text())["pbo"]["edc_a"] == 9000
+    edc.setValue(shown - 1)
+    edc.setValue(shown)  # set back on purpose to the shown value
+    panel._save()
+    assert tomllib.loads(path.read_text())["pbo"]["edc_a"] == shown
+    _select(panel, "big")
+    assert "9000" not in panel._spins["edc"].toolTip()
+
+
+def test_an_edited_fmax_brings_its_clock_limit_along(panel, tmp_path, monkeypatch):
+    from corecycler.power import fmax_floor
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: None)
+    _select(panel, "Quiet")
+    panel._fmax.setValue(3300)
+    assert panel._from_editor().clock_limit_mhz == 3300
+
+
+def test_a_not_copied_notice_from_an_earlier_copy_is_shown_when_the_panel_opens(tmp_path):
+    import json
+
+    from corecycler.profiles import workload as wl
+
+    (tmp_path / wl.WORKLOADS_NAME).write_text(
+        json.dumps({"seeded": True, "profiles": [{"name": "Good"}, {"name": "Bad", "fmax_mhz": "fast"}]})
+    )
+    assert "Bad" in store.migrate(tmp_path / "profiles", tmp_path, [])  # e.g. run from another tab; message lost
+    assert store.migrate(tmp_path / "profiles", tmp_path, []) is None
+    assert "Bad" in store.migration_notice(tmp_path)
+    p = ProfilesPanel(
+        _zen(),
+        _igpu(),
+        base=tmp_path,
+        snapshot_rows=lambda: [ROW],
+        is_tuning=lambda: False,
+        async_io=False,
+        directory=tmp_path / "profiles",
+    )
+    assert "Bad" in p._status.text() and "not copied" in p._status.text().lower()
+    p._status.setText("")
+    p.reload()
+    assert "Bad" not in p._status.text()  # shown once per opening

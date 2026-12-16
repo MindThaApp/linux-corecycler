@@ -1,4 +1,10 @@
-"""Workload profiles: a CPU result + iGPU result + clocks + power limits.
+"""Profiles: what one saved profile sets, whether it is proven, and how it is applied.
+
+A profile holds a CPU result + iGPU result (their Curve Optimizer offsets),
+clocks, power limits and the other ZenSMU settings. Every setting is optional:
+``None`` means "not set by this profile" and leaves the chip alone. Profiles
+live on disk as a ZenSMU TOML plus a ``<name>.zenwatt.json`` beside it
+(corecycler.profiles.store).
 
 ``check`` says whether a profile stays inside what was proven stable,
 ``plan_apply`` orders the hardware writes safely, ``apply`` runs them through
@@ -9,15 +15,16 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from corecycler.config.paths import atomic_write
 from corecycler.power import cpu_online, fmax_floor, os_power_mode
 from corecycler.power.zensmu import (
     APU_MODES,
     CO_RESET,
+    MAX_WATTS,
+    MIN_WATTS,
     ROLLBACK,
     ZenSmu,
     apu_set_args,
@@ -42,23 +49,55 @@ DEFAULT_RULES = [
     {"pattern": "lm-studio|llama-server", "profile": "AI GPU"},
 ]
 
+# Profile field -> ``apu set`` key, for the APU settings beside STAPM/Slow/Fast.
+APU_EXTRA = (
+    ("stapm_time_s", "stapm_time"),
+    ("slow_time_s", "slow_time"),
+    ("apu_slow_w", "apu_slow"),
+    ("tdc_soc_a", "tdc_soc"),
+    ("edc_soc_a", "edc_soc"),
+    ("apu_skin_c", "apu_skin"),
+    ("dgpu_skin_c", "dgpu_skin"),
+)
+# Profile field -> ``pbo set`` key (Fmax has its own step).
+PBO_FIELDS = (("ppt_w", "ppt"), ("tdc_a", "tdc"), ("edc_a", "edc"), ("tctl_c", "tctl"), ("scalar", "scalar"))
+
 
 @dataclass
 class WorkloadProfile:
     name: str
-    cpu_result: str = STOCK_CPU
-    gpu_result: str = STOCK_GPU
-    fmax_mhz: int = 4800
+    cpu_result: str | None = STOCK_CPU  # None: no CPU result (the file's own CO values, if any)
+    gpu_result: str | None = STOCK_GPU  # None: no GPU result (the file's own iGPU offset, if any)
+    fmax_mhz: int | None = 4800
     igpu_max_mhz: int | None = None  # None = automatic (card maximum)
-    stapm_w: int = 45
-    slow_w: int = 45
-    fast_w: int = 55
+    stapm_w: int | None = 45
+    slow_w: int | None = 45
+    fast_w: int | None = 55
     mode: str | None = None
     flat_power: bool = False
-    cores: str = "all"  # one of cpu_online.MODES
+    cores: str | None = "all"  # one of cpu_online.MODES; None = not set
     os_power_mode: str | None = None  # power-profiles-daemon mode; None = leave as is
+    igpu_set: bool = True  # False: the iGPU clock is not set by this profile
+    stapm_time_s: int | None = None
+    slow_time_s: int | None = None
+    apu_slow_w: int | None = None
+    tdc_soc_a: int | None = None
+    edc_soc_a: int | None = None
+    apu_skin_c: int | None = None
+    dgpu_skin_c: int | None = None
+    ppt_w: int | None = None
+    tdc_a: int | None = None
+    edc_a: int | None = None
+    tctl_c: int | None = None
+    scalar: int | None = None
+    # Curve Optimizer values read from the profile file, used when no result is chosen.
+    co_all: int | None = None
+    co_per_core: dict[int, int] | None = None
+    co_igpu: int | None = None
+    # The Linux clock limit the profile file stores for its Fmax (what Use at boot sets).
+    clock_limit_mhz: int | None = None
 
-    def limits(self) -> tuple[int, int, int]:
+    def limits(self) -> tuple[int | None, int | None, int | None]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
         if self.flat_power:
             return self.stapm_w, self.stapm_w, self.stapm_w
@@ -89,19 +128,34 @@ def seed_profiles() -> list[WorkloadProfile]:
     ]
 
 
-# --- store ----------------------------------------------------------------
+def default_autoswitch() -> dict:
+    return {"enabled": False, "rules": [dict(r) for r in DEFAULT_RULES], "default": "Quiet"}
 
 
-def _path(base: Path | None) -> Path:
-    return (base or profiles_dir()) / WORKLOADS_NAME
+# --- the old store (read only, for the one-time copy into profile files) ----------
+
+_LEGACY_FIELDS = (
+    "name",
+    "cpu_result",
+    "gpu_result",
+    "fmax_mhz",
+    "igpu_max_mhz",
+    "stapm_w",
+    "slow_w",
+    "fast_w",
+    "mode",
+    "flat_power",
+    "cores",
+    "os_power_mode",
+)
 
 
 def _clean_profile(raw: object) -> WorkloadProfile | None:
+    """One profile from the old workloads.json, or None when unusable."""
     if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not raw["name"].strip():
         return None
-    known = WorkloadProfile.__dataclass_fields__
     try:
-        prof = WorkloadProfile(**{k: v for k, v in raw.items() if k in known})
+        prof = WorkloadProfile(**{k: v for k, v in raw.items() if k in _LEGACY_FIELDS})
     except TypeError:
         return None
     if prof.cores not in cpu_online.MODES:
@@ -113,106 +167,44 @@ def _clean_profile(raw: object) -> WorkloadProfile | None:
     return prof
 
 
-def default_autoswitch() -> dict:
-    return {"enabled": False, "rules": [dict(r) for r in DEFAULT_RULES], "default": "Quiet"}
-
-
-def load_store(base: Path | None = None) -> dict:
-    """Profiles + auto-switch config; seeds the presets on first run only."""
-    path = _path(base)
+def read_legacy(base: Path | None = None) -> tuple[list[WorkloadProfile], dict] | None:
+    """(profiles, auto-switch settings) from the old workloads.json; None when
+    there is no such file. Raises ValueError for an unreadable one. Never writes."""
+    path = (base or profiles_dir()) / WORKLOADS_NAME
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except OSError:
-        data = None
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ValueError(f"{path} is not readable ({e})") from None
+    try:
+        data = json.loads(text)
     except ValueError:
-        # Unreadable file: keep it untouched and work from a blank in-memory store.
-        log.warning("%s is not valid JSON; leaving it as is", path)
-        return {"seeded": True, "profiles": [], "autoswitch": default_autoswitch(), "broken": True}
+        raise ValueError(f"{path} is not valid JSON") from None
     if not isinstance(data, dict):
-        data = {"seeded": False}
-    if not isinstance(data.get("autoswitch"), dict):
-        data["autoswitch"] = default_autoswitch()
-    if not isinstance(data.get("profiles"), list):
-        data["profiles"] = []
-    if not data.get("seeded"):
-        data["profiles"] = [asdict(p) for p in seed_profiles()]
-        data["seeded"] = True
-        save_store(data, base)
-    return data
+        raise ValueError(f"{path} is not a JSON object")
+    raw = data.get("profiles") if isinstance(data.get("profiles"), list) else []
+    profiles = [p for p in (_clean_profile(r) for r in raw) if p]
+    if not data.get("seeded") and not profiles:
+        profiles = seed_profiles()  # the old store seeded these on its first read
+    auto = data.get("autoswitch") if isinstance(data.get("autoswitch"), dict) else default_autoswitch()
+    return profiles, auto
 
 
-def save_store(data: dict, base: Path | None = None) -> None:
-    if data.get("broken"):
-        raise OSError("workloads file is unreadable; not overwriting it")
-    path = _path(base)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, json.dumps({k: v for k, v in data.items() if k != "broken"}, indent=2))
+# --- the store (profile files) ------------------------------------------------------
 
 
-def list_profiles(base: Path | None = None) -> list[WorkloadProfile]:
-    return [p for p in (_clean_profile(r) for r in load_store(base)["profiles"]) if p]
+def list_profiles(directory: Path | None = None) -> list[WorkloadProfile]:
+    """Every readable profile in the profile folder (the default one after the one-time copy)."""
+    from corecycler.profiles import store
+
+    if directory is None:
+        store.migrate()
+    return store.list_profiles(directory)
 
 
-def get_profile(name: str, base: Path | None = None) -> WorkloadProfile | None:
-    return next((p for p in list_profiles(base) if p.name == name), None)
-
-
-def add_profile(profile: WorkloadProfile, base: Path | None = None) -> None:
-    """Add a profile; a name already in use is an error (never overwrites)."""
-    data = load_store(base)
-    name = profile.name.strip()
-    if not name:
-        raise ValueError("A profile needs a name")
-    if any(isinstance(r, dict) and r.get("name") == name for r in data["profiles"]):
-        raise ValueError(f"A profile named {name!r} already exists")
-    profile.name = name
-    data["profiles"].append(asdict(profile))
-    save_store(data, base)
-
-
-def update_profile(old_name: str, profile: WorkloadProfile, base: Path | None = None) -> None:
-    """Replace exactly the profile called ``old_name`` (a rename must stay unique)."""
-    data = load_store(base)
-    new = profile.name.strip()
-    names = [r.get("name") if isinstance(r, dict) else None for r in data["profiles"]]
-    if old_name not in names:
-        raise KeyError(old_name)
-    if new != old_name and new in names:
-        raise ValueError(f"A profile named {new!r} already exists")
-    profile.name = new
-    data["profiles"][names.index(old_name)] = asdict(profile)
-    if new != old_name:
-        auto = data["autoswitch"]
-        for r in auto.get("rules", []):
-            if isinstance(r, dict) and r.get("profile") == old_name:
-                r["profile"] = new
-        if auto.get("default") == old_name:
-            auto["default"] = new
-    save_store(data, base)
-
-
-def delete_profile(name: str, base: Path | None = None) -> bool:
-    """Remove one profile. Only called from an explicit, confirmed user action."""
-    data = load_store(base)
-    keep = [r for r in data["profiles"] if not (isinstance(r, dict) and r.get("name") == name)]
-    if len(keep) == len(data["profiles"]):
-        return False
-    data["profiles"] = keep
-    save_store(data, base)
-    return True
-
-
-def duplicate_profile(name: str, base: Path | None = None) -> WorkloadProfile:
-    src = get_profile(name, base)
-    if src is None:
-        raise KeyError(name)
-    taken = {p.name for p in list_profiles(base)}
-    n = 2
-    while f"{name} ({n})" in taken:
-        n += 1
-    copy = WorkloadProfile(**{**asdict(src), "name": f"{name} ({n})"})
-    add_profile(copy, base)
-    return copy
+def get_profile(name: str, directory: Path | None = None) -> WorkloadProfile | None:
+    return next((p for p in list_profiles(directory) if p.name == name), None)
 
 
 # --- proof ----------------------------------------------------------------
@@ -231,30 +223,42 @@ class ProofStatus:
 def check(profile: WorkloadProfile, results: Iterable[TuningResult], card_max_mhz: int | None = None) -> ProofStatus:
     """Proven iff the clocks stay within what the chosen results proved.
 
-    Stock results are always fine. An automatic iGPU cap counts as the card
-    maximum, so it needs ``card_max_mhz`` to be judged against a tuned result.
+    Stock results are always fine, and so is no result unless the profile
+    file itself sets non-zero Curve Optimizer offsets. An automatic (or not
+    set) iGPU cap counts as the card maximum, so it needs ``card_max_mhz`` to
+    be judged against a tuned result; so does a tuned CPU result without Fmax.
     """
     results = list(results)
     reasons: list[str] = []
-    cpu = find_result(results, profile.cpu_result)
-    if cpu is None:
+    cpu = find_result(results, profile.cpu_result) if profile.cpu_result is not None else None
+    if profile.cpu_result is None:
+        file_co = [profile.co_all or 0, *(profile.co_per_core or {}).values()]
+        if any(v != 0 for v in file_co):
+            reasons.append("CPU offsets come from the profile file, not from a tested result")
+    elif cpu is None:
         reasons.append(f"CPU result {profile.cpu_result!r} not found")
     elif not cpu.stock:
         if cpu.proven_fmax_mhz is None:
             reasons.append(f"CPU result {cpu.name!r} has no proven clock")
+        elif profile.fmax_mhz is None:
+            reasons.append("Fmax is not set by this profile, so the proven clock cannot be checked")
         elif profile.fmax_mhz > cpu.proven_fmax_mhz:
             reasons.append(f"Fmax {profile.fmax_mhz} MHz is above the proven {cpu.proven_fmax_mhz:g} MHz")
-    gpu = find_result(results, profile.gpu_result)
-    if gpu is None:
+    gpu = find_result(results, profile.gpu_result) if profile.gpu_result is not None else None
+    if profile.gpu_result is None:
+        if profile.co_igpu:
+            reasons.append("The iGPU offset comes from the profile file, not from a tested result")
+    elif gpu is None:
         reasons.append(f"GPU result {profile.gpu_result!r} not found")
     elif not gpu.stock:
-        cap = profile.igpu_max_mhz if profile.igpu_max_mhz is not None else card_max_mhz
+        manual = profile.igpu_set and profile.igpu_max_mhz is not None
+        cap = profile.igpu_max_mhz if manual else card_max_mhz
         if gpu.proven_igpu_mhz is None:
             reasons.append(f"GPU result {gpu.name!r} has no proven clock")
         elif cap is None:
             reasons.append("Automatic iGPU clock cannot be checked: card maximum unknown")
         elif cap > gpu.proven_igpu_mhz:
-            what = "iGPU cap" if profile.igpu_max_mhz is not None else "Automatic iGPU maximum"
+            what = "iGPU cap" if manual else "Automatic iGPU maximum"
             reasons.append(f"{what} {cap} MHz is above the proven {gpu.proven_igpu_mhz} MHz")
     return ProofStatus(not reasons, tuple(reasons))
 
@@ -279,6 +283,7 @@ class Step:
     cores: str | None = None  # a cpu_online mode
     os_mode: str | None = None  # a power-profiles-daemon mode
     fmax: int | None = None  # the requested Fmax (written through fmax_floor)
+    fmax_limit: int | None = None  # the profile's stored clock limit (decides without floor or read-back)
 
 
 @dataclass(frozen=True)
@@ -293,6 +298,36 @@ def _rising(new: float | None, cur: float | None) -> bool:
     return new is None or cur is None or new > cur
 
 
+def _bad_number(profile: WorkloadProfile) -> str | None:
+    for attr in (
+        "fmax_mhz",
+        "igpu_max_mhz",
+        "stapm_w",
+        "slow_w",
+        "fast_w",
+        *(a for a, _ in APU_EXTRA),
+        *(a for a, _ in PBO_FIELDS),
+    ):
+        v = getattr(profile, attr)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int | float) or v <= 0):
+            return f"{attr} must be a positive number"
+    return None
+
+
+def _cpu_co_step(profile: WorkloadProfile, cpu: TuningResult | None) -> Step | None:
+    if cpu is not None:
+        offsets = {int(k): v for k, v in cpu.offsets.items() if k.lstrip("-").isdigit()}
+        if cpu.stock or not offsets:
+            return Step("Reset core offsets to stock", tuple(CO_RESET))
+        return Step(f"Set {len(offsets)} core offsets", tuple(co_set_args(per_core=offsets)))
+    if profile.co_per_core:
+        per = profile.co_per_core
+        return Step(f"Set {len(per)} core offsets from the profile file", tuple(co_set_args(per_core=per)))
+    if profile.co_all is not None:
+        return Step(f"Set all-core offset to {profile.co_all}", tuple(co_set_args(all_core=profile.co_all)))
+    return None
+
+
 def plan_apply(
     profile: WorkloadProfile,
     results: Iterable[TuningResult],
@@ -301,9 +336,10 @@ def plan_apply(
     card_max_mhz: int | None = None,
     cpu_base: Path | None = None,
 ) -> Plan:
-    """Ordered writes. Lowering a clock: clock first, then its CO. Raising: CO
-    first, then the clock, so deep CO never meets a higher clock. Limits are
-    lowered before everything, raised after everything."""
+    """Ordered writes for what the profile sets; settings it leaves unset get
+    no step. Lowering a clock: clock first, then its CO. Raising: CO first,
+    then the clock, so deep CO never meets a higher clock. Limits are lowered
+    before everything, raised after everything."""
     results = list(results)
     cur = current or CurrentState()
     proof = check(profile, results, card_max_mhz)
@@ -312,55 +348,73 @@ def plan_apply(
     if profile.mode is not None and profile.mode not in APU_MODES:
         return Plan(refused=f"Mode must be one of {', '.join(APU_MODES)}", proof=proof)
     limits = profile.limits()
-    err = ZenSmu.validate_limits(*limits)
-    if err:
-        return Plan(refused=err, proof=proof)
-    if profile.cores not in cpu_online.MODES:
+    for name, v in zip(("STAPM", "Slow", "Fast"), limits, strict=True):
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int):
+            return Plan(refused=f"{name} limit must be a whole number of watts", proof=proof)
+        if not MIN_WATTS <= v <= MAX_WATTS:
+            return Plan(refused=f"{name} limit must be {MIN_WATTS}-{MAX_WATTS} W", proof=proof)
+    bad = _bad_number(profile)
+    if bad:
+        return Plan(refused=bad, proof=proof)
+    if profile.cores is not None and profile.cores not in cpu_online.MODES:
         return Plan(refused=f"Cores must be one of {', '.join(cpu_online.MODES)}", proof=proof)
-    cpu = find_result(results, profile.cpu_result)
-    gpu = find_result(results, profile.gpu_result)
-    if cpu is None or gpu is None:
+    cpu = find_result(results, profile.cpu_result) if profile.cpu_result is not None else None
+    gpu = find_result(results, profile.gpu_result) if profile.gpu_result is not None else None
+    if (profile.cpu_result is not None and cpu is None) or (profile.gpu_result is not None and gpu is None):
         return Plan(refused="A chosen tuning result no longer exists", proof=proof)
 
     # CPU domain
     fmax_step = None
-    if cur.fmax_mhz is None or cur.fmax_mhz != profile.fmax_mhz:
+    if profile.fmax_mhz is not None:  # also when the SMU already matches: the Linux limit follows the profile
         # Below the firmware floor: the SMU takes the floor and a Linux clock
         # limit holds the requested value (corecycler.power.fmax_floor).
-        smu, limit = fmax_floor.split(profile.fmax_mhz, fmax_floor.floor_mhz())
+        smu, limit = fmax_floor.split(round(profile.fmax_mhz), fmax_floor.floor_mhz())
         label = f"Set Fmax to {profile.fmax_mhz} MHz" + (
             f" (firmware floor {smu} MHz plus Linux clock limit {limit} MHz)" if limit else ""
         )
-        fmax_step = Step(label, tuple(pbo_set_args({"fmax": smu})), fmax=profile.fmax_mhz)
-    cpu_offsets = {int(k): v for k, v in cpu.offsets.items() if k.lstrip("-").isdigit()}
-    if cpu.stock or not cpu_offsets:
-        co_cpu = Step("Reset core offsets to stock", tuple(CO_RESET))
-    else:
-        co_cpu = Step(f"Set {len(cpu_offsets)} core offsets", tuple(co_set_args(per_core=cpu_offsets)))
+        fmax_step = Step(
+            label, tuple(pbo_set_args({"fmax": smu})), fmax=profile.fmax_mhz, fmax_limit=profile.clock_limit_mhz
+        )
+    co_cpu = _cpu_co_step(profile, cpu)
     cpu_raise = _rising(profile.fmax_mhz, cur.fmax_mhz)
     cpu_steps = [co_cpu, fmax_step] if cpu_raise else [fmax_step, co_cpu]
 
     # GPU domain
-    target = profile.igpu_max_mhz
-    if target is None:
-        clock_step = Step("iGPU clock back to automatic", igpu=("reset",))
-        gpu_raise = _rising(card_max_mhz, cur.igpu_max_mhz)
-    else:
-        clock_step = Step(f"Set iGPU max clock to {target} MHz", igpu=("set_max", target))
-        gpu_raise = _rising(target, cur.igpu_max_mhz)
-    igpu_co = gpu.offsets.get("igpu", 0) if not gpu.stock else 0
-    co_gpu = Step(f"Set iGPU offset to {igpu_co}", tuple(co_set_args(igpu=igpu_co)))
+    clock_step = None
+    gpu_raise = True
+    if profile.igpu_set:
+        target = profile.igpu_max_mhz
+        if target is None:
+            clock_step = Step("iGPU clock back to automatic", igpu=("reset",))
+            gpu_raise = _rising(card_max_mhz, cur.igpu_max_mhz)
+        else:
+            clock_step = Step(f"Set iGPU max clock to {target} MHz", igpu=("set_max", target))
+            gpu_raise = _rising(target, cur.igpu_max_mhz)
+    igpu_co = profile.co_igpu if gpu is None else (0 if gpu.stock else gpu.offsets.get("igpu", 0))
+    co_gpu = Step(f"Set iGPU offset to {igpu_co}", tuple(co_set_args(igpu=igpu_co))) if igpu_co is not None else None
     gpu_steps = [co_gpu, clock_step] if gpu_raise else [clock_step, co_gpu]
 
-    limit_step = Step(
-        f"Set power limits {limits[0]}/{limits[1]}/{limits[2]} W" + (f", mode {profile.mode}" if profile.mode else ""),
-        tuple(apu_set_args({"stapm": limits[0], "slow": limits[1], "fast": limits[2], "mode": profile.mode})),
-    )
-    limits_raise = cur.limits is None or any(n > o for n, o in zip(limits, cur.limits, strict=True))
+    limit_steps = []
+    if any(v is not None for v in limits) or profile.mode:
+        shown = "/".join("-" if v is None else str(v) for v in limits)
+        values = {"stapm": limits[0], "slow": limits[1], "fast": limits[2], "mode": profile.mode}
+        label = f"Set power limits {shown} W" + (f", mode {profile.mode}" if profile.mode else "")
+        limit_steps.append(Step(label, tuple(apu_set_args(values))))
+    extra = {key: getattr(profile, attr) for attr, key in APU_EXTRA if getattr(profile, attr) is not None}
+    if extra:
+        limit_steps.append(
+            Step("Set APU " + ", ".join(f"{k} {v:g}" for k, v in extra.items()), tuple(apu_set_args(extra)))
+        )
+    pbo = {key: getattr(profile, attr) for attr, key in PBO_FIELDS if getattr(profile, attr) is not None}
+    if pbo:
+        limit_steps.append(Step("Set PBO " + ", ".join(f"{k} {v:g}" for k, v in pbo.items()), tuple(pbo_set_args(pbo))))
+    limits_raise = cur.limits is None or any(n is not None and n > o for n, o in zip(limits, cur.limits, strict=True))
     body = [s for s in (*cpu_steps, *gpu_steps) if s is not None]
-    steps = [*body, limit_step] if limits_raise else [limit_step, *body]
+    steps = [*body, *limit_steps] if limits_raise else [*limit_steps, *body]
     cbase = cpu_base or cpu_online.SYS_CPU
-    if profile.cores != "all" or not cpu_online.current_state(cbase).all_online:
+    if profile.cores is not None and (profile.cores != "all" or not cpu_online.current_state(cbase).all_online):
         steps.append(Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores))
     if profile.os_power_mode is not None:
         label = f"Set OS power mode to {os_power_mode.LABELS[profile.os_power_mode]}"
@@ -391,10 +445,18 @@ def default_is_tuning() -> bool:
     return first.isdigit() and Path("/proc", first).exists()
 
 
+_POWER_FLAGS = frozenset({"--stapm", "--slow", "--fast", "--mode"})
+
+
 def _extreme(argv, allow_extreme: bool) -> bool:
-    """Power limits pass zensmu's generic 100 W guard: the app bounds watts
-    itself (MIN_WATTS-MAX_WATTS) and the firmware clamps to the board."""
-    return allow_extreme or (len(argv) > 0 and argv[0] == "apu")
+    """STAPM/Slow/Fast pass zensmu's generic 100 W guard: the app bounds those
+    watts itself (MIN_WATTS-MAX_WATTS) and the firmware clamps to the board.
+    Every other setting keeps zensmu's soft limits unless ``allow_extreme``."""
+    if allow_extreme:
+        return True
+    if len(argv) < 2 or argv[0] != "apu" or argv[1] != "set":
+        return False
+    return {a for a in argv[2:] if a.startswith("--")} <= _POWER_FLAGS
 
 
 def apply(
@@ -448,7 +510,7 @@ def apply(
             report.done.append(s.label)
             continue
         if s.fmax is not None:
-            r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme)
+            r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme, stored_limit=s.fmax_limit)
             ok, text = r.ok, r.message
         elif s.argv is not None:
             ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme))

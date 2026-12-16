@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import tomllib
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +15,7 @@ from corecycler.engine import freq_cap
 from corecycler.power import boot_profile, fmax_floor, zenwatt_profile
 from corecycler.power.boot_profile import BootProfile, BootProfileStatus, summary_text
 from corecycler.power.igpu_boot import BootStatus
-from corecycler.power.zensmu import PboInfo, ZenSmu, merge_live
+from corecycler.power.zensmu import PboInfo, ZenSmu
 from corecycler.power.zenwatt_profile import Extras
 from corecycler.systemd_files import MARKER
 
@@ -63,52 +62,6 @@ def test_no_sidecar_and_bad_sidecar(tmp_path):
     assert extras is None and "cpu_clock_limit_mhz" in err
 
 
-def _fake_save(argv, **kw):
-    Path(argv[argv.index("save") + 1]).write_text((FIX / "zensmu_profile.toml").read_text())
-    return MagicMock(returncode=0, stdout="", stderr="")
-
-
-def test_save_writes_toml_with_fast_and_all_core_and_sidecar(tmp_path):
-    side = zenwatt_profile.sidecar_text(Extras(3550, 2600))
-    with patch(RUN, side_effect=_fake_save):
-        ok, _, path = ZenSmu(binary=EXE).save_profile(
-            tmp_path, "full", {c: -20 for c in range(16)}, fast_w=152.0, cores=16, sidecar=side
-        )
-    assert ok and path.name == "full.toml"
-    data = tomllib.loads(path.read_text())
-    assert data["apu"]["fast_w"] == data["pbo"]["ppt_w"] == 154  # zensmu: they must agree on an APU
-    assert data["curve_optimizer"]["all"] == -20 and "per_core" not in data["curve_optimizer"]
-    assert zenwatt_profile.load_sidecar(path) == (Extras(3550, 2600), None)
-
-
-def test_save_never_overwrites_either_file(tmp_path):
-    (tmp_path / "p.toml").write_text("keep toml")
-    (tmp_path / "p (2).zenwatt.json").write_text("keep stray sidecar")
-    side = zenwatt_profile.sidecar_text(Extras(3550, None))
-    with patch(RUN, side_effect=_fake_save):
-        ok, _, path = ZenSmu(binary=EXE).save_profile(tmp_path, "p", sidecar=side)
-    assert ok and path.name == "p (3).toml"
-    assert (tmp_path / "p (3).zenwatt.json").exists()
-    assert (tmp_path / "p.toml").read_text() == "keep toml"
-    assert (tmp_path / "p (2).zenwatt.json").read_text() == "keep stray sidecar"
-
-
-def test_merge_live_uses_telemetry_fast_without_ppt():
-    data = {"apu": {"stapm_w": 60}}
-    merge_live(data, None, 151.6)
-    assert data["apu"]["fast_w"] == 152
-
-
-def test_merge_live_keeps_per_core_when_values_differ_and_never_replaces_fast():
-    data = {"apu": {"fast_w": 90}}
-    merge_live(data, {0: -10, 1: -20}, 152.0, cores=2)
-    assert data["curve_optimizer"]["per_core"] == {"0": -10, "1": -20}
-    assert data["apu"]["fast_w"] == 90
-
-
-# --- apply now ---------------------------------------------------------------------
-
-
 def _zen(fmax=4150.0):
     zen = MagicMock()
     zen.dry_run = False
@@ -122,66 +75,6 @@ def _capper():
     c.clear_ceiling.return_value = True
     c.ceiling_khz.return_value = None
     return c
-
-
-def test_profile_without_sidecar_applies_as_before(tmp_path):
-    toml = _profile(tmp_path)
-    order = []
-    igpu = MagicMock()
-    with patch.object(fmax_floor, "sync", side_effect=lambda *a: order.append("sync") or True) as sync:
-        res = zenwatt_profile.apply_now(toml, lambda: order.append("toml") or True, _zen(), _capper(), igpu)
-    assert res.ok and order == ["toml", "sync"] and sync.called
-    igpu.set_max.assert_not_called()
-    igpu.reset.assert_not_called()
-
-
-def test_apply_runs_every_part_in_order(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(3550, 2600))
-    order = []
-    capper = _capper()
-    capper.set_ceiling.side_effect = lambda khz: order.append(("clock", khz))
-    igpu = MagicMock()
-    igpu.set_max.side_effect = lambda mhz: order.append(("igpu", mhz)) or (True, "ok")
-    res = zenwatt_profile.apply_now(toml, lambda: order.append("toml") or True, _zen(), capper, igpu)
-    assert res.ok, res.message()
-    assert order == ["toml", ("clock", 3550_000), ("igpu", 2600)]
-    assert res.applied == ["ZenSMU profile", "CPU clock limit 3550 MHz", "iGPU clock 2600 MHz"]
-
-
-def test_apply_reports_a_partial_failure_and_stops(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(3550, 2600))
-    capper = _capper()
-    capper.set_ceiling.return_value = "cpu0 scaling_max_freq is not writable"
-    igpu = MagicMock()
-    res = zenwatt_profile.apply_now(toml, lambda: True, _zen(), capper, igpu)
-    assert not res.ok
-    assert res.applied == ["ZenSMU profile"]
-    assert res.failed[0] == "CPU clock limit 3550 MHz" and "not writable" in res.failed[1]
-    assert res.skipped == ["iGPU clock 2600 MHz"]
-    igpu.set_max.assert_not_called()
-    assert "Done: ZenSMU profile" in res.message() and "Not done: iGPU clock 2600 MHz" in res.message()
-
-
-def test_apply_cancelled_toml_writes_nothing_else(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(3550, 2600))
-    capper, igpu = _capper(), MagicMock()
-    res = zenwatt_profile.apply_now(toml, lambda: False, _zen(), capper, igpu)
-    assert res.failed[0] == "ZenSMU profile" and not res.applied
-    capper.set_ceiling.assert_not_called()
-    igpu.set_max.assert_not_called()
-
-
-def test_apply_without_limit_lifts_it_and_resets_igpu(tmp_path):
-    toml = _profile(tmp_path, extras=Extras(None, None))
-    capper, igpu = _capper(), MagicMock()
-    igpu.reset.return_value = (True, "auto")
-    res = zenwatt_profile.apply_now(toml, lambda: True, _zen(), capper, igpu)
-    assert res.ok
-    capper.clear_ceiling.assert_called_once()
-    igpu.reset.assert_called_once()
-
-
-# --- use at boot ---------------------------------------------------------------------
 
 
 def test_boot_apply_writes_expected_config(tmp_path):
@@ -207,17 +100,35 @@ def test_boot_apply_writes_expected_config(tmp_path):
     assert bp.status() == BootProfileStatus("daily", str(toml), 3550, 2600)
 
 
-def test_boot_profile_without_sidecar_turns_the_old_startup_cap_off(tmp_path):
+@pytest.mark.parametrize("side", [None, {"schema": 1, "cpu_clock_limit_mhz": None, "os_power_mode": None}])
+def test_a_boot_profile_that_does_not_set_the_igpu_leaves_its_startup_cap(tmp_path, side):
     toml = _profile(tmp_path / "profiles", "plain")
+    if side is not None:
+        zenwatt_profile.sidecar_path(toml).write_text(json.dumps(side))
+    bp = BootProfile(tmp_path / "root", Runner())
+    igpu_boot = MagicMock()
+    igpu_boot.status.return_value = BootStatus(True, 2600, 5)
+    res = zenwatt_profile.set_boot(toml, lambda: (True, ""), igpu_boot, bp, SPEC)
+    assert res.ok
+    igpu_boot.disable.assert_not_called()
+    igpu_boot.enable.assert_not_called()
+    assert "iGPU startup cap unchanged" in res.applied
+    assert not (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock.service").exists()
+    assert bp.status().name == "plain" and bp.status().cpu_mhz is None and bp.status().igpu_mhz == 2600
+
+
+def test_a_boot_profile_with_automatic_igpu_turns_the_startup_cap_off(tmp_path):
+    toml = _profile(tmp_path / "profiles", "auto", Extras(None, None))
+    from corecycler.gui import zensmu_tab
+
+    assert "iGPU clock automatic" in zensmu_tab._extras_text(Extras(None, None))
+    assert "unchanged" in zensmu_tab._extras_text(Extras(igpu_set=False))
     bp = BootProfile(tmp_path / "root", Runner())
     igpu_boot = MagicMock()
     igpu_boot.status.return_value = BootStatus(True, 2600, 5)
     igpu_boot.disable.return_value = (True, "off")
-    res = zenwatt_profile.set_boot(toml, lambda: (True, ""), igpu_boot, bp, SPEC)
-    assert res.ok
+    assert zenwatt_profile.set_boot(toml, lambda: (True, ""), igpu_boot, bp, SPEC).ok
     igpu_boot.disable.assert_called_once()
-    assert not (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock.service").exists()
-    assert bp.status().name == "plain" and bp.status().cpu_mhz is None
 
 
 def test_boot_stops_at_a_failed_persist(tmp_path):
@@ -440,14 +351,15 @@ def tab(tmp_path, monkeypatch):
     qt.QApplication.instance() or qt.QApplication([])
     from corecycler.gui import zensmu_tab
     from corecycler.power.igpu_clock import IgpuClockState
+    from corecycler.profiles import store
 
     monkeypatch.setattr(zensmu_tab, "user_home", lambda: tmp_path / "home")
+    monkeypatch.setattr(store, "default_dir", lambda: tmp_path / "profiles")
     zen = MagicMock(spec=ZenSmu)
     zen.available.return_value = True
     zen.telemetry.return_value = None
     zen.pbo_get.return_value = PboInfo(fmax_mhz=4150.0)
     zen.persist_status.return_value = None
-    zen.profile_list.return_value = []
     zen.profile_check.return_value = (True, "Profile is valid")
     zen.run_write.return_value = (True, "planned")
     clock = MagicMock()
@@ -467,11 +379,15 @@ def tab(tmp_path, monkeypatch):
 
 
 def _select(t, toml: Path) -> None:
-    t._profile_combo.addItem(toml.stem, str(toml))
-    t._profile_combo.setCurrentIndex(t._profile_combo.count() - 1)
+    panel = t._workload_panel
+    panel._async = False
+    panel.reload()
+    panel.select_path(toml)
+    assert panel.selected_path() == toml
 
 
 YES = "corecycler.gui.zensmu_tab.QMessageBox.question"
+PANEL_YES = "corecycler.gui.profiles_panel.QMessageBox.question"
 
 
 def test_tab_stop_reapplying_turns_the_check_off(tab):
@@ -502,41 +418,62 @@ def test_tab_use_at_boot_sets_every_part(tab, tmp_path):
     assert tab._boot_profile.status() == BootProfileStatus("daily", str(toml), 3550, 2600)
 
 
-def test_tab_apply_sets_the_clock_limit_and_igpu(tab, tmp_path):
+@pytest.mark.parametrize("extras", [None, Extras(None, None, None, igpu_set=False)])
+def test_tab_use_at_boot_says_the_igpu_startup_cap_stays(tab, tmp_path, extras):
     from PySide6.QtWidgets import QMessageBox
 
+    toml = _profile(tmp_path / "profiles", "plain")
+    if extras is not None:
+        zenwatt_profile.sidecar_path(toml).write_text('{"schema": 1, "cpu_clock_limit_mhz": null}')
+    _select(tab, toml)
+    with patch(YES, return_value=QMessageBox.StandardButton.No) as ask:
+        tab._use_at_boot()
+    text = ask.call_args.args[2]
+    assert "iGPU startup cap" in text and "off" not in text.split("Writes")[0]
+    assert "igpu-clock.conf" not in text
+
+
+def test_tab_apply_sets_the_clock_limit_and_igpu(tab, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: 4150)
     toml = _profile(tmp_path / "profiles", "daily", Extras(3550, 2500))
     _select(tab, toml)
-    with patch(YES, return_value=QMessageBox.StandardButton.Yes):
-        tab._apply_profile()
-    assert ["profile", "apply", str(toml)] in [c.args[0] for c in tab._zen.run_write.call_args_list]
+    panel = tab._workload_panel
+    with patch(PANEL_YES, return_value=QMessageBox.StandardButton.Yes):
+        panel._apply()
+    writes = [c.args[0] for c in tab._zen.run_write.call_args_list]
+    assert ["pbo", "set", "--fmax", "4150"] in writes  # the firmware floor; the limit holds 3550
+    assert ["apu", "set", "--stapm", "132", "--slow", "146"] in writes
     tab._capper.set_ceiling.assert_called_once_with(3550_000)
     tab._igpu_clock.set_max.assert_called_once_with(2500)
-    assert "Done: ZenSMU profile" in tab._status.text()
+    assert panel._status.text().startswith("Applied")
 
 
 def test_tab_delete_refuses_the_boot_profile(tab, tmp_path):
     toml = _profile(tmp_path / "profiles", "daily")
     _select(tab, toml)
     tab._boot_prof = BootProfileStatus("daily", str(toml), None, None)
-    with patch.object(zenwatt_profile, "trash") as trash, patch(YES) as ask:
-        tab._delete_profile()
+    with patch.object(zenwatt_profile, "trash") as trash, patch(PANEL_YES) as ask:
+        tab._workload_panel._delete()
     trash.assert_not_called()
     ask.assert_not_called()
-    assert "used at boot" in tab._status.text() and toml.exists()
+    assert "used at boot" in tab._workload_panel._status.text() and toml.exists()
 
 
 def test_tab_buttons_have_tooltips_and_no_text_under_them(tab):
+    panel = tab._workload_panel
     for btn in (
-        tab._prof_apply_btn,
+        panel._apply_btn,
         tab._prof_boot_btn,
         tab._prof_noboot_btn,
-        tab._prof_rename_btn,
-        tab._prof_dup_btn,
-        tab._prof_delete_btn,
-        tab._prof_export_btn,
-        tab._prof_import_btn,
-        tab._prof_save_btn,
+        panel._rename_btn,
+        panel._dup_btn,
+        panel._delete_btn,
+        panel._export_btn,
+        panel._import_btn,
+        panel._save_btn,
+        panel._try_btn,
         tab._summary_change_btn,
         tab._summary_stop_btn,
     ):
@@ -594,8 +531,10 @@ def test_new_files_are_handed_to_the_user_and_existing_ones_are_not(tmp_path, as
     zenwatt_profile.duplicate(toml)
     assert sorted(as_sudo_root) == [("a (2).toml", 1000, 1001), ("a (2).zenwatt.json", 1000, 1001)]
     as_sudo_root.clear()
-    with patch(RUN, side_effect=_fake_save):
-        ZenSmu(binary=EXE).save_profile(tmp_path / "profiles", "a", sidecar=zenwatt_profile.sidecar_text(Extras()))
+    from corecycler.profiles import store
+    from corecycler.profiles.workload import WorkloadProfile
+
+    store.create(tmp_path / "profiles", WorkloadProfile("a"))
     assert sorted(n for n, *_ in as_sudo_root) == ["a (3).toml", "a (3).zenwatt.json"]
     as_sudo_root.clear()
     ok, _, new = zenwatt_profile.import_profile(toml, tmp_path / "new" / "dir", _checker())

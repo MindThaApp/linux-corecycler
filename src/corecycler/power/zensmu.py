@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -221,11 +222,6 @@ class ZenSmu:
     def persist_status(self) -> dict | None:
         return self.read_json(["persist", "status"])
 
-    def profile_list(self, directory: Path) -> list[dict]:
-        data = self.read_json(["profile", "list", "--dir", str(directory)])
-        rows = data.get("profiles") if data else None
-        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
-
     def profile_check(self, action: str, path: Path, allow_extreme: bool = False) -> tuple[bool, str]:
         """``profile validate`` or ``profile diff`` (read-only). (ok, summary)."""
         if action not in ("validate", "diff"):
@@ -241,75 +237,6 @@ class ZenSmu:
             return bool(data.get("valid")), "Profile is valid" if data.get("valid") else "Profile is invalid"
         diffs = data.get("diffs") or []
         return True, "Profile matches live state" if not diffs else f"{len(diffs)} difference(s): {diffs}"
-
-    # --- profiles -------------------------------------------------------
-
-    def save_profile(
-        self,
-        directory: Path,
-        name: str,
-        per_core: dict[int, int] | None = None,
-        *,
-        fast_w: float | None = None,
-        cores: int = 0,
-        sidecar: str | None = None,
-    ) -> tuple[bool, str, Path | None]:
-        """Capture live state, merge what zensmu cannot read back, write a new profile.
-
-        ``per_core`` CO offsets set by the app go in as ``all`` when one value
-        covers all ``cores``, else as ``per_core``; ``fast_w`` fills a missing
-        ``[apu] fast_w``; ``sidecar`` is written beside the TOML as
-        ``<name>.zenwatt.json``. The capture goes to a private temp dir; both
-        final files get a unique name in ``directory`` and are created
-        exclusively, so an existing profile is never overwritten.
-        """
-        import tempfile
-
-        if self.dry_run:
-            log.info("dry run: profile save %s/%s", directory, name)
-            return True, "dry run: nothing saved", None
-        from corecycler import access
-
-        if access.use_helper() is not None:
-            # Root must not write into a user path: the helper captures into its
-            # own private dir and prints the TOML.
-            from corecycler.access.setup import run_helper
-
-            code, out, err = run_helper(["zensmu-capture"])
-            if code != 0:
-                return False, (err or out).strip() or f"capture failed with code {code}", None
-            try:
-                data = tomllib.loads(out)
-            except ValueError as exc:
-                return False, f"could not read captured profile: {exc}", None
-        else:
-            with tempfile.TemporaryDirectory(prefix="corecycler-zensmu-") as tmp:
-                tmp_file = Path(tmp) / "capture.toml"
-                ok, msg = self.run_write(["profile", "save", str(tmp_file)])
-                if not ok:
-                    return False, msg, None
-                try:
-                    data = tomllib.loads(tmp_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as exc:
-                    return False, f"could not read captured profile: {exc}", None
-        merge_live(data, per_core, fast_w, cores)
-        from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user
-
-        try:
-            mkdir_for_user(directory)
-            dest = unique_path(directory, name)
-            if sidecar is not None:
-                # Sidecar first: a TOML never shows up without its settings.
-                side = dest.with_name(dest.stem + SIDECAR_SUFFIX)
-                with open(side, "x", encoding="utf-8") as f:
-                    f.write(sidecar)
-                fix_sudo_ownership(side)  # only the file just created
-            with open(dest, "x", encoding="utf-8") as f:
-                f.write(dump_toml(data))
-            fix_sudo_ownership(dest)
-        except OSError as exc:
-            return False, f"could not write profile: {exc}", None
-        return True, f"Saved {dest}", dest
 
 
 def helper_write_argv(args: list[str]) -> tuple[list[str], str | None] | None:
@@ -358,6 +285,7 @@ class ZenInfo:
     co_min: int = DEFAULT_CO_BOUNDS[0]
     co_max: int = DEFAULT_CO_BOUNDS[1]
     co_soft_min: int | None = None
+    codename: str = ""  # the [target] codename a profile file needs, "" when unknown
 
 
 def parse_info(text: str) -> ZenInfo:
@@ -375,6 +303,7 @@ def parse_info(text: str) -> ZenInfo:
         co_min=bounds.get("min", DEFAULT_CO_BOUNDS[0]),
         co_max=bounds.get("max", DEFAULT_CO_BOUNDS[1]),
         co_soft_min=bounds.get("soft_min"),
+        codename=data["codename"] if isinstance(data.get("codename"), str) else "",
     )
 
 
@@ -528,7 +457,8 @@ def profile_fmax(path: Path) -> float | None:
 
 def unique_path(directory: Path, name: str) -> Path:
     """``name.toml``, or ``name (2).toml`` ... when it or its sidecar exists."""
-    stem = Path(name).stem or "profile"
+    stem = name[: -len(".toml")] if name.lower().endswith(".toml") else name  # dots in a name stay
+    stem = stem or "profile"
     n = 1
     while True:
         cand_stem = stem if n == 1 else f"{stem} ({n})"
@@ -538,23 +468,17 @@ def unique_path(directory: Path, name: str) -> Path:
         n += 1
 
 
-def merge_live(data: dict, per_core: dict[int, int] | None, fast_w: float | None, cores: int = 0) -> None:
-    """Add to a captured profile what zensmu could not read back itself."""
-    if per_core:
-        co = data.setdefault("curve_optimizer", {})
-        values = set(per_core.values())
-        if cores > 0 and len(values) == 1 and set(per_core) >= set(range(cores)):
-            co["all"] = int(values.pop())
-            co.pop("per_core", None)
-        else:
-            co["per_core"] = {str(k): int(v) for k, v in sorted(per_core.items())}
-    apu = data.get("apu")
-    pbo = data.get("pbo") if isinstance(data.get("pbo"), dict) else {}
-    # On an APU, PPT is the Fast limit (one SMU command) and zensmu requires
-    # pbo.ppt_w and apu.fast_w to agree, so PPT wins over the telemetry value.
-    fast = pbo.get("ppt_w", fast_w)
-    if fast is not None and isinstance(apu, dict) and "fast_w" not in apu:
-        apu["fast_w"] = round(fast)
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _toml_str(v: str) -> str:
+    """A TOML basic string: JSON escapes, plus DEL, which TOML wants escaped."""
+    return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _toml_key(k: object) -> str:
+    k = str(k)
+    return k if _BARE_KEY.fullmatch(k) else _toml_str(k)
 
 
 def _toml_val(v: object) -> str:
@@ -562,17 +486,21 @@ def _toml_val(v: object) -> str:
         return "true" if v else "false"
     if isinstance(v, (int, float)):
         return repr(v)
-    return json.dumps(str(v))  # JSON strings are valid TOML basic strings
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_val(x)}" for k, x in v.items()) + " }"
+    return _toml_str(str(v))
 
 
 def dump_toml(data: dict, _prefix: str = "") -> str:
-    """Minimal TOML writer for profile dicts (scalars and nested tables)."""
+    """TOML writer for profile dicts: scalars, arrays and nested tables."""
     scalars = [(k, v) for k, v in data.items() if not isinstance(v, dict)]
     tables = [(k, v) for k, v in data.items() if isinstance(v, dict)]
-    lines = [f"{k} = {_toml_val(v)}" for k, v in scalars]
+    lines = [f"{_toml_key(k)} = {_toml_val(v)}" for k, v in scalars]
     out = "\n".join(lines) + ("\n" if lines else "")
     for k, v in tables:
-        name = f"{_prefix}{k}"
+        name = f"{_prefix}{_toml_key(k)}"
         body = dump_toml(v, name + ".")
         out += f"\n[{name}]\n{body}"
     return out

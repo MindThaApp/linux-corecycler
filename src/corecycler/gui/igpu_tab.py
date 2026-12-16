@@ -372,7 +372,8 @@ class IgpuTab(QWidget):
         self._filling_session = True
         try:
             for spin, watts in zip(self.session_power_spins, prof.limits(), strict=True):
-                spin.setValue(int(watts))
+                if watts is not None:  # not set by the profile: keep the box
+                    spin.setValue(int(watts))
             self.session_clock_spin.setValue(int(prof.igpu_max_mhz or 0))
         finally:
             self._filling_session = False

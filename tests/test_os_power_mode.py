@@ -6,7 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from corecycler.power import os_power_mode, zenwatt_profile
 from corecycler.power.zenwatt_profile import Extras
@@ -79,51 +79,6 @@ def test_sidecar_round_trip_and_old_sidecar():
         raise AssertionError("accepted")
     except ValueError:
         pass
-
-
-def _apply(tmp_path, extras):
-    toml = tmp_path / "p.toml"
-    toml.write_text((FIX / "zensmu_profile.toml").read_text())
-    zenwatt_profile.sidecar_path(toml).write_text(zenwatt_profile.sidecar_text(extras))
-    capper = MagicMock()
-    igpu = MagicMock()
-    igpu.read.return_value = None
-    with (
-        patch("corecycler.power.fmax_floor.lift", return_value=True),
-        patch("corecycler.power.os_power_mode.set_mode", return_value=(True, "")) as setm,
-    ):
-        res = zenwatt_profile.apply_now(toml, lambda: True, MagicMock(), capper, igpu)
-    return res, setm
-
-
-def test_apply_sets_mode_last_and_skips_when_unset(tmp_path):
-    res, setm = _apply(tmp_path, Extras(None, None, "performance"))
-    assert res.ok and res.applied[-1] == "OS power mode Performance"
-    setm.assert_called_once_with("performance")
-    res, setm = _apply(tmp_path / "b", Extras(None, None, None)) if (tmp_path / "b").mkdir() is None else None
-    assert res.ok and not setm.called
-
-
-def test_apply_reports_failed_mode(tmp_path):
-    toml = tmp_path / "p.toml"
-    toml.write_text((FIX / "zensmu_profile.toml").read_text())
-    zenwatt_profile.sidecar_path(toml).write_text(zenwatt_profile.sidecar_text(Extras(None, None, "balanced")))
-    igpu = MagicMock()
-    igpu.read.return_value = None
-    with (
-        patch("corecycler.power.fmax_floor.lift", return_value=True),
-        patch("corecycler.power.os_power_mode.set_mode", return_value=(False, "denied")),
-    ):
-        res = zenwatt_profile.apply_now(toml, lambda: True, MagicMock(), MagicMock(), igpu)
-    assert res.failed == ("OS power mode Balanced", "denied")
-
-
-def test_capture_extras_reads_current_mode():
-    with (
-        patch("corecycler.power.fmax_floor.limit_mhz", return_value=None),
-        patch("corecycler.power.os_power_mode.get", return_value="balanced"),
-    ):
-        assert zenwatt_profile.capture_extras(MagicMock(), None).os_power_mode == "balanced"
 
 
 def _plan(p, tmp_path):

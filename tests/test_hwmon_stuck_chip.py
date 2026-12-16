@@ -26,7 +26,7 @@ def test_hanging_chip_is_skipped_then_left_alone(monkeypatch):
     monkeypatch.setattr(hwmon, "READ_TIMEOUT_S", 0.05)
     assert hwmon._read_groups_guarded("/x/hwmon1", "hwmon/nvme") == []
     assert hwmon._read_groups_guarded("/x/hwmon1", "hwmon/nvme") == []
-    assert calls == ["/x/hwmon1"]          # no second reader piles up behind the stuck one
+    assert calls == ["/x/hwmon1"]  # no second reader piles up behind the stuck one
     release.set()
     _reset()
 
@@ -41,5 +41,5 @@ def test_answering_chip_is_read(monkeypatch):
 def test_stuck_chip_is_retried_after_the_pause(monkeypatch):
     _reset()
     monkeypatch.setattr(hwmon, "_read_groups", lambda path, chip_id: ["back"])
-    hwmon._stuck_until["/x/hwmon3"] = 0.0     # pause already over
+    hwmon._stuck_until["/x/hwmon3"] = 0.0  # pause already over
     assert hwmon._read_groups_guarded("/x/hwmon3", "hwmon/nvme") == ["back"]

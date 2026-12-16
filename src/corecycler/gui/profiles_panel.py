@@ -1,10 +1,18 @@
-"""Workload profiles: tuning results, profile editor, apply and auto-switch."""
+"""Profiles: tuning results, the one profile list and editor, apply, boot and auto-switch.
+
+A profile is a ZenSMU TOML plus a ZenWatt settings file (corecycler.profiles.store).
+Every editor field can be "Not set by this profile", which leaves that setting
+on the chip alone. The grey "now" labels show what the chip runs right now.
+"""
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import logging
 import threading
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -12,6 +20,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -24,43 +34,178 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from corecycler.config.paths import mkdir_for_user, user_home
 from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
-from corecycler.gui.zensmu_tab import ZenSmuTab
-from corecycler.power import cpu_online, os_power_mode
+from corecycler.gui.zensmu_tab import (
+    _APU_FIELDS,
+    _PBO_FIELDS,
+    ZenSmuTab,
+    _load_remembered,
+    _remember,
+    _StockRow,
+)
+from corecycler.power import cpu_online, fmax_floor, os_power_mode, zenwatt_profile
 from corecycler.power.igpu_clock import IgpuClock
-from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
+from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ
 from corecycler.power.zensmu import APU_MODES, ZenSmu
 from corecycler.profiles import results as res
+from corecycler.profiles import store
 from corecycler.profiles import workload as wl
 from corecycler.profiles.autoswitch import POLL_SECONDS, AutoSwitcher
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
+
+    from corecycler.engine.freq_cap import FreqCapper
 
 NOW_UNKNOWN = "now ?"
-EDITOR_TITLE = "Saved in profile (applies when the profile is applied)"
+NOT_SET = os_power_mode.NOT_SET
+SPIN_NOT_SET = "Not set"
+EDITOR_TITLE = "Profile settings"
+FILE_CO = "From the profile file"
 log = logging.getLogger(__name__)
 
 YES = QMessageBox.StandardButton.Yes
 _btn = ZenSmuTab._button  # shared button helper
 
+# Values the firmware does not report: their "now" shows what was applied this boot.
+_UNREADABLE = ("stapm_time", "slow_time", "tdc_soc", "edc_soc", "apu_skin", "dgpu_skin")
 
-def _spin(lo: int, hi: int, suffix: str) -> QSpinBox:
-    s = QSpinBox()
-    s.setRange(lo, hi)
-    s.setSuffix(suffix)
-    return s
+# key (as in ``apu set``/``pbo set`` and stock_values), profile field, section, capability
+_FIELDS = (
+    ("stapm", "stapm_w", "", "apu_dptc"),
+    ("slow", "slow_w", "", "apu_dptc"),
+    ("fast", "fast_w", "", "apu_dptc"),
+    ("fmax", "fmax_mhz", "", "fmax_boost_limit"),
+    ("apu_slow", "apu_slow_w", "power", "apu_dptc"),
+    ("tdc_soc", "tdc_soc_a", "power", "apu_dptc"),
+    ("edc_soc", "edc_soc_a", "power", "apu_dptc"),
+    ("stapm_time", "stapm_time_s", "time", "apu_dptc"),
+    ("slow_time", "slow_time_s", "time", "apu_dptc"),
+    ("apu_skin", "apu_skin_c", "time", "apu_dptc"),
+    ("dgpu_skin", "dgpu_skin_c", "time", "apu_dptc"),
+    ("tctl", "tctl_c", "time", "pbo_limits"),
+    ("ppt", "ppt_w", "pbo", "pbo_limits"),
+    ("tdc", "tdc_a", "pbo", "pbo_limits"),
+    ("edc", "edc_a", "pbo", "pbo_limits"),
+    ("scalar", "scalar", "pbo", "pbo_scalar"),
+)
+_SPEC = {f[0]: f[1:] for f in _APU_FIELDS} | {f[0]: f[1:6] for f in _PBO_FIELDS}  # key -> label, lo, hi, unit, tip
+_LABELS = {"tctl": "Tjmax", "fmax": "Fmax"}
+_EXTRA_TIP = {
+    "ppt": " On this chip PPT is the same limit as Fast PPT; set one of them, or both to the same value.",
+    "fmax": " Below the firmware floor, a Linux clock limit holds the lower clock.",
+}
+_SECTIONS = (
+    ("power", "Power limits"),
+    ("time", "Time & temperature"),
+    ("pbo", "PBO"),
+    ("cores", "CPU cores"),
+    ("co", "Curve Optimizer results"),
+)
+
+
+class _OptSpin(QSpinBox):
+    """A number box whose lowest step reads "Not set" (the profile leaves it alone)."""
+
+    _has_unset = True  # _fill / _set_fill keep the Stock and Max buttons above it
+
+    def __init__(self, lo: int, hi: int, unit: str) -> None:
+        super().__init__()
+        self._lo = int(lo)
+        self.setRange(self._lo - 1, int(hi))
+        self.setSuffix(unit)
+        self.setSpecialValueText(SPIN_NOT_SET)
+        self.setValue(self._lo - 1)
+
+    @property
+    def unset(self) -> bool:
+        return self.value() < self._lo
+
+    def opt(self) -> int | None:
+        return None if self.unset else self.value()
+
+    def set_opt(self, v: float | None) -> None:
+        self.setValue(self._lo - 1 if v is None else max(self._lo, min(self.maximum(), round(v))))
+
+
+class _OptDoubleSpin(QDoubleSpinBox):
+    """_OptSpin for values the profile file may hold with decimals (watts, scalar)."""
+
+    _has_unset = True
+
+    def __init__(self, lo: float, hi: float, unit: str, decimals: int = 1) -> None:
+        super().__init__()
+        self._lo = float(lo)
+        self.setDecimals(decimals)
+        self.setRange(self._lo - 1, float(hi))
+        self.setSuffix(unit)
+        self.setSpecialValueText(SPIN_NOT_SET)
+        self.setValue(self._lo - 1)
+
+    @property
+    def unset(self) -> bool:
+        return self.value() < self._lo
+
+    def opt(self) -> int | float | None:
+        if self.unset:
+            return None
+        v = self.value()
+        return int(v) if v.is_integer() else v
+
+    def set_opt(self, v: float | None) -> None:
+        self.setValue(self._lo - 1 if v is None else max(self._lo, min(self.maximum(), v)))
+
+
+# Boxes whose values may have decimals in a profile file.
+_DECIMAL_KEYS = frozenset({"stapm", "slow", "fast", "apu_slow", "ppt", "scalar"})
+
+
+def _has_comments(toml: Path) -> bool:
+    """True when a profile file holds comments, which a save does not keep."""
+    try:
+        text = toml.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return any(line.lstrip().startswith("#") for line in text.splitlines())
+
+
+class _Section(QWidget):
+    """A titled part of the editor that folds away."""
+
+    def __init__(self, title: str, shown: bool = False) -> None:
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        self.toggle = QToolButton()
+        self.toggle.setCheckable(True)
+        self.toggle.setText(title.replace("&", "&&"))
+        self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toggle.setStyleSheet("QToolButton { border: none; font-weight: bold; }")
+        v.addWidget(self.toggle)
+        self.body = QWidget()
+        self.form = QFormLayout(self.body)
+        self.form.setContentsMargins(16, 0, 0, 0)
+        v.addWidget(self.body)
+        self.toggle.toggled.connect(self.show_body)
+        self.toggle.setChecked(shown)
+        self.show_body(shown)
+
+    def show_body(self, shown: bool) -> None:
+        self.body.setVisible(shown)
+        self.toggle.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
 
 
 class ProfilesPanel(QGroupBox):
     _call = Signal(object)
+    applied = Signal()  # a profile went to the chip (the tab re-reads the chip)
 
     def __init__(
         self,
@@ -72,33 +217,48 @@ class ProfilesPanel(QGroupBox):
         async_io: bool = True,
         poll_seconds: float = POLL_SECONDS,
         clock_guard: Callable[..., bool | None] | None = None,
+        directory: Path | None = None,
+        boot_source: Callable[[], str | None] | None = None,
+        allow_extreme: Callable[[], bool] | None = None,
+        capper: Callable[[], FreqCapper | None] | None = None,
     ) -> None:
-        super().__init__("Workload profiles")
+        super().__init__("Profiles")
         self._clock_guard = clock_guard
         self._zen = zen or ZenSmu()
         self._igpu = igpu or IgpuClock()
-        self._base = base
+        self._base = base  # tuning results and the old workloads.json
+        self._dir = directory or store.default_dir()
+        self._boot_source = boot_source or (lambda: None)
+        self._allow_extreme = allow_extreme or (lambda: False)
+        self._capper = capper or (lambda: None)  # holds an Fmax below the firmware floor
         self._rows = snapshot_rows
         self._is_tuning = is_tuning or wl.default_is_tuning
         self._async = async_io
         self._results: list[res.TuningResult] = []
+        self._entries: list[store.Entry] = []
         self._card_max: int | None = None
-        self._editing: str | None = None
+        self._editing: Path | None = None
+        self._file_co: tuple = (None, None, None)
         self._busy = False
         self._poll_busy = False
         self._switcher: AutoSwitcher | None = None
         self._call.connect(lambda fn: fn())
+        self._notice_shown = False  # the "not copied" notice is shown once per opening
+        self._dirty: set[str] = set()  # profile fields the user edited since the profile was loaded
+        self._loading = False
         self._build()
+        self._track_edits()
         self._timer = QTimer(self)
         self._timer.setInterval(int(poll_seconds * 1000))
         self._timer.timeout.connect(self._poll_switch)
+        self._show_remembered()
         self.reload()
 
     def showEvent(self, event) -> None:
         """Re-read results and profiles whenever the panel comes into view,
         so ones saved elsewhere (another tab, the tuner, the command line) appear."""
         super().showEvent(event)
-        self.reload(self._editing)
+        self.reload(self._current_name())
 
     # --- background helper ---------------------------------------------------
 
@@ -121,6 +281,10 @@ class ProfilesPanel(QGroupBox):
 
     def _build(self) -> None:
         v = QVBoxLayout(self)
+        self.setToolTip(
+            f"Folder: {self._dir}\nEach profile is a ZenSMU TOML plus a ZenWatt settings file "
+            "(<name>.zenwatt.json). Settings marked Not set are left as they are on the chip."
+        )
         v.addWidget(QLabel("Tuning results"))
         self._res_table = QTableWidget(0, 4)
         self._res_table.setHorizontalHeaderLabels(["Name", "Type", "Proven clock", "Date"])
@@ -145,84 +309,67 @@ class ProfilesPanel(QGroupBox):
 
         v.addWidget(QLabel("Profiles"))
         self._list = QListWidget()
-        self._list.setMaximumHeight(150)
+        self._list.setMaximumHeight(170)
         self._list.currentItemChanged.connect(lambda *_: self._load_editor())
         v.addWidget(self._list)
         row = QHBoxLayout()
-        self._apply_btn = _btn("Apply", "Show the planned steps, confirm, then apply the profile.", self._apply, row)
+        self._apply_btn = _btn(
+            "Apply",
+            "Apply the selected profile now: shows the planned steps, asks, then writes them. "
+            "Settings the profile does not set stay as they are.",
+            self._apply,
+            row,
+        )
+        # The tab adds Use at boot, Stop at boot and the iGPU re-check here.
+        self.boot_row = row
+        v.addLayout(row)
+        row = QHBoxLayout()
         _btn("New", "Create a new profile from the editor values.", self._new, row)
-        _btn("Duplicate", "Copy the selected profile under a new name.", self._duplicate, row)
-        _btn("Delete", "Delete the selected profile (asks first).", self._delete, row)
+        self._dup_btn = _btn("Duplicate", "Copy the selected profile to a new name.", self._duplicate, row)
+        self._rename_btn = _btn(
+            "Rename",
+            "Rename the selected profile and its settings file. An existing name is refused, and so is the "
+            "profile used at boot. Auto-switch rules follow the new name.",
+            self._rename,
+            row,
+        )
+        self._delete_btn = _btn(
+            "Delete",
+            "Move the selected profile and its settings file to the Trash (restorable). "
+            "The profile used at boot cannot be deleted.",
+            self._delete,
+            row,
+        )
+        self._export_btn = _btn(
+            "Export", "Write the selected profile and its settings file to one .zenwatt-profile.zip.", self._export, row
+        )
+        self._import_btn = _btn(
+            "Import",
+            "Add a profile from a .zenwatt-profile.zip or a ZenSMU .toml. It is validated first, saved under a "
+            "new name and never applied by itself.",
+            self._import,
+            row,
+        )
+        _btn("Open folder", f"Open {self._dir} in the file manager.", self._open_folder, row)
         row.addStretch()
         v.addLayout(row)
 
-        form = QFormLayout()
-        self._name = QLineEdit()
-        self._cpu = QComboBox()
-        self._gpu = QComboBox()
-        self._fmax = _spin(FMAX_MIN_MHZ, FMAX_MAX_MHZ, " MHz")
-        self._igpu_auto = QCheckBox("Automatic")
-        self._igpu_auto.setToolTip("Let the driver choose; counts as the card maximum when checking proof.")
-        self._igpu_mhz = _spin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz")
-        self._igpu_auto.toggled.connect(lambda on: self._igpu_mhz.setEnabled(not on))
-        self._stapm = _spin(WATTS_MIN, WATTS_MAX, " W")
-        self._slow = _spin(WATTS_MIN, WATTS_MAX, " W")
-        self._fast = _spin(WATTS_MIN, WATTS_MAX, " W")
-        self._flat = QCheckBox("Flat power")
-        self._flat.setToolTip("Use the STAPM value for STAPM, slow and fast limits.")
-        self._flat.toggled.connect(lambda on: (self._slow.setEnabled(not on), self._fast.setEnabled(not on)))
-        self._mode = QComboBox()
-        self._mode.addItems(["Not set by this profile", *APU_MODES])
-        self._os_mode = QComboBox()
-        self._os_mode.addItem(os_power_mode.NOT_SET, None)
-        for m in os_power_mode.MODES:
-            self._os_mode.addItem(os_power_mode.LABELS[m], m)
-        self._os_mode.setToolTip(os_power_mode.TIP)
-        self._os_mode.setAccessibleDescription(os_power_mode.TIP)
-        self._cores = QComboBox()
-        for mode in cpu_online.MODES:
-            self._cores.addItem(cpu_online.MODE_LABELS[mode], mode)
-        self._cores.setToolTip(
-            "Switch CPU cores off while this profile is active. Helps some games; usually slower for AI. "
-            "Undone by an all-cores profile or a reboot."
-        )
-        self._now: dict[str, QLabel] = {}
-        ig = QHBoxLayout()
-        ig.addWidget(self._igpu_auto)
-        # Red while the persistent iGPU startup cap would set this value back.
-        igpu_row = limit_hint.with_igpu_hint(self._igpu_mhz)
-        self._igpu_auto.toggled.connect(igpu_row.update_hint)
-        ig.addWidget(igpu_row)
-        ig.addWidget(self._now_label("igpu"))
-        for label, w in (
-            ("Name", self._name),
-            ("CPU result", self._cpu),
-            ("GPU result", self._gpu),
-            ("Fmax", self._with_now("fmax", limit_hint.with_fmax_hint(self._fmax))),
-            ("iGPU cap", ig),
-            ("STAPM", self._with_now("stapm", limit_hint.with_hint(self._stapm, "stapm"))),
-            ("Slow PPT", self._with_now("slow", limit_hint.with_hint(self._slow, "slow"))),
-            ("Fast PPT", self._with_now("fast", limit_hint.with_hint(self._fast, "fast"))),
-            ("", self._flat),
-            ("Mode", self._mode),
-            ("OS power mode", self._with_now("os_mode", self._os_mode)),
-            ("Cores", self._cores),
-        ):
-            form.addRow(label, w)
-        # These values only reach the chip when the profile is applied or tried
-        # (Try now); the "now" labels show what the chip is running. The live
-        # boxes further down (Live on the chip) change other settings at once.
         self._editor_box = QGroupBox(EDITOR_TITLE)
         self._editor_box.setToolTip(
-            "Editing these values only changes the saved profile. Press Save, then Apply above to send "
-            'the profile to the chip, or Try now to send these values without saving. The grey "now" '
-            "labels show what the chip runs right now. Settings this editor lacks (STAPM time, PBO limits, "
-            "and so on) are in Live on the chip further down."
+            "Editing these values only changes the profile. Save stores them; Apply sends the saved profile "
+            "to the chip, Try now sends these values without saving. Not set leaves that setting on the chip "
+            'as it is. The grey "now" labels show what the chip runs right now.'
         )
         ev = QVBoxLayout(self._editor_box)
-        ev.addLayout(form)
+        self._build_editor(ev)
         row = QHBoxLayout()
-        _btn("Save", "Save the editor values into the selected profile (nothing changes on the chip).", self._save, row)
+        self._save_btn = _btn(
+            "Save",
+            "Save the editor values into the selected profile (nothing changes on the chip). A changed name "
+            "renames the profile.",
+            self._save,
+            row,
+        )
         self._try_btn = _btn(
             "Try now",
             "Apply these values to the chip now without saving the profile",
@@ -256,6 +403,102 @@ class ProfilesPanel(QGroupBox):
         self._status.setStyleSheet(f"color: {theme.COLOR_MUTED};")
         v.addWidget(self._status)
 
+    def _build_editor(self, ev: QVBoxLayout) -> None:
+        self._now: dict[str, QLabel] = {}
+        self._spins: dict[str, _OptSpin] = {}
+        self._stock_rows: dict[str, _StockRow] = {}
+        self._rows_w: dict[str, QWidget] = {}
+        self._caps_of: dict[str, str] = {}
+        main = QFormLayout()
+        ev.addLayout(main)
+        self._sections: dict[str, _Section] = {}
+        for key, title in _SECTIONS:
+            sec = _Section(title)
+            self._sections[key] = sec
+            ev.addWidget(sec)
+        self._name = QLineEdit()
+        self._name.setToolTip("Profile name (the file name). A changed name renames the profile on Save.")
+        main.addRow("Name", self._name)
+        for key, _attr, section, cap in _FIELDS:
+            label, lo, hi, unit, tip = _SPEC[key]
+            sp = _OptDoubleSpin(lo, hi, unit) if key in _DECIMAL_KEYS else _OptSpin(lo, hi, unit)
+            tip = tip + _EXTRA_TIP.get(key, "") + " Not set leaves the chip's value alone."
+            sp.setToolTip(tip)
+            sp.setAccessibleDescription(tip)
+            sp.setProperty("base_tip", tip)
+            self._spins[key] = sp
+            if key in ("stapm", "slow", "fast"):
+                inner = limit_hint.with_hint(sp, key)  # red above this board's known ceiling
+            elif key == "fmax":
+                inner = limit_hint.with_fmax_hint(sp)
+            else:
+                inner = sp
+            stock = _StockRow(inner, key, unit)
+            self._stock_rows[key] = stock
+            w = self._with_now(key, stock)
+            self._rows_w[key] = w
+            self._caps_of[key] = cap
+            form = main if not section else self._sections[section].form
+            form.addRow(_LABELS.get(key, label), w)
+            if key == "fast":
+                self._flat = QCheckBox("Flat power")
+                self._flat.setToolTip("Use the STAPM value for STAPM, slow and fast limits.")
+                self._flat.toggled.connect(self._flat_changed)
+                main.addRow("", self._flat)
+        self._stapm, self._slow, self._fast, self._fmax = (self._spins[k] for k in ("stapm", "slow", "fast", "fmax"))
+
+        # iGPU cap: Not set / Automatic / a clock.
+        self._igpu_auto = QCheckBox("Automatic")
+        self._igpu_auto.setToolTip("Let the driver choose; counts as the card maximum when checking proof.")
+        self._igpu_mhz = _OptSpin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz")
+        self._igpu_mhz.setToolTip("Maximum iGPU clock. Idle down-clocking still works. Not set leaves it alone.")
+        self._igpu_auto.toggled.connect(lambda on: self._igpu_mhz.setEnabled(not on))
+        # Red while the persistent iGPU startup cap would set this value back.
+        igpu_row = limit_hint.with_igpu_hint(self._igpu_mhz)
+        self._igpu_auto.toggled.connect(igpu_row.update_hint)
+        self._igpu_stock = _StockRow(igpu_row, "igpu_clk", " MHz")
+        ig = QHBoxLayout()
+        ig.addWidget(self._igpu_auto)
+        ig.addWidget(self._igpu_stock)
+        ig.addWidget(self._now_label("igpu"))
+        main.addRow("iGPU cap", ig)
+
+        self._os_mode = QComboBox()
+        self._os_mode.addItem(NOT_SET, None)
+        for m in os_power_mode.MODES:
+            self._os_mode.addItem(os_power_mode.LABELS[m], m)
+        self._os_mode.setToolTip(os_power_mode.TIP)
+        self._os_mode.setAccessibleDescription(os_power_mode.TIP)
+        main.addRow("OS power mode", self._with_now("os_mode", self._os_mode))
+
+        self._mode = QComboBox()
+        self._mode.addItem(NOT_SET, None)
+        for m in APU_MODES:
+            self._mode.addItem(m, m)
+        self._mode.setToolTip("Firmware policy bias: max performance or power saving.")
+        self._sections["power"].form.addRow("Mode", self._with_now("mode", self._mode))
+
+        self._cores = QComboBox()
+        self._cores.addItem(NOT_SET, None)
+        for mode in cpu_online.MODES:
+            self._cores.addItem(cpu_online.MODE_LABELS[mode], mode)
+        self._cores.setToolTip(
+            "Switch CPU cores off while this profile is active. Helps some games; usually slower for AI. "
+            "Undone by an all-cores profile or a reboot."
+        )
+        self._sections["cores"].form.addRow("Cores", self._with_now("cores", self._cores))
+
+        self._cpu = QComboBox()
+        self._gpu = QComboBox()
+        self._cpu.setToolTip("The tuned CPU core offsets this profile applies (and keeps at boot).")
+        self._gpu.setToolTip("The tuned iGPU offset this profile applies (and keeps at boot).")
+        self._sections["co"].form.addRow("CPU result", self._cpu)
+        self._sections["co"].form.addRow("GPU result", self._gpu)
+
+    def _flat_changed(self, on: bool) -> None:
+        self._slow.setEnabled(not on)
+        self._fast.setEnabled(not on)
+
     def _now_label(self, key: str) -> QLabel:
         lab = QLabel(NOW_UNKNOWN)
         lab.setStyleSheet(f"color: {theme.COLOR_MUTED};")
@@ -263,13 +506,14 @@ class ProfilesPanel(QGroupBox):
         self._now[key] = lab
         return lab
 
-    def _with_now(self, key: str, widget: QWidget) -> QHBoxLayout:
-        row = QHBoxLayout()
+    def _with_now(self, key: str, widget: QWidget) -> QWidget:
+        w = QWidget()
+        row = QHBoxLayout(w)
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(widget)
         row.addWidget(self._now_label(key))
         row.addStretch()
-        return row
+        return w
 
     def set_now(self, **values: str | None) -> None:
         """Show what the chip runs now; None (unreadable) shows "now ?"."""
@@ -277,6 +521,34 @@ class ProfilesPanel(QGroupBox):
             lab = self._now.get(key)
             if lab is not None:
                 lab.setText(f"now {text}" if text else NOW_UNKNOWN)
+
+    def _show_remembered(self) -> None:
+        """The values the firmware cannot report: what was applied this boot, if anything."""
+        known = _load_remembered().get("apu", {})
+        for key in (*_UNREADABLE, "mode"):
+            v = known.get(key)
+            if key == "mode":
+                text = f"{v} (set this boot)" if v in APU_MODES else "not readable"
+            elif isinstance(v, int | float) and not isinstance(v, bool):
+                text = f"{v:g}{_SPEC[key][3]} (set this boot)"
+            else:
+                text = "not readable"
+            self.set_now(**{key: text})
+
+    def refresh_stock(self, fused: dict | None = None, igpu_max: float | None = None) -> None:
+        """Stock and Max hints from the chip's factory values and the iGPU range."""
+        for row in self._stock_rows.values():
+            row.refresh(fused=fused)
+        if igpu_max is not None:
+            self._igpu_stock.refresh(max_v=igpu_max)
+
+    def set_caps(self, caps: frozenset[str]) -> None:
+        """Grey out fields this CPU cannot set (unknown capabilities: all stay on)."""
+        for key, w in self._rows_w.items():
+            w.setEnabled(not caps or self._caps_of[key] in caps)
+
+    def set_pbo_details(self, text: str) -> None:
+        self._sections["pbo"].toggle.setToolTip(text)
 
     def _say(self, msg: str) -> None:
         self._status.setText(msg)
@@ -287,18 +559,33 @@ class ProfilesPanel(QGroupBox):
         def work():
             rows = self._rows() if self._rows else None
             results = res.list_results(base=self._base, rows=rows)
+            note = store.migrate(self._dir, self._base, results)
+            if note is None and not self._notice_shown:
+                note = store.migration_notice(self._base)
+            entries = store.list_entries(self._dir)
             st = self._igpu.read()
             try:
                 boot = limit_hint._read_igpu_boot()
             except Exception as e:  # a hint only
                 log.info("iGPU startup cap status unreadable: %s", e)
                 boot = None
-            return results, (st.range_max if st else None), boot
+            try:
+                cs = cpu_online.current_state()
+                cores = None
+                if cs.present:
+                    cores = "all cores" if cs.all_online else f"{len(cs.online)} of {len(cs.present)} CPUs on"
+            except OSError:
+                cores = None
+            return results, entries, (st.range_max if st else None), boot, note, cores
 
         def done(out) -> None:
-            self._results, self._card_max, boot = out
+            self._results, self._entries, self._card_max, boot, note, cores = out
             if boot is not None:  # an unreadable status keeps the last one known
                 limit_hint.set_igpu_boot(boot)
+            self._notice_shown = True
+            if note:
+                self._say(note)
+            self.set_now(cores=cores)
             self._fill_results()
             self._fill_profiles(select)
             self._fill_auto()
@@ -323,6 +610,7 @@ class ProfilesPanel(QGroupBox):
         for combo, kind in ((self._cpu, "cpu"), (self._gpu, "gpu")):
             keep = combo.currentData()
             combo.clear()
+            combo.addItem(NOT_SET, None)
             for r in self._results:
                 if r.kind == kind and (not r.hidden or r.id == keep):
                     combo.addItem(r.name, r.id)
@@ -331,16 +619,23 @@ class ProfilesPanel(QGroupBox):
 
     def _fill_profiles(self, select: str | None = None) -> None:
         keep = select or self._current_name()
+        boot = self._boot_source()
         self._list.blockSignals(True)
         self._list.clear()
-        for p in wl.list_profiles(self._base):
-            st = wl.check(p, self._results, self._card_max)
-            it = QListWidgetItem(f"[{st.label}] {p.name}")
-            it.setData(Qt.ItemDataRole.UserRole, p.name)
-            it.setToolTip("Within proven limits" if st.proven else "\n".join(st.reasons))
-            it.setForeground(Qt.GlobalColor.darkGreen if st.proven else Qt.GlobalColor.darkYellow)
+        for e in self._entries:
+            at_boot = " (at boot)" if zenwatt_profile.same_file(boot, e.path) else ""
+            if e.profile is None:
+                it = QListWidgetItem(f"[Unreadable] {e.name}{at_boot}")
+                it.setToolTip(e.error or "")
+                it.setForeground(Qt.GlobalColor.darkRed)
+            else:
+                st = wl.check(e.profile, self._results, self._card_max)
+                it = QListWidgetItem(f"[{st.label}] {e.name}{at_boot}")
+                it.setToolTip("Within proven limits" if st.proven else "\n".join(st.reasons))
+                it.setForeground(Qt.GlobalColor.darkGreen if st.proven else Qt.GlobalColor.darkYellow)
+            it.setData(Qt.ItemDataRole.UserRole, e.name)
             self._list.addItem(it)
-            if p.name == keep:
+            if e.name == keep:
                 self._list.setCurrentItem(it)
         self._list.blockSignals(False)
         if self._list.currentItem() is None and self._list.count():
@@ -350,6 +645,25 @@ class ProfilesPanel(QGroupBox):
     def _current_name(self) -> str | None:
         it = self._list.currentItem()
         return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+    def _entry(self, name: str | None = None) -> store.Entry | None:
+        name = name if name is not None else self._current_name()
+        return next((e for e in self._entries if e.name == name), None)
+
+    def selected_path(self) -> Path | None:
+        """The selected profile's TOML, or None (and a status line saying so)."""
+        e = self._entry()
+        if e is None:
+            self._say("No profile selected")
+            return None
+        return e.path
+
+    def select_path(self, path: str | Path | None) -> None:
+        for i in range(self._list.count()):
+            e = self._entry(self._list.item(i).data(Qt.ItemDataRole.UserRole))
+            if e is not None and zenwatt_profile.same_file(path, e.path):
+                self._list.setCurrentRow(i)
+                return
 
     def _selected_result(self) -> str | None:
         r = self._res_table.currentRow()
@@ -380,11 +694,25 @@ class ProfilesPanel(QGroupBox):
     # --- editor ----------------------------------------------------------------
 
     def _load_editor(self) -> None:
-        name = self._current_name()
-        p = wl.get_profile(name, self._base) if name else None
-        self._editing = name if p else None
-        if p is None:
+        self._loading = True
+        try:
+            self._fill_editor()
+        finally:
+            self._loading = False
+        self._dirty.clear()
+
+    def _fill_editor(self) -> None:
+        e = self._entry()
+        self._loaded = None
+        if e is None:
+            self._editing = None
             return
+        if e.profile is None:
+            self._editing = None
+            self._say(f"{e.name} cannot be read: {e.error}")
+            return
+        p = e.profile
+        self._editing = e.path
         self._name.setText(p.name)
         for combo, rid in ((self._cpu, p.cpu_result), (self._gpu, p.gpu_result)):
             i = combo.findData(rid)
@@ -392,90 +720,228 @@ class ProfilesPanel(QGroupBox):
                 combo.addItem(f"(missing) {rid}", rid)
                 i = combo.count() - 1
             combo.setCurrentIndex(i)
-        self._fmax.setValue(int(p.fmax_mhz))
-        self._igpu_auto.setChecked(p.igpu_max_mhz is None)
-        self._igpu_mhz.setEnabled(p.igpu_max_mhz is not None)
-        if p.igpu_max_mhz is not None:
-            self._igpu_mhz.setValue(p.igpu_max_mhz)
-        self._stapm.setValue(p.stapm_w)
-        self._slow.setValue(p.slow_w)
-        self._fast.setValue(p.fast_w)
+        self._file_co = (p.co_all, p.co_per_core, p.co_igpu)
+        has_co = p.co_all is not None or bool(p.co_per_core)
+        self._cpu.setItemText(0, FILE_CO if has_co else NOT_SET)
+        self._gpu.setItemText(0, FILE_CO if p.co_igpu is not None else NOT_SET)
+        for key, attr, _section, _cap in _FIELDS:
+            sp = self._spins[key]
+            v = getattr(p, attr)
+            sp.set_opt(v)
+            tip = sp.property("base_tip") or ""
+            if v is not None and sp.opt() != v:
+                tip += f" The file holds {v:g}; saving keeps it until you change this box."
+            sp.setToolTip(tip)
         self._flat.setChecked(p.flat_power)
-        self._slow.setEnabled(not p.flat_power)
-        self._fast.setEnabled(not p.flat_power)
-        self._mode.setCurrentIndex(max(self._mode.findText(p.mode or "Not set by this profile"), 0))
+        self._flat_changed(p.flat_power)
+        self._igpu_auto.setChecked(p.igpu_set and p.igpu_max_mhz is None)
+        self._igpu_mhz.set_opt(p.igpu_max_mhz if p.igpu_set else None)
+        self._igpu_mhz.setEnabled(not self._igpu_auto.isChecked())
+        self._mode.setCurrentIndex(max(self._mode.findData(p.mode), 0))
         self._cores.setCurrentIndex(max(self._cores.findData(p.cores), 0))
         self._os_mode.setCurrentIndex(max(self._os_mode.findData(p.os_power_mode), 0))
+        # The loaded profile: a field the user does not edit keeps its file value
+        # (out of range, decimals, unknown modes ...).
+        self._loaded = p
+
+    def _track_edits(self) -> None:
+        """Any user change of a box marks its field edited, even back to the shown value."""
+
+        def mark(*attrs: str):
+            return lambda *_a: None if self._loading else self._dirty.update(attrs)
+
+        for key, attr, _section, _cap in _FIELDS:
+            self._spins[key].valueChanged.connect(mark(attr))
+        self._flat.toggled.connect(mark("flat_power", "slow_w", "fast_w"))
+        self._igpu_auto.toggled.connect(mark("igpu_set", "igpu_max_mhz"))
+        self._igpu_mhz.valueChanged.connect(mark("igpu_set", "igpu_max_mhz"))
+        for combo, attr in (
+            (self._mode, "mode"),
+            (self._cores, "cores"),
+            (self._os_mode, "os_power_mode"),
+            (self._cpu, "cpu_result"),
+            (self._gpu, "gpu_result"),
+        ):
+            combo.currentIndexChanged.connect(mark(attr))
 
     def _from_editor(self) -> wl.WorkloadProfile:
-        mode = self._mode.currentText()
-        return wl.WorkloadProfile(
+        """The editor's profile: edited fields from the boxes, every other field
+        exactly as loaded from the file."""
+        raw = self._raw_editor()
+        loaded = getattr(self, "_loaded", None)
+        if self._editing is None or loaded is None:
+            raw.clock_limit_mhz = fmax_floor.stored_split(raw.fmax_mhz)[1]
+            return raw
+        prof = copy.deepcopy(loaded)
+        prof.name = raw.name
+        dirty = set(self._dirty)
+        if raw.flat_power and "stapm_w" in dirty:
+            dirty |= {"slow_w", "fast_w"}
+        for attr in dirty:
+            setattr(prof, attr, getattr(raw, attr))
+        if "fmax_mhz" in dirty:
+            prof.clock_limit_mhz = fmax_floor.stored_split(prof.fmax_mhz)[1]
+        return prof
+
+    def _raw_editor(self) -> wl.WorkloadProfile:
+        auto = self._igpu_auto.isChecked()
+        igpu = None if auto else self._igpu_mhz.opt()
+        flat = self._flat.isChecked()
+        prof = wl.WorkloadProfile(
             name=self._name.text().strip(),
-            cpu_result=self._cpu.currentData() or res.STOCK_CPU,
-            gpu_result=self._gpu.currentData() or res.STOCK_GPU,
-            fmax_mhz=self._fmax.value(),
-            igpu_max_mhz=None if self._igpu_auto.isChecked() else self._igpu_mhz.value(),
-            stapm_w=self._stapm.value(),
-            slow_w=self._slow.value(),
-            fast_w=self._fast.value(),
-            mode=None if mode == "Not set by this profile" else mode,
-            flat_power=self._flat.isChecked(),
-            cores=self._cores.currentData() or "all",
+            cpu_result=self._cpu.currentData(),
+            gpu_result=self._gpu.currentData(),
+            igpu_max_mhz=igpu,
+            igpu_set=auto or igpu is not None,
+            mode=self._mode.currentData(),
+            flat_power=flat,
+            cores=self._cores.currentData(),
             os_power_mode=self._os_mode.currentData(),
         )
+        for key, attr, _section, _cap in _FIELDS:
+            setattr(prof, attr, self._spins[key].opt())
+        if flat:
+            prof.slow_w = prof.fast_w = prof.stapm_w
+        co_all, co_per_core, co_igpu = self._file_co
+        if prof.cpu_result is None:
+            prof.co_all, prof.co_per_core = co_all, co_per_core
+        if prof.gpu_result is None:
+            prof.co_igpu = co_igpu
+        return prof
+
+    def _target(self) -> dict | None:
+        try:
+            codename = self._zen.info().codename
+        except Exception as e:  # a missing codename is filled in by a later save
+            log.info("chip codename not read: %s", e)
+            codename = ""
+        return store.target_from(self._dir, codename if isinstance(codename, str) else "")
 
     def _save(self) -> None:
+        prof = self._from_editor()
+        if self._editing is not None and _has_comments(self._editing):
+            ask = QMessageBox.question(
+                self,
+                "Save profile",
+                f"{self._editing.name} has comments. Saving writes the file anew without them. Save?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ask != QMessageBox.StandardButton.Yes:
+                return
         try:
             if self._editing is None:
-                wl.add_profile(self._from_editor(), self._base)
+                path = store.create(self._dir, prof, self._results, self._target())
             else:
-                wl.update_profile(self._editing, self._from_editor(), self._base)
-        except (ValueError, KeyError) as e:
+                path = store.save(self._editing, prof, self._results, self._target(), self._boot_source())
+        except (OSError, ValueError) as e:
             self._say(str(e))
             return
-        self._editing = self._name.text().strip()
-        self._say("Saved")
-        self.reload(self._editing)
+        msg = f"Saved {path.stem}"
+        if self._editing is not None and path.stem != self._editing.stem:
+            broken = store.load_autoswitch(self._dir).get("broken")
+            if broken:
+                msg += f". Auto-switch rules not updated: {broken}"
+        if zenwatt_profile.same_file(self._boot_source(), path):
+            msg += ". It is the profile used at boot: press Use at boot again to boot with the changes."
+        self._say(msg)
+        self.reload(path.stem)
 
     def _new(self) -> None:
-        taken = {p.name for p in wl.list_profiles(self._base)}
+        taken = {e.name for e in self._entries}
         n = 1
         while f"New profile {n}" in taken:
             n += 1
         p = self._from_editor()
         p.name = f"New profile {n}"
         try:
-            wl.add_profile(p, self._base)
-        except ValueError as e:
+            path = store.create(self._dir, p, self._results, self._target())
+        except (OSError, ValueError) as e:
             self._say(str(e))
             return
-        self.reload(p.name)
+        self.reload(path.stem)
+
+    # --- profile files -----------------------------------------------------------
 
     def _duplicate(self) -> None:
-        name = self._current_name()
-        if not name:
+        path = self.selected_path()
+        if path is None:
             return
-        try:
-            copy = wl.duplicate_profile(name, self._base)
-        except (KeyError, ValueError) as e:
-            self._say(str(e))
+        ok, msg, new = zenwatt_profile.duplicate(path)
+        self._say(msg)
+        if ok and new is not None:
+            self.reload(new.stem)
+
+    def _rename(self) -> None:
+        path = self.selected_path()
+        if path is None:
             return
-        self.reload(copy.name)
+        name, ok = QInputDialog.getText(self, "Rename profile", "New name:", text=path.stem)
+        if not ok:
+            return
+        done, msg, new = zenwatt_profile.rename(path, name, self._boot_source())
+        self._say(msg)
+        if done and new is not None:
+            warn = store.rename_references(self._dir, path.stem, new.stem)
+            if warn:
+                self._say(f"{msg}. {warn}")
+            self.reload(new.stem)
 
     def _delete(self) -> None:
-        name = self._current_name()
-        if not name:
+        path = self.selected_path()
+        if path is None:
             return
-        ask = QMessageBox.question(self, "Delete profile", f"Delete profile {name!r}? This cannot be undone.")
-        if ask == YES and wl.delete_profile(name, self._base):
-            self._say(f"Deleted {name}")
+        if zenwatt_profile.same_file(self._boot_source(), path):
+            self._say(f"{path.stem} is used at boot; set another boot profile first, then delete it")
+            return
+        names = ", ".join(p.name for p in zenwatt_profile.files(path))
+        text = f"Move the profile {path.stem} to the Trash?\n\nFiles: {names}\n\nYou can restore them from the Trash."
+        if QMessageBox.question(self, "Delete profile", text) != YES:
+            return
+        done, msg = zenwatt_profile.trash(path, self._boot_source())
+        self._say(msg)
+        if done:
             self.reload()
+
+    def _export(self) -> None:
+        path = self.selected_path()
+        if path is None:
+            return
+        suggested = str(user_home() / zenwatt_profile.bundle_name(path))
+        # The dialog asks before replacing an existing file.
+        dest, _ = QFileDialog.getSaveFileName(
+            self, "Export profile", suggested, "ZenWatt profile (*.zenwatt-profile.zip)"
+        )
+        if dest:
+            self._say(zenwatt_profile.export_bundle(path, Path(dest), overwrite=True)[1])
+
+    def _import(self) -> None:
+        src, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import profile",
+            str(user_home()),
+            "ZenWatt or ZenSMU profile (*.zenwatt-profile.zip *.zip *.toml)",
+        )
+        if not src:
+            return
+        ok, msg, dest = zenwatt_profile.import_profile(Path(src), self._dir, self._zen, self._allow_extreme())
+        self._say(msg)
+        if ok and dest is not None:
+            self.reload(dest.stem)
+
+    def _open_folder(self) -> None:
+        with contextlib.suppress(OSError):
+            mkdir_for_user(self._dir)
+        self._say(zenwatt_profile.open_folder(self._dir)[1])
 
     # --- apply -----------------------------------------------------------------
 
     def _apply(self) -> None:
-        name = self._current_name()
-        self._apply_profile(wl.get_profile(name, self._base) if name else None)
+        e = self._entry()
+        if e is not None and e.profile is None:
+            self._say(f"{e.name} cannot be read: {e.error}")
+            return
+        self._apply_profile(e.profile if e else None)
 
     def _try_now(self) -> None:
         """Apply the editor values as they are, saved or not; nothing is written to the profile file."""
@@ -503,11 +969,19 @@ class ProfilesPanel(QGroupBox):
             self._busy = False
             self._say("A tuning session is running; profiles cannot be applied now")
             return
+        if plan.refused:
+            self._busy = False
+            self._say(f"Not applied: {plan.refused}")
+            return
+        if not plan.steps:
+            self._busy = False
+            self._say(f"{prof.name} sets nothing that differs from the chip; nothing to apply")
+            return
         if self._clock_guard is not None:
             handled = self._clock_guard(
                 lambda backed: self._apply_now(prof, cur, card, backed),
                 new_fmax=prof.fmax_mhz,
-                new_igpu=prof.igpu_max_mhz,
+                new_igpu=prof.igpu_max_mhz if prof.igpu_set else None,
                 cpu_result=prof.cpu_result,
             )
             if handled is not None:
@@ -528,6 +1002,7 @@ class ProfilesPanel(QGroupBox):
         if QMessageBox.question(self, title, text) != YES:
             self._busy = False
             return
+        extreme = self._allow_extreme()
 
         def work():
             return wl.apply(
@@ -536,14 +1011,16 @@ class ProfilesPanel(QGroupBox):
                 self._igpu,
                 self._results,
                 allow_unproven=unproven,
+                allow_extreme=extreme,
                 is_tuning=self._is_tuning,
                 current=cur,
                 card_max_mhz=card,
+                capper=self._capper(),
             )
 
         def done(rep) -> None:
             self._busy = False
-            self._say(rep.message)
+            self._after_apply(prof, rep)
 
         self._bg(work, done)
 
@@ -560,26 +1037,44 @@ class ProfilesPanel(QGroupBox):
             self._igpu,
             results,
             allow_unproven=True,
+            allow_extreme=self._allow_extreme(),
             is_tuning=self._is_tuning,
             current=cur,
             card_max_mhz=card,
+            capper=self._capper(),
         )
-        self._say(rep.message)
+        self._after_apply(prof, rep)
         return rep.ok
+
+    def _after_apply(self, prof: wl.WorkloadProfile, rep: wl.ApplyReport) -> None:
+        self._say(rep.message)
+        if rep.ok:
+            # The firmware cannot report these; remember them for this boot.
+            values = {key: getattr(prof, attr) for attr, key in wl.APU_EXTRA if key in _UNREADABLE}
+            values["mode"] = prof.mode
+            _remember("apu", values)
+            self._show_remembered()
+        limit_hint.refresh_all()
+        self.applied.emit()
 
     # --- auto-switch -------------------------------------------------------------
 
+    def _names(self) -> list[str]:
+        return [e.name for e in self._entries if e.profile is not None]
+
     def _fill_auto(self) -> None:
-        auto = wl.load_store(self._base)["autoswitch"]
+        auto = store.load_autoswitch(self._dir)
+        if auto.get("broken") and auto["broken"] not in self._status.text():
+            self._say(f"Auto-switch is off: {auto['broken']}. Fix or remove the file; ZenWatt leaves it as it is.")
+        self._auto.blockSignals(True)
         self._auto.setChecked(bool(auto.get("enabled")))
-        names = [p.name for p in wl.list_profiles(self._base)]
+        self._auto.blockSignals(False)
         self._default.clear()
-        self._default.addItems(["", *names])
-        self._default.setCurrentText(str(auto.get("default") or ""))
+        self._default.addItem("", None)
+        self._fill_names(self._default, auto.get("default") or None)
         self._rules.setRowCount(0)
         for r in auto.get("rules", []):
-            if isinstance(r, dict):
-                self._add_rule_row(str(r.get("pattern", "")), str(r.get("profile", "")))
+            self._add_rule_row(str(r.get("pattern", "")), str(r.get("profile", "")))
         self._sync_timer()
 
     def _add_rule_row(self, pattern: str, profile: str) -> None:
@@ -587,9 +1082,25 @@ class ProfilesPanel(QGroupBox):
         self._rules.insertRow(i)
         self._rules.setItem(i, 0, QTableWidgetItem(pattern))
         combo = QComboBox()
-        combo.addItems([p.name for p in wl.list_profiles(self._base)])
-        combo.setCurrentText(profile)
+        self._fill_names(combo, profile or None)
         self._rules.setCellWidget(i, 1, combo)
+
+    def _fill_names(self, combo: QComboBox, current: str | None) -> None:
+        """Profile names as choices; a name that is missing or unreadable is
+        shown as "name (missing)" and kept as it is."""
+        for name in self._names():
+            combo.addItem(name, name)
+        if current is None:
+            combo.setCurrentIndex(0)
+            return
+        i = combo.findData(current)
+        if i < 0:
+            combo.addItem(f"{current} (missing)", current)
+            i = combo.count() - 1
+            combo.setItemData(
+                i, f"No readable profile named {current}; auto-switch never applies it.", Qt.ItemDataRole.ToolTipRole
+            )
+        combo.setCurrentIndex(i)
 
     def _remove_rule(self) -> None:
         r = self._rules.currentRow()
@@ -601,15 +1112,20 @@ class ProfilesPanel(QGroupBox):
         for i in range(self._rules.rowCount()):
             pat = self._rules.item(i, 0)
             combo = self._rules.cellWidget(i, 1)
-            if pat and pat.text().strip() and combo and combo.currentText():
-                out.append({"pattern": pat.text().strip(), "profile": combo.currentText()})
+            name = combo.currentData() if combo else None
+            if pat and pat.text().strip() and name:
+                out.append({"pattern": pat.text().strip(), "profile": name})
         return out
 
     def _save_rules(self) -> None:
-        data = wl.load_store(self._base)
-        data["autoswitch"]["rules"] = self._rules_from_table()
-        data["autoswitch"]["default"] = self._default.currentText() or None
-        wl.save_store(data, self._base)
+        auto = store.load_autoswitch(self._dir)
+        auto["rules"] = self._rules_from_table()
+        auto["default"] = self._default.currentData() or None
+        try:
+            store.save_autoswitch(auto, self._dir)
+        except (OSError, ValueError) as e:
+            self._say(f"Rules not saved: {e}")
+            return
         self._switcher = None
         self._say("Rules saved")
 
@@ -624,9 +1140,15 @@ class ProfilesPanel(QGroupBox):
             if ask != YES:
                 self._auto.setChecked(False)
                 return
-        data = wl.load_store(self._base)
-        data["autoswitch"]["enabled"] = on
-        wl.save_store(data, self._base)
+        auto = store.load_autoswitch(self._dir)
+        auto["enabled"] = on
+        try:
+            store.save_autoswitch(auto, self._dir)
+        except (OSError, ValueError) as e:
+            self._say(f"Auto-switch not saved: {e}")
+            self._auto.blockSignals(True)
+            self._auto.setChecked(False)
+            self._auto.blockSignals(False)
         self._sync_timer()
 
     def _sync_timer(self) -> None:
@@ -637,19 +1159,30 @@ class ProfilesPanel(QGroupBox):
             self._switcher = None
 
     def _make_switcher(self) -> AutoSwitcher:
-        auto = wl.load_store(self._base)["autoswitch"]
+        auto = store.load_autoswitch(self._dir)
+
+        def find(name: str) -> wl.WorkloadProfile | None:
+            e = store.find(name, self._dir)
+            return e.profile if e else None
 
         def is_proven(name: str) -> bool:
-            p = wl.get_profile(name, self._base)
+            p = find(name)
             return p is not None and wl.check(p, self._results, self._card_max).proven
 
         def apply_fn(name: str) -> bool:
-            p = wl.get_profile(name, self._base)
+            p = find(name)
             if p is None:
                 return False
             cur, card = wl.current_state(self._zen, self._igpu)
             rep = wl.apply(
-                p, self._zen, self._igpu, self._results, is_tuning=self._is_tuning, current=cur, card_max_mhz=card
+                p,
+                self._zen,
+                self._igpu,
+                self._results,
+                is_tuning=self._is_tuning,
+                current=cur,
+                card_max_mhz=card,
+                capper=self._capper(),
             )
             self._call.emit(lambda: self._say(f"Auto-switch: {rep.message}"))
             return rep.ok

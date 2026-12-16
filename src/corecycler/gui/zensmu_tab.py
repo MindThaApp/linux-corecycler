@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -24,17 +24,15 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from corecycler.config.paths import mkdir_for_user, user_home
+from corecycler.config.paths import user_home
 from corecycler.config.settings import load_settings
 from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui import access_dialog
@@ -44,11 +42,9 @@ from corecycler.power import fmax_floor, os_power_mode, stock_values, zenwatt_pr
 from corecycler.power.boot_profile import BootProfile, BootProfileStatus, summary_text
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
-from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
+from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, WATTS_MAX, WATTS_MIN
 from corecycler.power.zensmu import (
     ACTIVE_PROFILE,
-    APU_MODES,
-    PBO_RESET,
     PERSIST_ACTIONS,
     RESET_BASELINE,
     RESET_STOCK,
@@ -60,21 +56,14 @@ from corecycler.power.zensmu import (
     PowerReading,
     ZenInfo,
     ZenSmu,
-    apu_set_args,
-    pbo_set_args,
     profile_fmax,
     shaper_set_args,
 )
+from corecycler.profiles import store
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_RESET_NOTE = "Limits reset on reboot unless they are in the profile used at boot."
-_ADVANCED_TITLE = "Live on the chip (applies now)"
-_ADVANCED_TIP = (
-    "Changes hardware immediately; resets on reboot unless it is in the profile used at boot (Boot profiles > "
-    "Use at boot). Workload profiles apply the same settings and override these."
-)
 log = logging.getLogger(__name__)
 
 _BOOT_NOTE = (
@@ -134,7 +123,6 @@ def _fmt_pair(now: float | None, limit: float | None) -> str:
     return f"{n} / {lim} W"
 
 
-_POWER_KEYS = ("stapm", "slow", "fast", "apu_slow")
 _NOT_READABLE = "not readable"
 
 
@@ -192,7 +180,11 @@ def _extras_text(extras: zenwatt_profile.Extras) -> str:
     igpu = extras.igpu_max_mhz
     return (
         (f"CPU clock limit {cpu} MHz" if cpu else "no CPU clock limit")
-        + (f", iGPU max clock {igpu} MHz" if igpu else ", iGPU clock automatic")
+        + (
+            ", iGPU startup cap unchanged"
+            if not extras.igpu_set
+            else (f", iGPU max clock {igpu} MHz" if igpu else ", iGPU clock automatic")
+        )
         + (f", OS power mode {os_power_mode.LABELS[extras.os_power_mode]}" if extras.os_power_mode else "")
     )
 
@@ -328,7 +320,6 @@ class ZenSmuTab(QWidget):
         self,
         zen: ZenSmu | None = None,
         capabilities: frozenset[str] | None = None,
-        shadow_provider: Callable[[], dict[int, int]] | None = None,
         igpu_clock: IgpuClock | None = None,
         igpu_boot: IgpuBoot | None = None,
         boot_profile: BootProfile | None = None,
@@ -351,13 +342,10 @@ class ZenSmuTab(QWidget):
         self._zensmu_on: bool | None = None
         self._drift_off = False  # the user chose a value that differs from the startup one
         self._zen = zen or ZenSmu()
-        self._shadow = shadow_provider
         self._polling = False
         self._slow_polling = False
-        self._prefilled = False
-        self._pbo_prefilled = False
         self._caps: frozenset[str] = frozenset()
-        self._profiles: list[dict] = []
+        self._shown_boot_source: str | None = None
         self._setup_ui()
         self._sample.connect(self._on_sample)
         self._slow.connect(self._on_slow)
@@ -404,12 +392,12 @@ class ZenSmuTab(QWidget):
         self._boot_summary.setWordWrap(True)
         self._boot_summary.setToolTip(
             "What ZenWatt applies at every boot and after sleep. It all comes from the profile used at boot "
-            "(Boot profiles > Use at boot); the iGPU re-check is the corecycler-igpu-clock-check timer."
+            "(Profiles > Use at boot); the iGPU re-check is the corecycler-igpu-clock-check timer."
         )
         summary.addWidget(self._boot_summary, stretch=1)
         self._summary_change_btn = self._button(
             "Change",
-            "Go to Boot profiles, where the boot profile and the iGPU re-check are set.",
+            "Go to Profiles, where the profile used at boot and the iGPU re-check are set.",
             self._goto_boot,
             summary,
         )
@@ -422,6 +410,15 @@ class ZenSmuTab(QWidget):
         )
         self._summary_stop_btn.setEnabled(False)
         outer.addLayout(summary)
+        # Red while the live iGPU clock differs from the boot profile's startup cap.
+        self._igpu_enforced_lbl = QLabel("")
+        self._igpu_enforced_lbl.setWordWrap(True)
+        self._igpu_enforced_lbl.setToolTip(
+            "The iGPU startup cap comes from the profile used at boot. It is written to "
+            "/etc/corecycler/igpu-clock.conf and applied by systemd at boot, after sleep and by the "
+            "corecycler-igpu-clock-check timer, which puts it back whenever the live iGPU clock differs."
+        )
+        outer.addWidget(self._igpu_enforced_lbl)
 
         scroll = QScrollArea()
         self._scroll = scroll
@@ -434,12 +431,8 @@ class ZenSmuTab(QWidget):
         self._groups: dict[str, QGroupBox] = {}
         self._build_workload_profiles()
         self._build_live()
-        self._build_apu()
-        self._build_pbo()
         self._build_co()
-        self._build_advanced()
         self._build_shaper()
-        self._build_profiles()
         self._build_persist()
         self._build_undo()
         self._build_panic_shortcut()
@@ -512,39 +505,55 @@ class ZenSmuTab(QWidget):
     def _build_workload_profiles(self) -> None:
         from corecycler.gui.profiles_panel import ProfilesPanel
 
+        self._profile_dir = store.default_dir()
         self._workload_panel = ProfilesPanel(
-            self._zen, self._igpu_clock, is_tuning=self._is_tuning, clock_guard=self._clock_guard
+            self._zen,
+            self._igpu_clock,
+            is_tuning=self._is_tuning,
+            clock_guard=self._clock_guard,
+            directory=self._profile_dir,
+            boot_source=self._boot_source,
+            allow_extreme=lambda: self._extreme.isChecked(),
+            capper=self._clock_capper,
         )
+        self._groups["profiles"] = self._workload_panel
+        self._workload_panel.applied.connect(self._after_profile_apply)
+        row = self._workload_panel.boot_row
+        self._prof_boot_btn = self._button(
+            "Use at boot",
+            "Apply the selected profile at every boot and after sleep: makes it ZenSMU's active profile "
+            "(/etc/zensmu/active.toml), sets the iGPU startup cap and the CPU clock limit from it. Replaces "
+            "any startup cap or boot profile set before.",
+            self._use_at_boot,
+            row,
+        )
+        self._prof_noboot_btn = self._button(
+            "Stop at boot",
+            "Apply nothing at boot: disables zensmu-apply.service, the iGPU startup cap and the CPU clock limit "
+            "service. The profile files stay.",
+            self._stop_at_boot,
+            row,
+        )
+        self._igpu_check = QSpinBox()
+        self._igpu_check.setRange(0, 1440)
+        self._igpu_check.setValue(5)
+        self._igpu_check.setPrefix("iGPU re-check ")
+        self._igpu_check.setSuffix(" min")
+        self._igpu_check.setSpecialValueText("iGPU re-check off")
+        self._igpu_check.setToolTip(
+            "How often the iGPU startup cap is checked and put back if something reset it "
+            "(corecycler-igpu-clock-check timer). 0 turns the check off. Saved by Use at boot."
+        )
+        self._igpu_check.setAccessibleName("iGPU re-check interval")
+        row.addWidget(self._igpu_check)
+        row.addStretch()
         self._body.addWidget(self._workload_panel)
 
-    def _build_advanced(self) -> None:
-        """Move the live APU power, PBO and iGPU clock controls into one
-        collapsed group below Live power: workload profiles are their main home."""
-        box = QGroupBox(_ADVANCED_TITLE)
-        box.setToolTip(_ADVANCED_TIP)
-        v = QVBoxLayout(box)
-        self._adv_toggle = QToolButton()
-        self._adv_toggle.setCheckable(True)
-        self._adv_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self._adv_toggle.setToolTip(_ADVANCED_TIP)
-        v.addWidget(self._adv_toggle)
-        self._adv_body = QWidget()
-        inner = QVBoxLayout(self._adv_body)
-        inner.setContentsMargins(0, 0, 0, 0)
-        for key in ("apu", "pbo", "igpu_clock"):
-            group = self._groups[key]
-            self._body.removeWidget(group)
-            inner.addWidget(group)
-        v.addWidget(self._adv_body)
-        self._adv_toggle.toggled.connect(self._show_advanced)
-        self._show_advanced(False)
-        self._body.insertWidget(self._body.indexOf(self._groups["live"]) + 1, box)
-        self._groups["advanced"] = box
-
-    def _show_advanced(self, shown: bool) -> None:
-        self._adv_body.setVisible(shown)
-        self._adv_toggle.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
-        self._adv_toggle.setText("Hide" if shown else "Show")
+    def _after_profile_apply(self) -> None:
+        """A profile went to the chip: read back what it runs now."""
+        self._drift_off = self._boot.enabled
+        self._poll()
+        self._refresh_slow()
 
     def _build_live(self) -> None:
         live, v = self._group("Live power")
@@ -577,86 +586,6 @@ class ZenSmuTab(QWidget):
             return
         self._os_mode.setCurrentIndex(max(self._os_mode.findData(mode), 0))
 
-    def _build_apu(self) -> None:
-        box, v = self._group("APU power (DPTC)")
-        self._groups["apu"] = box
-        form = QFormLayout()
-        v.addLayout(form)
-        self._apu_form = form
-        self._apu: dict[str, _Spin] = {}
-        self._apu_row: dict[str, QWidget] = {}
-        for key, label, lo, hi, suffix, tip in _APU_FIELDS:
-            sp = _Spin(lo, hi, suffix)
-            sp.setToolTip(f"{tip} {_RESET_NOTE}")
-            self._apu[key] = sp
-            # Power boxes turn red above this board's known ceiling.
-            row_w = limit_hint.with_hint(sp, key) if key in _POWER_KEYS else sp
-            row_w = _StockRow(row_w, key, suffix)
-            self._apu_row[key] = row_w
-            form.addRow(label, row_w)
-            if key in _POWER_KEYS:
-                # Readable: shown once the value in force has been read.
-                form.setRowVisible(row_w, False)
-            else:
-                sp.setToolTip(
-                    f"{tip} The firmware does not report this value; it shows what was set here "
-                    f"since boot, or '{_NOT_READABLE}'. {_RESET_NOTE}"
-                )
-        self._apu_mode = QComboBox()
-        self._apu_mode.addItems([_NOT_READABLE, *APU_MODES])
-        self._apu_mode.setToolTip(
-            "Firmware policy bias: max performance or power saving. The firmware does not report the "
-            "mode in force; this shows the one set here since boot."
-        )
-        form.addRow("Mode", self._apu_mode)
-        self._mode_known = ""
-        known = _load_remembered()
-        for key, val in known.get("apu", {}).items():
-            if key in self._apu and key not in _POWER_KEYS and isinstance(val, (int, float)):
-                self._apu[key].prefill(val)
-        mode = known.get("apu", {}).get("mode")
-        if mode in APU_MODES:
-            self._apu_mode.setCurrentText(mode)
-            self._mode_known = mode
-        row = QHBoxLayout()
-        self._apu_btn = self._button("Apply", "Write the changed APU limits. " + _RESET_NOTE, self._apply_apu, row)
-        row.addStretch()
-        v.addLayout(row)
-
-    def _build_pbo(self) -> None:
-        box, v = self._group("PBO")
-        self._groups["pbo"] = box
-        self._pbo_view = QLabel("PBO state: unknown")
-        self._pbo_view.setWordWrap(True)
-        v.addWidget(self._pbo_view)
-        form = QFormLayout()
-        v.addLayout(form)
-        self._pbo_form = form
-        self._pbo: dict[str, _Spin] = {}
-        self._pbo_cap: dict[str, str] = {}
-        self._pbo_row: dict[str, QWidget] = {}
-        for key, label, lo, hi, suffix, tip, cap in _PBO_FIELDS:
-            sp = _Spin(lo, hi, suffix)
-            sp.setToolTip(f"{tip} {_RESET_NOTE}")
-            self._pbo[key] = sp
-            self._pbo_cap[key] = cap
-            # Fmax turns red below the firmware floor (Linux clock limit used).
-            row_w = limit_hint.with_fmax_hint(sp) if key == "fmax" else sp
-            row_w = _StockRow(row_w, key, suffix)
-            self._pbo_row[key] = row_w
-            form.addRow(label, row_w)
-            form.setRowVisible(row_w, False)  # shown once read
-        for key, val in _load_remembered().get("pbo", {}).items():
-            if key in self._pbo and isinstance(val, (int, float)):
-                self._pbo[key].prefill(val)
-        row = QHBoxLayout()
-        self._pbo_btn = self._button("Apply", "Write the changed PBO values.", self._apply_pbo, row)
-        self._pbo_reset_btn = self._button(
-            "Reset to factory", "Restore the fused factory PBO limits (pbo reset).", self._reset_pbo, row
-        )
-        row.addStretch()
-        v.addLayout(row)
-
     def _build_co(self) -> None:
         box, v = self._group("Curve Optimizer (via ZenSMU)")
         self._groups["co"] = box
@@ -674,64 +603,19 @@ class ZenSmuTab(QWidget):
         )
         row.addStretch()
         v.addLayout(row)
-        self._build_igpu_clock()
 
     def _open_co_check(self) -> None:
         from corecycler.gui.co_effect_dialog import CoEffectDialog
 
         CoEffectDialog(self).exec()
 
-    def _build_igpu_clock(self) -> None:
-        box, v = self._group("iGPU clock")
-        self._groups["igpu_clock"] = box
-        self._igpu_clk_lbl = QLabel("iGPU max clock: not available")
-        v.addWidget(self._igpu_clk_lbl)
-        row = QHBoxLayout()
-        self._igpu_clk = QSpinBox()
-        self._igpu_clk.setSuffix(" MHz")
-        self._igpu_clk.setRange(IGPU_MIN_MHZ, IGPU_MAX_MHZ)
-        self._igpu_clk.setToolTip("Maximum iGPU clock. Idle down-clocking still works.")
-        row.addWidget(self._igpu_clk)
-        self._igpu_stock = QLabel(stock_values.hint(stock_values.stock("igpu_clk"), None, " MHz"))
-        self._igpu_stock.setStyleSheet(f"color: {theme.COLOR_MUTED};")
-        self._igpu_stock.setToolTip("Stock: documented default iGPU max clock. Max: the top of the OD range.")
-        row.addWidget(self._igpu_stock)
-        self._igpu_stock_btn = _fill_button("Stock", self._igpu_clk)
-        self._igpu_max_btn = _fill_button("Max", self._igpu_clk)
-        row.addWidget(self._igpu_stock_btn)
-        row.addWidget(self._igpu_max_btn)
-        self._refresh_igpu_fill(None)
-        self._igpu_clk_btn = self._button(
-            "Apply", "Set the iGPU maximum clock (resets on reboot).", self._apply_igpu_clock, row
-        )
-        self._igpu_clk_reset = self._button(
-            "Reset to automatic", "Return the iGPU clock to automatic.", self._reset_igpu_clock, row
-        )
-        row.addStretch()
-        v.addLayout(row)
-        # The startup cap follows the boot profile (Boot profiles > Use at boot).
-        self._igpu_enforced_lbl = QLabel("")
-        self._igpu_enforced_lbl.setWordWrap(True)
-        self._igpu_enforced_lbl.setToolTip(
-            "The iGPU startup cap comes from the profile used at boot. It is written to "
-            "/etc/corecycler/igpu-clock.conf and applied by systemd at boot, after sleep and by the "
-            "corecycler-igpu-clock-check timer, which puts it back whenever the live iGPU clock differs."
-        )
-        v.addWidget(self._igpu_enforced_lbl)
-        self._igpu_clk_ready = False
-        self._show_igpu_clock(self._igpu_clock.read())
-
     def _show_igpu_clock(self, st: IgpuClockState | None, heal: bool = False) -> None:
-        ok = st is not None
-        self._groups["igpu_clock"].setToolTip("" if ok else "No amdgpu iGPU with overdrive support found.")
-        for w in (self._igpu_clk, self._igpu_clk_btn, self._igpu_clk_reset):
-            w.setEnabled(ok)
+        """Show the live iGPU clock in the profile editor; with ``heal``, put a
+        drifted boot startup cap back (what the systemd re-check would do)."""
         if st is None:
-            self._igpu_clk_lbl.setText("iGPU max clock: not available (no supported iGPU)")
             self._show_igpu_enforced(None)
             self._workload_panel.set_now(igpu=None)
             return
-        note = ""
         want = self._boot.mhz
         drifted = st.level != "manual" or st.od_max != want
         if (
@@ -746,27 +630,13 @@ class ZenSmuTab(QWidget):
             done, msg = self._igpu_clock.set_max(want)
             log.warning("iGPU clock drifted (mode %s, %s MHz): %s", st.level, was, msg)
             if done:
-                note = f" | drifted to {was} MHz - re-applied"
+                self._say(f"The iGPU clock drifted to {was} MHz; the boot profile's {want} MHz was put back")
                 st = self._igpu_clock.read() or st
             else:
-                note = f" | drifted to {was} MHz - re-apply failed"
-        self._igpu_clk.setRange(max(st.range_min, st.od_min), st.range_max)
-        self._igpu_stock.setText(stock_values.hint(stock_values.stock("igpu_clk"), st.range_max, " MHz"))
-        self._refresh_igpu_fill(st.range_max)
-        if not self._igpu_clk_ready:
-            self._igpu_clk_ready = True
-            self._igpu_clk.setValue(st.od_max)
-        now = f"{st.current_mhz} MHz" if st.current_mhz is not None else "unknown"
-        mode = "auto" if st.level == "auto" else st.level
-        self._igpu_clk_lbl.setText(
-            f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode}){note}"
-        )
+                self._say(f"The iGPU clock drifted to {was} MHz; putting the boot cap back failed: {msg}")
+        self._workload_panel.refresh_stock(igpu_max=st.range_max)
         self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
         self._workload_panel.set_now(igpu="automatic" if st.level != "manual" else f"{st.od_max} MHz")
-
-    def _refresh_igpu_fill(self, range_max: float | None) -> None:
-        _set_fill(self._igpu_stock_btn, self._igpu_clk, "factory", stock_values.stock("igpu_clk"), " MHz")
-        _set_fill(self._igpu_max_btn, self._igpu_clk, "maximum", range_max, " MHz")
 
     def _show_igpu_enforced(self, live_mhz: int | None) -> None:
         text, conflict = enforced_text(self._boot, live_mhz)
@@ -786,12 +656,9 @@ class ZenSmuTab(QWidget):
         self._summary_stop_btn.setEnabled(bool(self._boot.enabled and self._boot.check_minutes))
 
     def _goto_boot(self) -> None:
-        box = self._groups["profiles"]
-        self._scroll.ensureWidgetVisible(box)
+        self._scroll.ensureWidgetVisible(self._igpu_check)
         if self._boot_prof.source:
-            idx = self._profile_combo.findData(self._boot_prof.source)
-            if idx >= 0:
-                self._profile_combo.setCurrentIndex(idx)
+            self._workload_panel.select_path(self._boot_prof.source)
         self._igpu_check.setFocus()
 
     def _stop_igpu_recheck(self) -> None:
@@ -823,37 +690,6 @@ class ZenSmuTab(QWidget):
                 return handled
         return apply()
 
-    def _apply_igpu_clock(self) -> None:
-        mhz = self._igpu_clk.value()
-        self._guarded(lambda: self._set_igpu_clock(mhz), new_igpu=mhz)
-
-    def _set_igpu_clock(self, mhz: int) -> bool:
-        if not access_dialog.ensure_access(self, "set the iGPU clock"):
-            return False
-        text = f"Set the iGPU maximum clock to {mhz} MHz?\n\nThis resets on reboot. Idle down-clocking still works."
-        if self._boot.enabled and self._boot.mhz is not None and mhz != self._boot.mhz:
-            text += "\n\n" + _boot_cap_warning(self._boot)
-        if QMessageBox.question(self, "Apply iGPU clock", text) != QMessageBox.StandardButton.Yes:
-            return False
-        done, msg = self._igpu_clock.set_max(mhz)
-        self._say(msg)
-        if done and self._boot.enabled:
-            # Keep the user's value in the app; systemd still puts the boot cap back.
-            self._drift_off = mhz != self._boot.mhz
-        self._show_igpu_clock(self._igpu_clock.read())
-        return done
-
-    def _reset_igpu_clock(self) -> None:
-        text = "Return the iGPU clock to automatic?"
-        if self._boot.enabled and self._boot.mhz is not None:
-            text += "\n\n" + _boot_cap_warning(self._boot)
-        if QMessageBox.question(self, "Reset iGPU clock", text) != QMessageBox.StandardButton.Yes:
-            return
-        self._say(self._igpu_clock.reset()[1])
-        self._drift_off = self._boot.enabled
-        self._igpu_clk_ready = False
-        self._show_igpu_clock(self._igpu_clock.read())
-
     def _build_shaper(self) -> None:
         box, v = self._group("Curve Shaper")
         self._groups["shaper"] = box
@@ -884,116 +720,10 @@ class ZenSmuTab(QWidget):
         row2.addStretch()
         v.addLayout(row2)
 
-    def _build_profiles(self) -> None:
-        box, v = self._group("Boot profiles (ZenSMU)")
-        self._groups["profiles"] = box
-        self._profile_dir = user_home() / ".config" / "corecycler" / "zensmu-profiles"
-        # CO read-back is unsupported on some CPUs, so ZenSMU only knows tuned
-        # values once they are saved into a profile.
-        box.setToolTip(
-            f"Folder: {self._profile_dir}\n"
-            "A profile is a ZenSMU TOML plus a ZenWatt settings file beside it (<name>.zenwatt.json) that "
-            "holds the CPU clock limit and the iGPU clock. Save captures everything live, including the "
-            "CO values set this session; Use at boot applies all of it at every boot and after sleep."
-        )
-        top = QHBoxLayout()
-        self._profile_combo = QComboBox()
-        self._profile_combo.setMinimumWidth(240)
-        self._profile_combo.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._profile_combo.customContextMenuRequested.connect(self._profile_menu)
-        top.addWidget(self._profile_combo, stretch=1)
-        self._button("Refresh", "Rescan the profile folder.", self._refresh_slow, top)
-        v.addLayout(top)
-        row = QHBoxLayout()
-        self._prof_apply_btn = self._button(
-            "Apply",
-            "Apply every part of the selected profile now: the ZenSMU limits (previewed first), then the CPU "
-            "clock limit and the iGPU clock from its ZenWatt settings. Stops at the first part that fails.",
-            self._apply_profile,
-            row,
-        )
-        self._prof_boot_btn = self._button(
-            "Use at boot",
-            "Apply the selected profile at every boot and after sleep: makes it ZenSMU's active profile "
-            "(/etc/zensmu/active.toml), sets the iGPU startup cap and the CPU clock limit from it. Replaces "
-            "any startup cap or boot profile set before.",
-            self._use_at_boot,
-            row,
-        )
-        self._igpu_check = QSpinBox()
-        self._igpu_check.setRange(0, 1440)
-        self._igpu_check.setValue(5)
-        self._igpu_check.setPrefix("iGPU re-check ")
-        self._igpu_check.setSuffix(" min")
-        self._igpu_check.setSpecialValueText("iGPU re-check off")
-        self._igpu_check.setToolTip(
-            "How often the iGPU startup cap is checked and put back if something reset it "
-            "(corecycler-igpu-clock-check timer). 0 turns the check off. Saved by Use at boot."
-        )
-        self._igpu_check.setAccessibleName("iGPU re-check interval")
-        row.addWidget(self._igpu_check)
-        self._prof_noboot_btn = self._button(
-            "Stop at boot",
-            "Apply nothing at boot: disables zensmu-apply.service, the iGPU startup cap and the CPU clock limit "
-            "service. The profile files stay.",
-            self._stop_at_boot,
-            row,
-        )
-        self._prof_validate_btn = self._button(
-            "Validate", "Check schema, CPU and safety bounds.", self._validate_profile, row
-        )
-        self._prof_diff_btn = self._button("Diff", "Compare the profile with live state.", self._diff_profile, row)
-        row.addStretch()
-        v.addLayout(row)
-        manage = QHBoxLayout()
-        self._prof_rename_btn = self._button(
-            "Rename",
-            "Rename the profile and its settings file. An existing name is refused.",
-            self._rename_profile,
-            manage,
-        )
-        self._prof_dup_btn = self._button(
-            "Duplicate", "Copy the profile and its settings file to a new name.", self._duplicate_profile, manage
-        )
-        self._prof_delete_btn = self._button(
-            "Delete",
-            "Move the profile and its settings file to the Trash (restorable). The boot profile cannot be deleted.",
-            self._delete_profile,
-            manage,
-        )
-        self._prof_export_btn = self._button(
-            "Export",
-            "Write the profile and its settings file to one .zenwatt-profile.zip.",
-            self._export_profile,
-            manage,
-        )
-        self._prof_import_btn = self._button(
-            "Import",
-            "Add a profile from a .zenwatt-profile.zip or a ZenSMU .toml. It is validated first, saved under a new "
-            "name and never applied by itself.",
-            self._import_profile,
-            manage,
-        )
-        self._button("Open folder", f"Open {self._profile_dir} in the file manager.", self._open_profile_dir, manage)
-        manage.addStretch()
-        v.addLayout(manage)
-        save = QHBoxLayout()
-        self._profile_name = QLineEdit("corecycler")
-        self._profile_name.setToolTip("Profile name. An existing file is never overwritten; a number is added.")
-        save.addWidget(self._profile_name)
-        self._prof_save_btn = self._button(
-            "Save",
-            "Capture everything live into a new profile: ZenSMU limits including Fast, the CO values set this "
-            "session, the CPU clock limit and the iGPU clock. CO values are only proven at the Fmax you tuned at.",
-            self._save_current,
-            save,
-        )
-        v.addLayout(save)
-
     def _build_persist(self) -> None:
         box, v = self._group("Persistence")
         self._groups["persist"] = box
-        box.setToolTip("ZenSMU's own boot service. Choose what applies at boot under Boot profiles > Use at boot.")
+        box.setToolTip("ZenSMU's own boot service. Choose what applies at boot under Profiles > Use at boot.")
         self._persist_view = QLabel("Status: unknown")
         self._persist_view.setWordWrap(True)
         v.addWidget(self._persist_view)
@@ -1061,19 +791,15 @@ class ZenSmuTab(QWidget):
             box.setVisible(supported or not ok)
 
         gate("live", True)
-        gate("apu", "apu_dptc" in caps)
-        gate("pbo", bool({"pbo_limits", "pbo_scalar", "fmax_boost_limit"} & caps))
-        for key, sp in self._pbo.items():
-            sp.setEnabled(self._pbo_cap[key] in caps)
+        self._workload_panel.set_caps(caps)
         gate("co", "curve_optimizer_write" in caps)
         read_ok = "curve_optimizer_read" in caps
         self._co_note.setText("" if read_ok else _CO_READBACK_NOTE)
         self._co_note.setVisible(not read_ok)
         self._set_co_bounds(info)
         gate("shaper", "curve_shaper" in caps)
-        # Profiles, persistence and undo work for whatever the CPU supports.
+        # Persistence and undo work for whatever the CPU supports.
         any_cap = bool(caps)
-        gate("profiles", any_cap)
         gate("persist", any_cap)
         gate("undo", any_cap)
         self._extreme.setEnabled(ok)
@@ -1109,8 +835,8 @@ class ZenSmuTab(QWidget):
             data = {
                 "pbo": self._zen.pbo_get() if pbo_caps else None,
                 "fmax_limit": fmax_floor.limit_mhz(self._clock_capper()),
+                "cpu_at_max": fmax_floor.at_hardware_max(),
                 "persist": self._zen.persist_status(),
-                "profiles": self._zen.profile_list(self._profile_dir),
                 "igpu_clock": self._igpu_clock.read(),
                 "igpu_boot": self._igpu_boot.status(),
                 "os_power_mode": os_power_mode.get(),
@@ -1126,29 +852,18 @@ class ZenSmuTab(QWidget):
         if reading is None:
             for lab in self._lbl.values():
                 lab.setText("N/A")
-            self._workload_panel.set_now(stapm=None, slow=None, fast=None)
+            self._workload_panel.set_now(stapm=None, slow=None, fast=None, apu_slow=None)
             return
         self._lbl["stapm"].setText(_fmt_pair(reading.stapm_w, reading.stapm_limit_w))
         self._lbl["fast"].setText(_fmt_pair(reading.fast_w, reading.fast_limit_w))
         self._lbl["slow"].setText(_fmt_pair(reading.slow_w, reading.slow_limit_w))
         self._lbl["tctl"].setText(f"{reading.tctl_c:.1f} C" if reading.tctl_c is not None else "N/A")
         self._workload_panel.set_now(
-            stapm=_watts(reading.stapm_limit_w), slow=_watts(reading.slow_limit_w), fast=_watts(reading.fast_limit_w)
+            stapm=_watts(reading.stapm_limit_w),
+            slow=_watts(reading.slow_limit_w),
+            fast=_watts(reading.fast_limit_w),
+            apu_slow=_watts(reading.apu_slow_limit_w),
         )
-        # Every reading: untouched boxes follow the limits in force.
-        self._prefilled = True
-        for key, lim in (
-            ("stapm", reading.stapm_limit_w),
-            ("slow", reading.slow_limit_w),
-            ("fast", reading.fast_limit_w),
-            ("apu_slow", reading.apu_slow_limit_w),
-        ):
-            sp = self._apu[key]
-            if lim is not None and not sp.editing:
-                sp.prefill(round(lim))
-            self._apu_row[key].refresh()
-            if lim is not None:
-                self._apu_form.setRowVisible(self._apu_row[key], True)
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
@@ -1159,49 +874,36 @@ class ZenSmuTab(QWidget):
         # A Linux clock limit holds Fmax when the SMU sits at the floor; that limit is the clock in force.
         limit = data.get("fmax_limit")
         fmax = limit if limit is not None else (pbo.fmax_mhz if pbo is not None else None)
+        # With the SMU Fmax unreadable and no Linux clock limit in force, the CPUs run unlimited.
+        fmax_text = "no limit" if data.get("cpu_at_max") else None
+        if fmax is not None:
+            fmax_text = f"{round(fmax)} MHz"
         mode = data.get("os_power_mode")
-        self._workload_panel.set_now(
-            fmax=f"{round(fmax)} MHz" if fmax is not None else None,
-            os_mode=os_power_mode.LABELS.get(mode) if mode else None,
-        )
-        self._pbo_view.setText(_describe_pbo(pbo, data.get("fmax_limit")))
+        self._workload_panel.set_now(fmax=fmax_text, os_mode=os_power_mode.LABELS.get(mode) if mode else None)
+
+        def num(v: float | None, unit: str) -> str | None:
+            return f"{v:g}{unit}" if v is not None else None
+
         if pbo is not None:
-            self._pbo_prefilled = True
-            for key, val in (
-                ("ppt", pbo.ppt_w),
-                ("tdc", pbo.tdc_a),
-                ("edc", pbo.edc_a),
-                ("tctl", pbo.tctl_c),
-                ("scalar", pbo.scalar),
-                ("fmax", pbo.fmax_mhz),
-            ):
-                sp = self._pbo[key]
-                if val is not None and not sp.editing:
-                    sp.prefill(round(val))
-                self._pbo_row[key].refresh(fused=pbo.fused)
-                # Unreadable (None) still shows: "not readable" or the value set here this boot.
-                self._pbo_form.setRowVisible(self._pbo_row[key], True)
-            for row in self._apu_row.values():
-                row.refresh(fused=pbo.fused)
-            limit = data.get("fmax_limit")
-            if limit is not None and not self._pbo["fmax"].editing:
-                # The SMU sits at the floor; the Fmax in force is the Linux limit.
-                self._pbo["fmax"].prefill(limit)
+            self._workload_panel.set_now(
+                ppt=num(pbo.ppt_w, " W"),
+                tdc=num(pbo.tdc_a, " A"),
+                edc=num(pbo.edc_a, " A"),
+                tctl=num(pbo.tctl_c, " C"),
+                scalar=num(pbo.scalar, "x"),
+            )
+            self._workload_panel.refresh_stock(fused=pbo.fused)
+        self._workload_panel.set_pbo_details(_describe_pbo(pbo, data.get("fmax_limit")))
         self._persist_view.setText(_describe_persist(data.get("persist")))
         persist = data.get("persist")
         self._zensmu_on = persist.get("service_enabled") if isinstance(persist, dict) else None
         if isinstance(data.get("boot_profile"), BootProfileStatus):
             self._boot_prof = data["boot_profile"]
         self._show_boot_summary()
-        self._profiles = data.get("profiles") or []
-        current = self._profile_combo.currentData()
-        self._profile_combo.clear()
-        for row in self._profiles:
-            tag = "" if row.get("valid") else " (invalid)"
-            self._profile_combo.addItem(f"{row.get('name', '?')}{tag}", row.get("path"))
-        idx = self._profile_combo.findData(current)
-        if idx >= 0:
-            self._profile_combo.setCurrentIndex(idx)
+        if self._boot_prof.source != self._shown_boot_source:
+            # Mark the profile used at boot in the list.
+            self._shown_boot_source = self._boot_prof.source
+            self._workload_panel.reload(self._workload_panel._current_name())
 
     # --- write flow ------------------------------------------------------------
 
@@ -1229,65 +931,10 @@ class ZenSmuTab(QWidget):
             self._refresh_slow()
         return ok
 
-    def _apply_apu(self) -> None:
-        values: dict = {k: sp.sent() for k, sp in self._apu.items()}
-        mode = self._apu_mode.currentText()
-        values["mode"] = mode if mode in APU_MODES and mode != self._mode_known else None
-        if all(v is None for v in values.values()):
-            self._say("Nothing changed")
-            return
-        if self._run_confirmed("Apply APU power", apu_set_args(values), _RESET_NOTE):
-            for sp in self._apu.values():
-                sp.settle()
-            if values["mode"]:
-                self._mode_known = values["mode"]
-            _remember("apu", {k: v for k, v in values.items() if k not in _POWER_KEYS})
-        limit_hint.refresh_all()  # the write may have taught a new ceiling
-
     def _clock_capper(self) -> FreqCapper:
         if self._capper is None:
             self._capper = FreqCapper()
         return self._capper
-
-    def _apply_pbo(self) -> None:
-        values = {k: sp.sent() for k, sp in self._pbo.items() if sp.isEnabled()}
-        if all(v is None for v in values.values()):
-            self._say("Nothing changed")
-            return
-        fmax = round(values["fmax"]) if values.get("fmax") is not None else None
-        smu_values = dict(values)
-        extra = ""
-        if fmax is not None:
-            smu, limit = fmax_floor.split(fmax, fmax_floor.floor_mhz())
-            smu_values["fmax"] = smu
-            if limit is not None:
-                extra = (
-                    f"Fmax {fmax} MHz is below the firmware floor of {smu} MHz. Fmax is set to {smu} MHz and "
-                    f"every CPU gets a Linux clock limit of {limit} MHz (scaling_max_freq), undone when Fmax "
-                    "is raised to the floor or above, on reset, and after a reboot."
-                )
-        args = pbo_set_args(smu_values)
-
-        def write() -> bool:
-            ok = self._run_confirmed("Apply PBO", args, extra)
-            if ok:
-                for sp in self._pbo.values():
-                    sp.settle()
-                _remember("pbo", values)
-                if fmax is not None:
-                    self._finish_fmax(fmax, smu_values["fmax"])
-            return ok
-
-        self._guarded(write, new_fmax=values.get("fmax"))
-
-    def _finish_fmax(self, requested: int, smu: int) -> None:
-        """After the SMU write: learn the floor, set or lift the Linux limit."""
-        back = fmax_floor.read_fmax(self._zen)
-        fmax_floor.learn(smu, back)
-        res = fmax_floor.finish(self._zen, requested, smu, back, self._clock_capper())
-        self._say(res.message)
-        limit_hint.refresh_all()  # the read-back may have taught the floor
-        self._refresh_slow()
 
     def _lift_fmax_limit(self, reset: bool) -> None:
         """A reset lifts the Linux clock limit; a rollback or profile apply
@@ -1297,10 +944,6 @@ class ZenSmuTab(QWidget):
         if not ok:
             self._say("The Linux clock limit could not be lifted; it is retried at the next start")
         self._refresh_slow()
-
-    def _reset_pbo(self) -> None:
-        if self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits."):
-            self._lift_fmax_limit(reset=True)
 
     def _apply_shaper_all(self) -> None:
         v = self._sh_all.sent()
@@ -1322,107 +965,20 @@ class ZenSmuTab(QWidget):
 
     # --- profiles --------------------------------------------------------------
 
-    def _selected_profile(self) -> Path | None:
-        path = self._profile_combo.currentData()
-        if not path:
-            self._say("No profile selected")
-            return None
-        return Path(path)
-
     def _validate_profile(self) -> bool:
-        path = self._selected_profile()
+        path = self._workload_panel.selected_path()
         if path is None:
             return False
         ok, msg = self._zen.profile_check("validate", path, self._extreme.isChecked())
+        if not ok and "target" in msg:
+            msg += " (Save the profile while ZenSMU runs to add this CPU's target.)"
         self._say(msg)
         return ok
-
-    def _diff_profile(self) -> None:
-        path = self._selected_profile()
-        if path is not None:
-            self._say(self._zen.profile_check("diff", path, self._extreme.isChecked())[1])
-
-    def _apply_profile(self) -> None:
-        if not access_dialog.ensure_access(self, "apply a profile"):
-            return
-        path = self._selected_profile()
-        if path is None or not self._validate_profile():
-            return
-        extras, err = zenwatt_profile.load_sidecar(path)
-        if err:
-            self._say(f"Not applied: {err}")
-            return
-        args = ["profile", "apply", str(path)]
-        extra = f"Applies {path.name} to the hardware."
-        new_fmax = profile_fmax(path)
-        new_igpu = None
-        if extras is not None:
-            extra += f"\n\nThen, from its ZenWatt settings: {_extras_text(extras)}."
-            if extras.cpu_clock_limit_mhz is not None:
-                new_fmax = extras.cpu_clock_limit_mhz
-            new_igpu = extras.igpu_max_mhz
-
-        def write() -> bool:
-            res = zenwatt_profile.apply_now(
-                path,
-                lambda: self._run_confirmed("Apply profile", args, extra),
-                self._zen,
-                self._clock_capper(),
-                self._igpu_clock,
-            )
-            if res.applied:
-                if res.failed:
-                    res.notes.append("Undo > Rollback restores the ZenSMU state from before.")
-                self._say(res.message())
-            elif res.failed and res.failed[0] != "ZenSMU profile":
-                self._say(res.message())
-            limit_hint.refresh_all()
-            self._igpu_clk_ready = False
-            self._show_igpu_clock(self._igpu_clock.read())
-            self._refresh_slow()
-            return res.ok
-
-        self._guarded(write, new_fmax=new_fmax, new_igpu=new_igpu)
-
-    def _save_profile(self, per_core: dict[int, int] | None) -> None:
-        name = self._profile_name.text().strip() or "corecycler"
-        reading = self._zen.telemetry()
-        extras = zenwatt_profile.capture_extras(self._clock_capper(), self._igpu_clock)
-        ok, msg, path = self._zen.save_profile(
-            self._profile_dir,
-            name,
-            per_core,
-            fast_w=reading.fast_limit_w if reading is not None else None,
-            cores=self._zen.info().physical_cores,
-            sidecar=zenwatt_profile.sidecar_text(extras),
-        )
-        self._say(msg)
-        if ok and path is not None:
-            valid, vmsg = self._zen.profile_check("validate", path, True)
-            if not valid:
-                self._say(f"{msg}; validation failed: {vmsg}")
-            self._refresh_slow()
-
-    def _save_current(self) -> None:
-        offsets = self._shadow() if self._shadow else {}
-        if offsets:
-            pbo = self._zen.pbo_get()
-            fmax = f"{pbo.fmax_mhz:g} MHz" if pbo is not None and pbo.fmax_mhz is not None else "unknown"
-            values = ", ".join(f"core {c}: {v}" for c, v in sorted(offsets.items()))
-            text = (
-                f"The new profile will also contain the CO values set this session:\n\nCO {values}\n"
-                f"Fmax {fmax} (the live value now)\n\n"
-                "These CO values are only proven at the Fmax you tuned at. If that was different, "
-                "set Fmax first and save again.\n\nSave the profile?"
-            )
-            if QMessageBox.question(self, "Save profile", text) != QMessageBox.StandardButton.Yes:
-                return
-        self._save_profile(offsets or None)
 
     # --- boot profile ----------------------------------------------------------
 
     def _use_at_boot(self) -> None:
-        path = self._selected_profile()
+        path = self._workload_panel.selected_path()
         if path is None or not self._validate_profile():
             return
         extras, err = zenwatt_profile.load_sidecar(path)
@@ -1439,14 +995,15 @@ class ZenSmuTab(QWidget):
         if extras is None:
             text += (
                 "Warning: this profile has no ZenWatt settings file, so it sets no CPU clock limit and "
-                "turns the iGPU startup cap off.\n\n"
+                "leaves the iGPU startup cap as it is.\n\n"
             )
         else:
             text += f"From its ZenWatt settings: {_extras_text(extras)}, kept at boot and after sleep.\n\n"
         if self._boot_prof.name and self._boot_prof.name != path.stem:
             text += f"Replaces the boot profile {self._boot_prof.name}.\n\n"
+        igpu_conf = " /etc/corecycler/igpu-clock.conf," if extras is not None and extras.igpu_set else ""
         text += (
-            "Writes /etc/zensmu/active.toml, /etc/corecycler/boot-profile.conf, /etc/corecycler/igpu-clock.conf "
+            f"Writes /etc/zensmu/active.toml, /etc/corecycler/boot-profile.conf,{igpu_conf} "
             "and ZenWatt systemd services.\n\n" + _BOOT_NOTE + "\n\nPlanned operations:\n" + plan
         )
         new_fmax = profile_fmax(path)
@@ -1500,103 +1057,8 @@ class ZenSmuTab(QWidget):
         self._boot = self._igpu_boot.status()
         self._refresh_slow()
 
-    # --- profile files -----------------------------------------------------------
-
     def _boot_source(self) -> str | None:
         return self._boot_prof.source
-
-    def _profile_menu(self, pos) -> None:
-        from PySide6.QtWidgets import QMenu
-
-        menu = QMenu(self)
-        for label, slot in (
-            ("Apply", self._apply_profile),
-            ("Use at boot", self._use_at_boot),
-            ("Rename", self._rename_profile),
-            ("Duplicate", self._duplicate_profile),
-            ("Delete", self._delete_profile),
-            ("Export", self._export_profile),
-            ("Open folder", self._open_profile_dir),
-        ):
-            menu.addAction(label, slot)
-        menu.exec(self._profile_combo.mapToGlobal(pos))
-
-    def _rename_profile(self) -> None:
-        path = self._selected_profile()
-        if path is None:
-            return
-        from PySide6.QtWidgets import QInputDialog
-
-        name, ok = QInputDialog.getText(self, "Rename profile", "New name:", text=path.stem)
-        if not ok:
-            return
-        done, msg, _new = zenwatt_profile.rename(path, name, self._boot_source())
-        self._say(msg)
-        if done:
-            self._refresh_slow()
-
-    def _duplicate_profile(self) -> None:
-        path = self._selected_profile()
-        if path is None:
-            return
-        done, msg, _new = zenwatt_profile.duplicate(path)
-        self._say(msg)
-        if done:
-            self._refresh_slow()
-
-    def _delete_profile(self) -> None:
-        path = self._selected_profile()
-        if path is None:
-            return
-        if zenwatt_profile.same_file(self._boot_source(), path):
-            self._say(f"{path.stem} is used at boot; set another boot profile first, then delete it")
-            return
-        names = ", ".join(p.name for p in zenwatt_profile.files(path))
-        text = f"Move the profile {path.stem} to the Trash?\n\nFiles: {names}\n\nYou can restore them from the Trash."
-        if QMessageBox.question(self, "Delete profile", text) != QMessageBox.StandardButton.Yes:
-            return
-        done, msg = zenwatt_profile.trash(path, self._boot_source())
-        self._say(msg)
-        if done:
-            self._refresh_slow()
-
-    def _export_profile(self) -> None:
-        path = self._selected_profile()
-        if path is None:
-            return
-        from PySide6.QtWidgets import QFileDialog
-
-        suggested = str(user_home() / zenwatt_profile.bundle_name(path))
-        # The dialog asks before replacing an existing file.
-        dest, _ = QFileDialog.getSaveFileName(
-            self, "Export profile", suggested, "ZenWatt profile (*.zenwatt-profile.zip)"
-        )
-        if not dest:
-            return
-        self._say(zenwatt_profile.export_bundle(path, Path(dest), overwrite=True)[1])
-
-    def _import_profile(self) -> None:
-        from PySide6.QtWidgets import QFileDialog
-
-        src, _ = QFileDialog.getOpenFileName(
-            self,
-            "Import profile",
-            str(user_home()),
-            "ZenWatt or ZenSMU profile (*.zenwatt-profile.zip *.zip *.toml)",
-        )
-        if not src:
-            return
-        ok, msg, _dest = zenwatt_profile.import_profile(
-            Path(src), self._profile_dir, self._zen, self._extreme.isChecked()
-        )
-        self._say(msg)
-        if ok:
-            self._refresh_slow()
-
-    def _open_profile_dir(self) -> None:
-        with contextlib.suppress(OSError):
-            mkdir_for_user(self._profile_dir)
-        self._say(zenwatt_profile.open_folder(self._profile_dir)[1])
 
     # --- persistence and undo --------------------------------------------------
 
