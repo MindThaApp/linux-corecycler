@@ -146,7 +146,6 @@ class SMUTab(QWidget):
             "Only for CPUs whose CO read returns garbage (e.g. Strix Halo). Values shown\n"
             "are the last ones this app wrote this boot — assumed, not verified."
         )
-        self._trust_cb.toggled.connect(self._on_trust_toggled)
         self._trust_tip = self._trust_cb.toolTip()
         self._show_forced_trust()
         trust_layout.addWidget(self._trust_cb)
@@ -159,6 +158,7 @@ class SMUTab(QWidget):
         self._reapply_spin.setToolTip("In trust mode, re-send the written CO values every N minutes (Off = never)")
         self._reapply_spin.valueChanged.connect(self._on_reapply_changed)
         trust_layout.addWidget(self._reapply_spin)
+        self._trust_cb.toggled.connect(self._on_trust_toggled)
         trust_layout.addStretch()
 
         co_layout.addLayout(trust_layout)
