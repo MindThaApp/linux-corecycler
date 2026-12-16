@@ -562,6 +562,22 @@ def migrate(
                 lock.close()
 
 
+def migration_notice(legacy_base: Path | None = None) -> str | None:
+    """What the one-time copy could not copy (from its marker), so the
+    profiles panel can say it even when the copy ran from somewhere else."""
+    legacy = legacy_base or profiles_dir()
+    try:
+        info = json.loads(_read_text(legacy / MARKER_NAME))
+    except (OSError, ValueError):
+        return None
+    skipped = info.get("skipped") if isinstance(info, dict) else None
+    if not skipped or not isinstance(skipped, dict | list):
+        return None
+    items = skipped.items() if isinstance(skipped, dict) else ((n, "") for n in skipped)
+    bad = "; ".join(f"{n}: {why}" if why else str(n) for n, why in items)
+    return f"Old profiles not copied (left in {info.get('from') or 'workloads.json'}): {bad}"
+
+
 def _cut_off_copy(
     orphans: list[Path], prof: wl.WorkloadProfile, results: list[TuningResult], target: dict | None, src: str
 ) -> Path | None:
@@ -675,7 +691,7 @@ def _migrate(
     try:
         mkdir_for_user(legacy)
         with contextlib.suppress(FileExistsError):
-            info = {"from": source, "to": str(directory), "names": done, "skipped": sorted(skipped)}
+            info = {"from": source, "to": str(directory), "names": done, "skipped": dict(sorted(skipped.items()))}
             _create_exclusive(marker, json.dumps(info, indent=2))
     except OSError as e:
         log.warning("profile copy marker not written: %s", e)

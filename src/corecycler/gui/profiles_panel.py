@@ -243,6 +243,7 @@ class ProfilesPanel(QGroupBox):
         self._poll_busy = False
         self._switcher: AutoSwitcher | None = None
         self._call.connect(lambda fn: fn())
+        self._notice_shown = False  # the "not copied" notice is shown once per opening
         self._dirty: set[str] = set()  # profile fields the user edited since the profile was loaded
         self._loading = False
         self._build()
@@ -559,6 +560,8 @@ class ProfilesPanel(QGroupBox):
             rows = self._rows() if self._rows else None
             results = res.list_results(base=self._base, rows=rows)
             note = store.migrate(self._dir, self._base, results)
+            if note is None and not self._notice_shown:
+                note = store.migration_notice(self._base)
             entries = store.list_entries(self._dir)
             st = self._igpu.read()
             try:
@@ -579,6 +582,7 @@ class ProfilesPanel(QGroupBox):
             self._results, self._entries, self._card_max, boot, note, cores = out
             if boot is not None:  # an unreadable status keeps the last one known
                 limit_hint.set_igpu_boot(boot)
+            self._notice_shown = True
             if note:
                 self._say(note)
             self.set_now(cores=cores)

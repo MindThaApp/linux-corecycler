@@ -495,3 +495,29 @@ def test_an_edited_fmax_brings_its_clock_limit_along(panel, tmp_path, monkeypatc
     _select(panel, "Quiet")
     panel._fmax.setValue(3300)
     assert panel._from_editor().clock_limit_mhz == 3300
+
+
+def test_a_not_copied_notice_from_an_earlier_copy_is_shown_when_the_panel_opens(tmp_path):
+    import json
+
+    from corecycler.profiles import workload as wl
+
+    (tmp_path / wl.WORKLOADS_NAME).write_text(
+        json.dumps({"seeded": True, "profiles": [{"name": "Good"}, {"name": "Bad", "fmax_mhz": "fast"}]})
+    )
+    assert "Bad" in store.migrate(tmp_path / "profiles", tmp_path, [])  # e.g. run from another tab; message lost
+    assert store.migrate(tmp_path / "profiles", tmp_path, []) is None
+    assert "Bad" in store.migration_notice(tmp_path)
+    p = ProfilesPanel(
+        _zen(),
+        _igpu(),
+        base=tmp_path,
+        snapshot_rows=lambda: [ROW],
+        is_tuning=lambda: False,
+        async_io=False,
+        directory=tmp_path / "profiles",
+    )
+    assert "Bad" in p._status.text() and "not copied" in p._status.text().lower()
+    p._status.setText("")
+    p.reload()
+    assert "Bad" not in p._status.text()  # shown once per opening
