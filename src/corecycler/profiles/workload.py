@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import atomic_write
-from corecycler.power import cpu_online, fmax_floor
+from corecycler.power import cpu_online, fmax_floor, os_power_mode
 from corecycler.power.zensmu import (
     APU_MODES,
     CO_RESET,
@@ -56,6 +56,7 @@ class WorkloadProfile:
     mode: str | None = None
     flat_power: bool = False
     cores: str = "all"  # one of cpu_online.MODES
+    os_power_mode: str | None = None  # power-profiles-daemon mode; None = leave as is
 
     def limits(self) -> tuple[int, int, int]:
         """(stapm, slow, fast); a flat profile uses the STAPM value for all three."""
@@ -106,6 +107,9 @@ def _clean_profile(raw: object) -> WorkloadProfile | None:
     if prof.cores not in cpu_online.MODES:
         log.warning("profile %r has unknown cores %r; using all", prof.name, prof.cores)
         prof.cores = "all"
+    if prof.os_power_mode not in (None, *os_power_mode.MODES):
+        log.warning("profile %r has unknown OS power mode %r; ignoring", prof.name, prof.os_power_mode)
+        prof.os_power_mode = None
     return prof
 
 
@@ -273,6 +277,7 @@ class Step:
     argv: tuple[str, ...] | None = None  # a zensmu write
     igpu: tuple | None = None  # ("set_max", mhz) | ("reset",)
     cores: str | None = None  # a cpu_online mode
+    os_mode: str | None = None  # a power-profiles-daemon mode
     fmax: int | None = None  # the requested Fmax (written through fmax_floor)
 
 
@@ -357,6 +362,9 @@ def plan_apply(
     cbase = cpu_base or cpu_online.SYS_CPU
     if profile.cores != "all" or not cpu_online.current_state(cbase).all_online:
         steps.append(Step(cpu_online.describe(profile.cores, cbase), cores=profile.cores))
+    if profile.os_power_mode is not None:
+        label = f"Set OS power mode to {os_power_mode.LABELS[profile.os_power_mode]}"
+        steps.append(Step(label, os_mode=profile.os_power_mode))
     return Plan(tuple(steps), None, proof)
 
 
@@ -423,6 +431,14 @@ def apply(
                 report.message = f"Preview failed ({s.label}): {text}; nothing was changed"
                 return report
     for s in plan.steps:
+        if s.os_mode is not None:  # last step; no firmware rollback for a failed OS mode
+            ok, text = os_power_mode.set_mode(s.os_mode)
+            if not ok:
+                report.ok = False
+                report.message = f"{s.label} failed: {text}"
+                return report
+            report.done.append(s.label)
+            continue
         if s.cores is not None:
             cr = cpu_online.apply_mode(s.cores, cpu_base or cpu_online.SYS_CPU)
             if not cr.ok:
