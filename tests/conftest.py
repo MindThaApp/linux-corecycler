@@ -832,6 +832,14 @@ def no_real_igpu_startup_cap(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_boot_profile(tmp_path, monkeypatch):
+    """The boot profile record and units resolve under a per-test root, never /etc."""
+    from corecycler.power import boot_profile
+
+    monkeypatch.setattr(boot_profile, "ROOT", tmp_path / "boot-root")
+
+
+@pytest.fixture(autouse=True)
 def isolated_zensmu_remembered(tmp_path, monkeypatch):
     """Values the ZenSMU tab remembers for this boot go to a per-test file."""
     from corecycler.gui import zensmu_tab

@@ -8,6 +8,7 @@ overwritten or removed. systemctl runs with a list argv and a timeout, and
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -52,3 +53,26 @@ class SystemdManaged:
         if r.returncode != 0:
             return False, (getattr(r, "stderr", "") or "").strip() or f"exit {r.returncode}"
         return True, ""
+
+    def _write_file(self, path: Path, text: str, mode: int) -> None:
+        """Write one managed file via a temp file and rename (logs only in dry run)."""
+        if self._dry:
+            log.info("dry-run: write %s", path)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp")
+        try:
+            with open(tmp, "w") as f:
+                f.write(text)
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _remove_ours(self, path: Path) -> None:
+        """Remove ``path`` only when it carries the marker line."""
+        if self._ours(path):
+            if self._dry:
+                log.info("dry-run: remove %s", path)
+            else:
+                path.unlink(missing_ok=True)

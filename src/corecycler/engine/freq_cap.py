@@ -439,6 +439,13 @@ class FreqCapper:
             return self.restore()
 
 
+def recorded_earlier_boot(capper: FreqCapper) -> bool:
+    """True when caps are recorded from an earlier boot (none of them is live)."""
+    with capper._locked():
+        rec = capper._load()
+    return bool(rec.originals) and rec.boot_id != _boot_id()
+
+
 def _ceiling_still_valid(ceiling_khz: int) -> bool:
     from corecycler.power import fmax_floor
 

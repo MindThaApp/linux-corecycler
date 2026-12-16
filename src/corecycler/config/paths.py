@@ -136,3 +136,15 @@ def fix_sudo_ownership(*paths: Path) -> None:
         with contextlib.suppress(OSError):
             if p.exists():
                 os.chown(p, int(uid), int(gid))
+
+
+def mkdir_for_user(path: Path) -> None:
+    """``mkdir -p`` that hands every folder it creates (and only those) back
+    to the invoking user under sudo. Raises OSError like ``Path.mkdir``."""
+    created = []
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        created.append(p)
+        p = p.parent
+    Path(path).mkdir(parents=True, exist_ok=True)
+    fix_sudo_ownership(*reversed(created))

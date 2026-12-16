@@ -41,6 +41,8 @@ SHAPER_BANDS = ("low", "med", "high")
 DEFAULT_CO_BOUNDS = (-50, 50)
 # The profile zensmu applies at boot once persistence is enabled.
 ACTIVE_PROFILE = Path("/etc/zensmu/active.toml")
+# ZenWatt's settings file beside a profile TOML (corecycler.power.zenwatt_profile).
+SIDECAR_SUFFIX = ".zenwatt.json"
 
 
 @dataclass(frozen=True)
@@ -237,16 +239,25 @@ class ZenSmu:
     # --- profiles -------------------------------------------------------
 
     def save_profile(
-        self, directory: Path, name: str, per_core: dict[int, int] | None = None
+        self,
+        directory: Path,
+        name: str,
+        per_core: dict[int, int] | None = None,
+        *,
+        fast_w: float | None = None,
+        cores: int = 0,
+        sidecar: str | None = None,
     ) -> tuple[bool, str, Path | None]:
-        """Capture live state, optionally merge per-core CO, write a new profile.
+        """Capture live state, merge what zensmu cannot read back, write a new profile.
 
-        The capture goes to a private temp dir; the final file gets a unique
-        name in ``directory`` so an existing profile is never overwritten.
+        ``per_core`` CO offsets set by the app go in as ``all`` when one value
+        covers all ``cores``, else as ``per_core``; ``fast_w`` fills a missing
+        ``[apu] fast_w``; ``sidecar`` is written beside the TOML as
+        ``<name>.zenwatt.json``. The capture goes to a private temp dir; both
+        final files get a unique name in ``directory`` and are created
+        exclusively, so an existing profile is never overwritten.
         """
         import tempfile
-
-        from corecycler.config.paths import atomic_write
 
         if self.dry_run:
             log.info("dry run: profile save %s/%s", directory, name)
@@ -260,13 +271,21 @@ class ZenSmu:
                 data = tomllib.loads(tmp_file.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 return False, f"could not read captured profile: {exc}", None
-        if per_core:
-            co = data.setdefault("curve_optimizer", {})
-            co["per_core"] = {str(k): int(v) for k, v in sorted(per_core.items())}
+        merge_live(data, per_core, fast_w, cores)
+        from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user
+
         try:
-            directory.mkdir(parents=True, exist_ok=True)
+            mkdir_for_user(directory)
             dest = unique_path(directory, name)
-            atomic_write(dest, dump_toml(data))
+            if sidecar is not None:
+                # Sidecar first: a TOML never shows up without its settings.
+                side = dest.with_name(dest.stem + SIDECAR_SUFFIX)
+                with open(side, "x", encoding="utf-8") as f:
+                    f.write(sidecar)
+                fix_sudo_ownership(side)  # only the file just created
+            with open(dest, "x", encoding="utf-8") as f:
+                f.write(dump_toml(data))
+            fix_sudo_ownership(dest)
         except OSError as exc:
             return False, f"could not write profile: {exc}", None
         return True, f"Saved {dest}", dest
@@ -459,14 +478,34 @@ def profile_fmax(path: Path) -> float | None:
 
 
 def unique_path(directory: Path, name: str) -> Path:
-    """``name.toml``, or ``name (2).toml`` ... when it already exists."""
+    """``name.toml``, or ``name (2).toml`` ... when it or its sidecar exists."""
     stem = Path(name).stem or "profile"
-    cand = directory / f"{stem}.toml"
-    n = 2
-    while cand.exists():
-        cand = directory / f"{stem} ({n}).toml"
+    n = 1
+    while True:
+        cand_stem = stem if n == 1 else f"{stem} ({n})"
+        cand = directory / f"{cand_stem}.toml"
+        if not (cand.exists() or (directory / f"{cand_stem}{SIDECAR_SUFFIX}").exists()):
+            return cand
         n += 1
-    return cand
+
+
+def merge_live(data: dict, per_core: dict[int, int] | None, fast_w: float | None, cores: int = 0) -> None:
+    """Add to a captured profile what zensmu could not read back itself."""
+    if per_core:
+        co = data.setdefault("curve_optimizer", {})
+        values = set(per_core.values())
+        if cores > 0 and len(values) == 1 and set(per_core) >= set(range(cores)):
+            co["all"] = int(values.pop())
+            co.pop("per_core", None)
+        else:
+            co["per_core"] = {str(k): int(v) for k, v in sorted(per_core.items())}
+    apu = data.get("apu")
+    pbo = data.get("pbo") if isinstance(data.get("pbo"), dict) else {}
+    # On an APU, PPT is the Fast limit (one SMU command) and zensmu requires
+    # pbo.ppt_w and apu.fast_w to agree, so PPT wins over the telemetry value.
+    fast = pbo.get("ppt_w", fast_w)
+    if fast is not None and isinstance(apu, dict) and "fast_w" not in apu:
+        apu["fast_w"] = round(fast)
 
 
 def _toml_val(v: object) -> str:
