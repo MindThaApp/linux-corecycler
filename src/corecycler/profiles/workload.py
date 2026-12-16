@@ -448,7 +448,7 @@ def apply(
             report.ok = False
             report.rolled_back = rb_ok and ig_ok
             report.message = f"{s.label} failed: {text}. " + (
-                "Rolled back." if report.rolled_back else "Rollback was incomplete; check the ZenSMU tab."
+                "Rolled back." if report.rolled_back else "Rollback was incomplete; check the Power & Clocks tab."
             )
             return report
         report.done.append(s.label)

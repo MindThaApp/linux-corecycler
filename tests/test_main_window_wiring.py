@@ -649,3 +649,39 @@ def test_start_stop_live_in_the_stress_test_tab(window):
     assert window._start_btn is tab.start_btn and window._stop_btn is tab.stop_btn
     assert tab.isAncestorOf(window._start_btn)
     assert window._panic_btn.sizeHint().height() < 40
+
+
+class TestTabOrderAndSafetyButtons:
+    def test_monitor_is_first_and_power_tab_is_named(self, window):
+        assert window._tabs.tabText(0) == "Monitor"
+        assert window._tabs.currentWidget() is window._hw_monitor_tab
+        assert window._tabs.tabText(window._tabs.indexOf(window._zensmu_tab)) == "Power & Clocks"
+        assert window._tabs.tabBar().isMovable()
+
+    def test_saved_order_is_applied(self, monkeypatch, tmp_path, db):
+        settings = _settings(tmp_path, tab_order=["power", "history", "bogus"])
+        win = _build(monkeypatch, tmp_path, db=db, settings=settings)
+        assert win._tabs.widget(0) is win._zensmu_tab
+        assert win._tabs.widget(1) is win._history_tab
+        win._history_db = None
+
+    def test_dragging_a_tab_saves_the_order(self, window, monkeypatch):
+        saved = []
+        monkeypatch.setattr(mw, "load_settings", lambda: AppSettings())
+        monkeypatch.setattr(mw, "save_settings", lambda s: saved.append(list(s.tab_order)))
+        window._tabs.tabBar().moveTab(window._tabs.indexOf(window._memory_tab), 0)
+        assert saved and saved[-1][0] == "memory"
+        assert len(saved[-1]) == window._tabs.count()
+
+    def test_panic_only_while_a_test_runs(self, window, monkeypatch):
+        window._update_safety_buttons()
+        assert window._panic_btn.isHidden()
+        monkeypatch.setattr(window, "_tuning_active", lambda: True)
+        window._update_safety_buttons()
+        assert not window._panic_btn.isHidden()
+
+    def test_restore_good_only_on_testing_tabs(self, window):
+        window._tabs.setCurrentWidget(window._hw_monitor_tab)
+        assert window._restore_good_btn.isHidden()
+        window._tabs.setCurrentWidget(window._tuner_tab)
+        assert not window._restore_good_btn.isHidden()

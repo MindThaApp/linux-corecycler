@@ -266,8 +266,13 @@ class MainWindow(QMainWindow):
         self._zensmu_tab = ZenSmuTab(
             shadow_provider=shadow, is_tuning=self._tuning_active, clock_guard=self._clock_guard
         )
-        self._tabs.addTab(self._zensmu_tab, "ZenSMU")
+        self._tabs.addTab(self._zensmu_tab, "Power & Clocks")
+        self._tabs.setTabToolTip(
+            self._tabs.indexOf(self._zensmu_tab),
+            "Power limits, PBO, boost clock, iGPU clock and boot profiles (via ZenSMU)",
+        )
 
+        self._arrange_tabs()
         self._tabs.currentChanged.connect(self._on_tab_changed)
         main_layout.addWidget(self._tabs, stretch=2)
 
@@ -299,6 +304,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self._panic_btn)
 
         self._tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        self._update_safety_buttons()
 
     def _panic(self) -> None:
         """Emergency: no confirmation. Stops tuning, then every undervolt and
@@ -775,6 +781,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_memory_stress_started(self) -> None:
         """Set all cores to memory stress state; lock the other test starters."""
+        self._mem_stress_running = True
         self._start_btn.setEnabled(False)
         self._tuner_tab.set_test_running(True)
         for core_id in self._core_grid._cells:
@@ -784,6 +791,7 @@ class MainWindow(QMainWindow):
     @Slot(bool)
     def _on_memory_stress_done(self, passed: bool) -> None:
         """Reset cores to pending; release the other test starters."""
+        self._mem_stress_running = False
         self._start_btn.setEnabled(
             (self._worker is None or not self._worker.isRunning()) and not self._tuner_tab.is_running
         )
@@ -804,6 +812,55 @@ class MainWindow(QMainWindow):
         self._tuner_tab.resume_from_history(session_id)
 
     @Slot(int)
+    def _tab_keys(self) -> dict[str, QWidget]:
+        return {
+            "monitor": self._hw_monitor_tab,
+            "stress": self._config_tab,
+            "results": self._results_tab,
+            "co": self._smu_tab,
+            "tuner": self._tuner_tab,
+            "igpu": self._igpu_tab,
+            "history": self._history_tab,
+            "memory": self._memory_tab,
+            "power": self._zensmu_tab,
+        }
+
+    def _arrange_tabs(self) -> None:
+        """Monitor first by default, then the user's dragged order; tabs can be dragged."""
+        keys = self._tab_keys()
+        order = [k for k in (self._settings.tab_order or ["monitor"]) if k in keys]
+        bar = self._tabs.tabBar()
+        for pos, key in enumerate(dict.fromkeys(order)):
+            bar.moveTab(self._tabs.indexOf(keys[key]), pos)
+        self._tabs.setCurrentIndex(0)
+        bar.setMovable(True)
+        bar.tabMoved.connect(self._on_tab_moved)
+        self._tabs.currentChanged.connect(lambda _i: self._update_safety_buttons())
+        self._safety_timer = QTimer(self)
+        self._safety_timer.timeout.connect(self._update_safety_buttons)
+        self._safety_timer.start(1000)
+        self._mem_stress_running = False
+
+    def _any_test_running(self) -> bool:
+        stress = self._worker is not None and self._worker.isRunning()
+        return stress or self._mem_stress_running or self._tuning_active()
+
+    def _update_safety_buttons(self) -> None:
+        """Panic only while a test runs (any tab); Restore good only on the testing tabs."""
+        testing_tabs = (self._config_tab, self._smu_tab, self._tuner_tab, self._igpu_tab, self._memory_tab)
+        self._panic_btn.setVisible(self._any_test_running())
+        self._restore_good_btn.setVisible(self._tabs.currentWidget() in testing_tabs)
+
+    def _on_tab_moved(self, _from: int, _to: int) -> None:
+        by_widget = {w: k for k, w in self._tab_keys().items()}
+        order = [
+            by_widget[self._tabs.widget(i)] for i in range(self._tabs.count()) if self._tabs.widget(i) in by_widget
+        ]
+        self._settings.tab_order = order
+        current = load_settings()
+        current.tab_order = order
+        save_settings(current)
+
     def _on_tab_changed(self, index: int) -> None:
         """Refresh data when switching tabs."""
         widget = self._tabs.widget(index)

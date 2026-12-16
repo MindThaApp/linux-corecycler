@@ -93,6 +93,8 @@ class AppSettings:
     tuner_stop_temp_c: int = 95
     # Left core list: show only the core being tested (all cores when idle)
     core_panel_tested_only: bool = False
+    # Main tab order as tab keys (dragged by the user; empty = default order)
+    tab_order: list[str] = field(default_factory=list)
 
     @property
     def active_profile(self) -> TestProfile:
