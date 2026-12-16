@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import copy
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -641,10 +643,8 @@ class WidgetEditor(QDialog):
 
     def _drop_image(self) -> None:
         self.art.style["image"] = ""
-        try:
+        with contextlib.suppress(OSError):
             (config_dir() / BACKGROUND_FILE).unlink()
-        except OSError:
-            pass
         self._load_widget()
         self._apply()
 

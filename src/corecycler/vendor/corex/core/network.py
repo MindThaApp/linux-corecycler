@@ -7,6 +7,8 @@ bridges, veth, VPN tunnels) so traffic is not counted twice.
 
 from __future__ import annotations
 
+import contextlib
+
 import os
 import shutil
 import socket
@@ -84,10 +86,8 @@ class NetworkSource:
             name, _, rest = line.partition(":")
             f = rest.split()
             if len(f) >= 2:
-                try:
+                with contextlib.suppress(ValueError):
                     out[name.strip()] = max(0.0, min(100.0, float(f[1].rstrip(".")) / 70.0 * 100.0))
-                except ValueError:
-                    pass
         return out
 
     def sample(self, now: float, pool) -> list[Device]:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import re
 
 from corecycler.vendor.corex.core.hwmon import HwmonPool
@@ -32,10 +34,8 @@ def _parse_cpuinfo(text: str) -> tuple[str, dict[int, float]]:
         elif key == "model name" and model == "CPU":
             model = value
         elif key == "cpu MHz" and current is not None:
-            try:
+            with contextlib.suppress(ValueError):
                 mhz[current] = float(value)
-            except ValueError:
-                pass
     return clean_cpu_name(model), mhz
 
 

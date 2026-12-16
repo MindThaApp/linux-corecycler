@@ -6,6 +6,8 @@ the time between two calls.
 
 from __future__ import annotations
 
+import logging
+
 import fnmatch
 import os
 import time
@@ -19,6 +21,8 @@ from corecycler.vendor.corex.core.model import Device, DeviceKind, Group, Kind, 
 from corecycler.vendor.corex.core.network import NetworkSource
 from corecycler.vendor.corex.core.storage import StorageSource
 from corecycler.vendor.corex.core.sysfs import Roots, read_text
+
+log = logging.getLogger(__name__)
 
 RAM_TEMP_DRIVERS = ("jc42", "spd5118")
 
@@ -68,7 +72,7 @@ class Engine:
             try:
                 devices += extra.sample(now, pool)
             except Exception:               # one broken extra source must not hide the real sensors
-                pass
+                log.exception("extra sensor source %r failed", extra)
 
         devices = [self._finish(d) for d in devices]
         status = {"hwmon": bool(chips)}

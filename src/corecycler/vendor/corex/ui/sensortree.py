@@ -26,7 +26,7 @@ class SensorTree(QTreeWidget):
     chart_toggled = Signal(str, bool)
     hide_toggled = Signal(str, bool)      # reading id, hidden
     collapsed_changed = Signal(str, bool)  # device / group key, collapsed
-    widths_changed = Signal(list)         # widths of Value, Min, Max
+    widths_changed = Signal(object)         # widths of Value, Min, Max
     history_requested = Signal(str)
     alert_requested = Signal(str)
     overview_toggled = Signal(str, bool)  # reading id, on the Overview

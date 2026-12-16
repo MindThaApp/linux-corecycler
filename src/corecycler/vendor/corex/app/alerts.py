@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+
 import os
 import time
 
 from corecycler.vendor.corex.core.model import Kind, Snapshot
 from corecycler.vendor.corex.core.units import format_value
+
+log = logging.getLogger(__name__)
 
 REPEAT_S = 300       # the same alert is told again at most every 5 minutes
 
@@ -73,8 +77,8 @@ def notify(title: str, body: str, tray=None) -> bool:
                 reply = iface.call(*args)
                 if not reply.errorName():
                     return True
-    except Exception:            # no QtDBus in this build: fall back to the tray
-        pass
+    except Exception as e:       # no QtDBus in this build: fall back to the tray
+        log.debug("desktop notification unavailable: %s", e)
     if tray is not None:
         tray.showMessage(title, body)
         return True

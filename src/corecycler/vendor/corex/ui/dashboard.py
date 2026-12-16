@@ -189,7 +189,7 @@ class HybridPage(QSplitter):
 
     device_selected = Signal(str)    # device id or OVERVIEW
     picked = Signal()                # another row of the list: its chart joins the device's
-    split_changed = Signal(list)
+    split_changed = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(Qt.Orientation.Horizontal, parent)
