@@ -39,7 +39,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-HELPER_VERSION = 2
+HELPER_VERSION = 3
 MARKER = "Managed by zenwatt-helper"
 GROUP = "zenwatt"
 
@@ -273,6 +273,7 @@ SLEEP_TARGETS = "suspend.target hibernate.target hybrid-sleep.target suspend-the
 TUNER_NO_RESTART = "3 4 5 6 7 130"  # answers, not failures: never restart on them
 CPU_MHZ_MIN, CPU_MHZ_MAX = 400, 10000
 CORES_MAX = 256
+CORE_MHZ_MIN, CORE_MHZ_MAX = 400, 7000  # per-core clock limits; the same bounds as the app's parser
 IGPU_MHZ_MIN, IGPU_MHZ_MAX = 100, 10000
 MINUTES_MAX = 1440
 USER_UNIT_KINDS = ("tuner", "cpu-clock")
@@ -467,7 +468,7 @@ def core_mhz_field(text: str) -> str:
         core, _, mhz = pair.partition(":")
         if not (_FIELD_INT.fullmatch(core) and int(core) < CORES_MAX) or int(core) in seen:
             raise HelperError(f"invalid per-core clock limits {text[:80]!r}")
-        int_field(mhz, CPU_MHZ_MIN, CPU_MHZ_MAX)
+        int_field(mhz, CORE_MHZ_MIN, CORE_MHZ_MAX)
         seen.add(int(core))
     return text
 

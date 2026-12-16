@@ -84,6 +84,7 @@ class _Record:
     ceiling: int | None = None  # clock ceiling in kHz (Fmax below the floor)
     core_caps: dict[int, int] = field(default_factory=dict)  # per-CPU limit in kHz from a profile
     core_set: dict[int, int] = field(default_factory=dict)  # that set by core number (MHz), offline cores too
+    held_set: dict[int, int] = field(default_factory=dict)  # a set lifted for a tuning run, put back at its end
     boot_id: str = ""
 
     def effective(self, cpu: int) -> int:
@@ -215,6 +216,7 @@ class FreqCapper:
             driver=_int_map(raw.get("driver_set")),
             core_caps=_int_map(raw.get("core_caps_khz")),
             core_set=_int_map(raw.get("core_set_mhz")),
+            held_set=_int_map(raw.get("held_core_set_mhz")),
             boot_id=str(raw.get("boot_id") or ""),
         )
         ceiling = raw.get("ceiling_khz")
@@ -230,7 +232,7 @@ class FreqCapper:
         from corecycler.config.paths import atomic_write
 
         path = self.state_file
-        if not rec.originals and not rec.core_set:
+        if not rec.originals and not rec.core_set and not rec.held_set:
             path.unlink(missing_ok=True)
             return
         data: dict = {"scaling_max_freq": {str(c): v for c, v in sorted(rec.originals.items())}}
@@ -242,6 +244,8 @@ class FreqCapper:
             data["core_caps_khz"] = {str(c): v for c, v in sorted(rec.core_caps.items())}
         if rec.core_set:
             data["core_set_mhz"] = {str(c): v for c, v in sorted(rec.core_set.items())}
+        if rec.held_set:
+            data["held_core_set_mhz"] = {str(c): v for c, v in sorted(rec.held_set.items())}
         if rec.driver:
             data["driver_set"] = {str(c): v for c, v in sorted(rec.driver.items())}
         if rec.boot_id:
@@ -353,12 +357,12 @@ class FreqCapper:
         except OSError:
             return False  # cpu0 and kernels without CPU hotplug have no online file
 
-    def _undo(self, rec: _Record, cpus, *, skip_offline: bool = False) -> list[int]:
+    def _undo(self, rec: _Record, cpus, *, skip_offline: bool = True) -> list[int]:
         """Write each CPU back to its limit without test caps and drop the
         CPUs that are back at their original. Returns the CPUs that failed;
-        they stay recorded so the next restore retries them. With
-        ``skip_offline`` an offline CPU is left recorded (not a failure): it is
-        written when it is back online and a set is applied again."""
+        they stay recorded so the next restore retries them. An offline CPU
+        is left recorded and is not a failure: :meth:`sync_online` writes it
+        once it is back online."""
         failed = []
         for cpu in cpus:
             if skip_offline and self.offline(cpu):
@@ -561,13 +565,39 @@ class FreqCapper:
         with self._locked():
             return dict(self._load().core_set)
 
+    def held_set(self) -> dict[int, int]:
+        """The per-core set lifted for a tuning run (MHz by core), to put back when it ends."""
+        with self._locked():
+            return dict(self._load().held_set)
+
+    def set_held(self, cores: dict[int, int]) -> None:
+        """Record (or, with {}, forget) the set lifted for a run. OSError when it cannot be saved."""
+        with self._locked():
+            rec = self._load()
+            rec.held_set = dict(cores)
+            self._save(rec)
+
+    def sync_online(self) -> list[int]:
+        """Write every recorded CPU that is online back to its recorded limit,
+        or to its original when nothing holds it any more (a CPU that came back
+        online after a cores change). Returns the CPUs that failed."""
+        with self._locked():
+            rec = self._load()
+            failed = self._undo(rec, sorted(rec.originals))
+            try:
+                self._save(rec)
+            except OSError as e:
+                log.error("cannot update clock-cap record %s: %s", self.state_file, e)
+            return failed
+
     def restore_all(self) -> bool:
         """Undo every test cap and the ceiling (panic, reset, stale record)."""
         with self._locked():
             rec = self._load()
-            if rec.ceiling or rec.core_caps or rec.core_set:
+            if rec.ceiling or rec.core_caps or rec.core_set or rec.held_set:
                 rec.core_caps = {}
                 rec.core_set = {}
+                rec.held_set = {}
                 rec.ceiling = None
                 with contextlib.suppress(OSError):
                     self._save(rec)
@@ -587,29 +617,42 @@ def _ceiling_still_valid(ceiling_khz: int) -> bool:
     return fmax_floor.ceiling_still_valid(ceiling_khz)
 
 
-def restore_stale(capper: FreqCapper | None = None, keep_ceiling: Callable[[int], bool] | None = None) -> str | None:
+def restore_stale(
+    capper: FreqCapper | None = None,
+    keep_ceiling: Callable[[int], bool] | None = None,
+    tuning_elsewhere: Callable[[], bool] | None = None,
+) -> str | None:
     """Start-up guard: undo caps an earlier run left live (crash, kill).
 
     Test caps are always undone. A clock ceiling is kept only while it still
     stands for a live Fmax (same boot, and ``keep_ceiling`` agrees); otherwise
     it is lifted too. Per-core limits from this boot stay (they belong to the
-    profile in force, not to a run); from an earlier boot they are lifted.
-    Call once the single-instance lock is held. Returns a line for the log,
-    None when there was nothing to undo.
+    profile in force, not to a run); from an earlier boot they are lifted. A
+    per-core set lifted for a run that died is put back, unless a tuner in
+    another process still runs (``tuning_elsewhere``). Offline CPUs stay
+    recorded and are not a failure. Call once the single-instance lock is
+    held. Returns a line for the log, None when there was nothing to undo.
     """
+    from corecycler.power import core_limits
+
     capper = capper or FreqCapper()
     with capper._locked():
         rec = capper._load()
-    if not rec.originals and not rec.core_set:
+    if not rec.originals and not rec.core_set and not rec.held_set:
         return None
     failed = f"CPU clock limits left capped by an earlier run could not be restored; see {capper.state_file}."
     if rec.boot_id != _boot_id():  # nothing recorded before this boot is live any more
-        if rec.core_caps or rec.core_set:
+        if rec.core_caps or rec.core_set or rec.held_set:
             if capper.restore_all():
                 return "Lifted the per-core CPU clock limits left over from an earlier boot."
             return failed
-    elif not rec.originals:
-        return None  # only this boot's per-core set for offline cores: nothing to undo
+    elif rec.held_set and not (tuning_elsewhere or core_limits.tuner_elsewhere)():
+        # Test caps first, then the set comes back on top of what remains.
+        rest = restore_stale(capper, keep_ceiling, lambda: True) if rec.originals else None
+        ok, msg = core_limits.put_back(capper)
+        return " ".join(x for x in (rest, msg if ok else f"{msg}.") if x) or None
+    if not rec.originals:
+        return None  # only per-core sets by core number: nothing to undo
     lines = []
     if rec.ceiling:
         keep = False

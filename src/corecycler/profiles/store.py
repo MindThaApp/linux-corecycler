@@ -337,6 +337,8 @@ def to_files(
         if changed(attr):
             _put(side, attr, getattr(prof, attr))
     if changed("core_max_mhz"):  # unchanged: kept exactly as stored, even when invalid
+        if prof.core_max_error:  # one core edited over a bad map would drop the rest unseen
+            raise ValueError(core_limits.EDIT_INVALID)
         new = {str(c): v for c, v in sorted((prof.core_max_mhz or {}).items())}
         core_limits.parse(new)  # raises InvalidLimits (a ValueError) for a bad edit
         _put(side, "core_max_mhz", new or None)

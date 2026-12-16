@@ -249,6 +249,7 @@ class ProfilesPanel(QGroupBox):
         self._notice_shown = False  # the "not copied" notice is shown once per opening
         self._dirty: set[str] = set()  # profile fields the user edited since the profile was loaded
         self._core_edits: dict[int, int | None] = {}  # cores the user changed (None: limit removed)
+        self._core_cleared = False  # Clear limits was pressed since the profile was loaded
         self._loading = False
         self._build()
         self._track_edits()
@@ -590,11 +591,13 @@ class ProfilesPanel(QGroupBox):
             if v is not None:
                 self._set_core_spin(core, v)
         self._core_edits.clear()
+        self._core_cleared = False
 
     def _clear_core_limits(self) -> None:
         self.refresh_core_now()
         prof = self._from_editor()
         base = self._core_baseline(None, prof.fmax_mhz)
+        self._core_cleared = True
         for core in self._core_spins:
             self._core_edits[core] = None
             if base.get(core) is not None:
@@ -616,7 +619,8 @@ class ProfilesPanel(QGroupBox):
         if not self._core_edits:
             return
         merged = dict(prof.core_max_mhz or {})
-        prof.core_max_error = None  # the user set the limits again: what the file held is replaced
+        if self._core_cleared:  # Clear limits drops what the file held, invalid or not
+            prof.core_max_error = None
         for core, mhz in self._core_edits.items():
             if mhz is None:
                 merged.pop(core, None)

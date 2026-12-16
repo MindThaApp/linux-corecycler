@@ -39,7 +39,7 @@ from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
 from corecycler.power import fmax_floor, os_power_mode, stock_values, zenwatt_profile
-from corecycler.power.boot_profile import BootProfile, BootProfileStatus, summary_text
+from corecycler.power.boot_profile import HELPER_TOO_OLD, BootProfile, BootProfileStatus, summary_text
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, WATTS_MAX, WATTS_MIN
@@ -1030,6 +1030,9 @@ class ZenSmuTab(QWidget):
                 spec,
                 keep,
             )
+            if res.failed and res.failed[1] == HELPER_TOO_OLD:
+                self._offer_access_update(HELPER_TOO_OLD)
+                return False
             self._say(res.message())
             self._boot = self._igpu_boot.status()
             self._drift_off = False
@@ -1037,6 +1040,15 @@ class ZenSmuTab(QWidget):
             return res.ok
 
         self._guarded(write, new_fmax=new_fmax, new_igpu=extras.igpu_max_mhz if extras else None)
+
+    def _offer_access_update(self, text: str) -> None:
+        """Say why, and offer the hardware access update (its own dialog installs it)."""
+        self._say(text)
+        ask = QMessageBox.question(self, "Use at boot", f"{text}\n\nOpen hardware access to install the update?")
+        if ask == QMessageBox.StandardButton.Yes:
+            from corecycler import access
+
+            access_dialog.AccessSetupDialog(access.detect(), "use per-core limits at boot", self).exec()
 
     def _stop_at_boot(self) -> None:
         if not access_dialog.ensure_access(self, "change boot services"):

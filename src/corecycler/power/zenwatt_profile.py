@@ -219,6 +219,13 @@ def set_boot(
         res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
         return res
     extras = extras or Extras(igpu_set=False)  # a plain ZenSMU file sets no iGPU clock
+    if extras.core_max_mhz and getattr(boot_profile, "helper_too_old", lambda: False)() is True:
+        # Checked before anything is written: an old helper cannot keep the per-core set for boot.
+        from corecycler.power.boot_profile import HELPER_TOO_OLD
+
+        res.failed = ("Hardware access", HELPER_TOO_OLD)
+        res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
+        return res
 
     def igpu_step() -> tuple[bool, str]:
         if not extras.igpu_set:

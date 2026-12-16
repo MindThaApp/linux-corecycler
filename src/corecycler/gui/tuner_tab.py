@@ -1297,9 +1297,20 @@ class TunerTab(QWidget):
         self._run_engine(backend, config)
 
     def _run_engine(self, backend, config: TunerConfig, spec: dict | None = None) -> bool:
-        """Start a session (or a re-test from ``spec``) here or in the service."""
+        """Start a session (or a re-test from ``spec``) here or in the service.
+        Per-core clock limits are lifted first (asked) and come back when the
+        run ends, or at once when it does not start."""
         if not core_limits_prompt.clear_for_run(self):
             return False
+        started = False
+        try:
+            started = self._start_engine(backend, config, spec)
+        finally:
+            if not started:
+                core_limits_prompt.put_back(self)
+        return started
+
+    def _start_engine(self, backend, config: TunerConfig, spec: dict | None = None) -> bool:
         if self._auto_resume_check.isChecked():
             fields = {"config": config.to_json()}
             if spec is not None:
@@ -1574,6 +1585,14 @@ class TunerTab(QWidget):
             return
         if not core_limits_prompt.clear_for_run(self):
             return
+        try:
+            self._resume_now(session_id)
+        finally:
+            running = self._engine is not None and self._engine.status in ACTIVE_STATUSES
+            if not (self._service_view or running):
+                core_limits_prompt.put_back(self)
+
+    def _resume_now(self, session_id: int) -> None:
         if self._auto_resume_check.isChecked():
             if self._engine is not None:
                 if self._engine.test_in_flight or self._engine.status in ACTIVE_STATUSES:
@@ -2110,6 +2129,8 @@ class TunerTab(QWidget):
             return False
 
     def _set_running_state(self, running: bool) -> None:
+        if not running:  # the run ended: its test caps and CO are undone; lifted per-core limits come back
+            core_limits_prompt.put_back(self)
         self._start_btn.setEnabled(not running)
         self._pause_btn.setEnabled(running)
         # Stopped: Resume stays live while any session can be picked up again.

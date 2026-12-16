@@ -36,13 +36,14 @@ def text_for(cores: list[int]) -> str:
     names = ", ".join(f"C{c}" for c in cores) or "some cores"
     return (
         f"Per-core clock limits are active on {names}. A tuning run must run at full clock to prove anything. "
-        "Lift them for this run?"
+        "Lift them for this run? They come back when the run ends."
     )
 
 
 def clear_for_run(parent: QWidget | None, capper: FreqCapper | None = None) -> bool:
     """True when the run may start: no per-core limits are in force, or the
-    user agreed and they were lifted. No, or a lift that fails, means no run."""
+    user agreed and they were lifted (recorded, so :func:`put_back` restores
+    them when the run ends). No, or a lift that fails, means no run."""
     try:
         cores = sorted(core_limits.current(capper))
         lingering = bool(cores) or core_limits.lingering(capper)
@@ -52,11 +53,27 @@ def clear_for_run(parent: QWidget | None, capper: FreqCapper | None = None) -> b
         return False
     if not lingering:
         return True
-    if not ask(parent, TITLE, text_for(cores) if cores else text_for([])):
+    if not ask(parent, TITLE, text_for(cores)):
         return False
-    ok, msg = core_limits.apply({}, capper)
+    ok, msg = core_limits.suspend_for_run(capper)
     if not ok:
         warn(parent, TITLE, f"{msg}. The run was not started.")
         return False
-    log.info("%s for a tuning run", msg)
+    log.info("%s", msg)
     return True
+
+
+def put_back(parent: QWidget | None, capper: FreqCapper | None = None) -> bool:
+    """The run ended: put back the per-core limits lifted for it. Says so in
+    a dialog and the log when they cannot come back. True when nothing is left to do."""
+    try:
+        ok, msg = core_limits.put_back(capper)
+    except Exception as e:
+        ok, msg = False, f"Per-core clock limits could not be put back after the run ({e})"
+    if ok:
+        if msg:
+            log.info("%s", msg)
+        return True
+    log.error("%s", msg)
+    warn(parent, TITLE, f"{msg}. They stay recorded and are tried again when ZenWatt exits or starts.")
+    return False

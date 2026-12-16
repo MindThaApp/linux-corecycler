@@ -535,6 +535,8 @@ def apply(
                 report.ok = False
                 report.message = f"Preview failed ({s.label}): {text}; nothing was changed"
                 return report
+    before_cores = core_limits.current(capper) if any(s.core_mhz is not None for s in plan.steps) else {}
+    smu_written = igpu_written = limits_written = False
     for s in plan.steps:
         if s.os_mode is not None:  # last step; no firmware rollback for a failed OS mode
             ok, text = os_power_mode.set_mode(s.os_mode)
@@ -551,32 +553,68 @@ def apply(
                 report.message = f"{s.label} failed: {cr.message}"
                 return report
             report.done.append(s.label)
+            # CPUs back online get their recorded clock limits (or their originals) again.
+            synced, sync_text = core_limits.after_cores_change(capper)
+            if not synced:
+                log.warning("after %s: %s", s.label, sync_text)
             continue
         if s.core_mhz is not None:
             ok, text = core_limits.apply(dict(s.core_mhz), capper)
+            limits_written = limits_written or ok
         elif s.fmax is not None:
+            smu_written = True
             r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme, stored_limit=s.fmax_limit)
             ok, text = r.ok, r.message
         elif s.argv is not None:
+            smu_written = True
             ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme))
         elif s.igpu and s.igpu[0] == "set_max":
+            igpu_written = True
             ok, text = igpu.set_max(s.igpu[1])
         else:
+            igpu_written = True
             ok, text = igpu.reset()
         if not ok:
-            rb_ok, _ = zensmu.run_write(list(ROLLBACK), allow_extreme=allow_extreme)
-            ig_ok, _ = igpu.reset()
-            # A Linux clock limit set by this apply must not outlive its Fmax.
-            rb_ok = fmax_floor.sync(zensmu, capper) and rb_ok
             report.ok = False
-            report.rolled_back = rb_ok and ig_ok
-            report.message = f"{s.label} failed: {text}. " + (
-                "Rolled back." if report.rolled_back else "Rollback was incomplete; check the Power & Clocks tab."
+            report.rolled_back, notes = _roll_back(
+                zensmu, igpu, capper, allow_extreme, smu_written, igpu_written, limits_written, before_cores
             )
+            report.message = f"{s.label} failed: {text}. " + notes
             return report
         report.done.append(s.label)
     report.message = f"Applied {profile.name}"
     return report
+
+
+def _roll_back(
+    zensmu: ZenSmu,
+    igpu: IgpuClock,
+    capper: FreqCapper | None,
+    allow_extreme: bool,
+    smu: bool,
+    gpu: bool,
+    limits: bool,
+    before_cores: dict[int, int],
+) -> tuple[bool, str]:
+    """Undo only what this apply wrote: the firmware (ZenSMU rollback, and the
+    Linux limit that stood for its Fmax), the iGPU clock, then, once the CO is
+    back, the per-core set that was in force before. (complete, message)."""
+    if not (smu or gpu or limits):
+        return True, "Nothing else was changed."
+    ok = True
+    if smu:
+        rb_ok, _ = zensmu.run_write(list(ROLLBACK), allow_extreme=allow_extreme)
+        # A Linux clock limit set by this apply must not outlive its Fmax.
+        ok = fmax_floor.sync(zensmu, capper) and rb_ok
+    if gpu:
+        ig_ok, _ = igpu.reset()
+        ok = ok and ig_ok
+    if limits:
+        if ok:
+            ok, _ = core_limits.apply(before_cores, capper)
+        else:  # the CO may still be the new one: the lower limits stay
+            log.warning("firmware rollback incomplete: the per-core clock limits set by this apply stay")
+    return ok, "Rolled back." if ok else "Rollback was incomplete; check the Power & Clocks tab."
 
 
 # --- CLI helpers ----------------------------------------------------------

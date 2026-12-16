@@ -468,7 +468,11 @@ class MainWindow(QMainWindow):
 
         if not core_limits_prompt.clear_for_run(self):
             return
+        self._launch_test()
+        if self._worker is None or not self._worker.isRunning():
+            core_limits_prompt.put_back(self)  # the test did not start: the limits come back now
 
+    def _launch_test(self) -> None:
         profile = self._config_tab.get_profile()
 
         # select backend
@@ -749,6 +753,7 @@ class MainWindow(QMainWindow):
 
     def _cleanup_worker(self) -> None:
         """Reset UI state after worker finishes or crashes."""
+        core_limits_prompt.put_back(self)  # the stress processes are gone: per-core limits lifted for it come back
         self._start_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
         self._tuner_tab.set_test_running(False)

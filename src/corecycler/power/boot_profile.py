@@ -105,6 +105,12 @@ def parse_conf(text: str) -> BootProfileStatus:
     )
 
 
+HELPER_TOO_OLD = (
+    "Update hardware access to use per-core limits at boot: the installed helper is older than this app. "
+    "Nothing was changed."
+)
+
+
 class BootProfile(SystemdManaged):
     def __init__(self, root: Path | None = None, *args, **kwargs) -> None:
         super().__init__(root if root is not None else ROOT, *args, **kwargs)
@@ -117,6 +123,19 @@ class BootProfile(SystemdManaged):
 
     def _all_paths(self) -> list[Path]:
         return [self._p(_CONF), self._unit_p(_SVC), self._unit_p(_RESUME)]
+
+    def helper_too_old(self) -> bool:
+        """True when boot files go through an installed helper older than this
+        app's (it cannot write the per-core line of the boot conf)."""
+        if not self._via_helper():
+            return False
+        from corecycler import access
+
+        try:
+            return access.detect().update_available
+        except Exception as e:  # unknown: the install itself reports a failure
+            log.info("hardware access state unreadable: %s", e)
+            return False
 
     def status(self) -> BootProfileStatus:
         conf = self._p(_CONF)
@@ -154,6 +173,8 @@ class BootProfile(SystemdManaged):
             if (p.exists() or p.is_symlink()) and not self._ours(p):
                 return False, f"{p} exists and is not managed by ZenWatt; not overwriting"
         cores = core_field(core_mhz)
+        if cores and self.helper_too_old():
+            return False, HELPER_TOO_OLD
         clock_units = cpu_mhz is not None or has_co or bool(cores)
         conf = (name, str(source), _num(cpu_mhz), _num(igpu_mhz), *((cores,) if cores else ()))
         try:

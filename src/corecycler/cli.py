@@ -633,61 +633,76 @@ def cmd_run(
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
-    if resume_id is not None or auto_resume:
-        # A resumed session keeps its saved config, but the stop temperature
-        # is an app setting: use the current one.
-        engine.stop_temperature_c = load_settings().tuner_stop_temp_c
-    if resume_id is not None:
-        engine.resume(resume_id)
-    elif auto_resume:
-        session = tp.pick_auto_resume_session(db)
-        if session is None:
-            sessions = db.list_resumable_tuner_sessions()
-            if not sessions:
-                print("corecycler: no resumable session", file=sys.stderr)
-                return EXIT_REFUSED
-            session = sessions[0]
-        engine.resume(session.id)
-    elif retest_spec is not None:
-        engine.start_retest(retest_spec)
-    else:
-        engine.start()
+    # A run never tests under per-core clock limits: lift them (recorded) and
+    # put them back once the engine has removed its test caps and reset its CO.
+    from corecycler.power import core_limits
 
-    if "exit" in outcome:
-        return outcome["exit"]
-    if engine.status not in ("running", "validating", "hunting"):
-        print(
-            f"corecycler: engine did not start (status {engine.status}) — see log",
-            file=sys.stderr,
-        )
+    lifted_ok, note = core_limits.suspend_for_run()
+    if not lifted_ok:
+        print(f"corecycler: {note}", file=sys.stderr)
         return EXIT_REFUSED
-
-    from corecycler.smu.reapply import start_reapplier
-
-    poller = None
-    if pause_requested is not None:
-
-        def poll_pause() -> None:
-            if pause_requested() and engine.status in ("running", "validating", "hunting"):
-                print("corecycler: pause requested -- pausing after the current test", flush=True)
-                engine.pause()
-
-        poller = QTimer()
-        poller.setInterval(1000)
-        poller.timeout.connect(poll_pause)
-        poller.start()
-
-    reapplier = start_reapplier(smu, trust, reapply_minutes)
+    if note:
+        print(f"corecycler: {note}", flush=True)
     try:
-        app.exec()
+        if resume_id is not None or auto_resume:
+            # A resumed session keeps its saved config, but the stop temperature
+            # is an app setting: use the current one.
+            engine.stop_temperature_c = load_settings().tuner_stop_temp_c
+        if resume_id is not None:
+            engine.resume(resume_id)
+        elif auto_resume:
+            session = tp.pick_auto_resume_session(db)
+            if session is None:
+                sessions = db.list_resumable_tuner_sessions()
+                if not sessions:
+                    print("corecycler: no resumable session", file=sys.stderr)
+                    return EXIT_REFUSED
+                session = sessions[0]
+            engine.resume(session.id)
+        elif retest_spec is not None:
+            engine.start_retest(retest_spec)
+        else:
+            engine.start()
+
+        if "exit" in outcome:
+            return outcome["exit"]
+        if engine.status not in ("running", "validating", "hunting"):
+            print(
+                f"corecycler: engine did not start (status {engine.status}) — see log",
+                file=sys.stderr,
+            )
+            return EXIT_REFUSED
+
+        from corecycler.smu.reapply import start_reapplier
+
+        poller = None
+        if pause_requested is not None:
+
+            def poll_pause() -> None:
+                if pause_requested() and engine.status in ("running", "validating", "hunting"):
+                    print("corecycler: pause requested -- pausing after the current test", flush=True)
+                    engine.pause()
+
+            poller = QTimer()
+            poller.setInterval(1000)
+            poller.timeout.connect(poll_pause)
+            poller.start()
+
+        reapplier = start_reapplier(smu, trust, reapply_minutes)
+        try:
+            app.exec()
+        finally:
+            if poller is not None:
+                poller.stop()
+            if reapplier is not None:
+                reapplier.stop()
+        code = outcome.get("exit", EXIT_ENGINE_ABORTED)
+        _notify_outcome(code)
+        return code
     finally:
-        if poller is not None:
-            poller.stop()
-        if reapplier is not None:
-            reapplier.stop()
-    code = outcome.get("exit", EXIT_ENGINE_ABORTED)
-    _notify_outcome(code)
-    return code
+        back_ok, back = core_limits.put_back()
+        if back:
+            print(f"corecycler: {back}", file=sys.stdout if back_ok else sys.stderr, flush=True)
 
 
 # --- iGPU tuning --------------------------------------------------------------------

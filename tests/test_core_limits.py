@@ -661,9 +661,7 @@ def test_only_lower_limits_need_no_raise_step_and_only_raised_ones_go_last(cappe
     assert [s.label for s in up.steps] == ["Set all-core offset to -5", "Limit core clocks: C1 4500 MHz"]
 
 
-def test_a_failed_per_core_step_rolls_back_like_any_other(capper, sysfs):
-    from corecycler.power.zensmu import ROLLBACK
-
+def test_a_failed_first_lowering_step_rolls_back_nothing_it_did_not_write(capper, sysfs):
     zen, igpu = MagicMock(), MagicMock()
     zen.run_write.return_value = (True, "ok")
     igpu.reset.return_value = (True, "ok")
@@ -672,8 +670,9 @@ def test_a_failed_per_core_step_rolls_back_like_any_other(capper, sysfs):
         rep = wl.apply(_bare(co_all=-10, core_max_mhz={1: 4500, 2: 3900}), zen, igpu, STOCKS, capper=capper, **KW)
     finally:
         (sysfs / "cpu6" / "cpufreq" / "scaling_max_freq").chmod(0o644)
-    assert not rep.ok and "Limit core clocks" in rep.message and "Rolled back" in rep.message
-    assert [list(ROLLBACK)] == [c.args[0] for c in zen.run_write.call_args_list]  # the CO was never written
+    assert not rep.ok and "Limit core clocks" in rep.message and "Nothing else was changed" in rep.message
+    zen.run_write.assert_not_called()  # no CO write, so no ZenSMU rollback
+    igpu.reset.assert_not_called()
     assert khz(sysfs, 1) == MAX and capper.core_set() == {}
 
 
@@ -789,7 +788,8 @@ def test_the_cores_step_runs_first_and_a_limits_failure_does_not_block_it(tmp_pa
     assert plan.steps[0].cores == "all" and plan.steps[1].core_mhz == ((1, 4000),)
     # The onlined threads have no cpufreq in this fake tree: the limits step fails after the cores step.
     rep = wl.apply(prof, zen, igpu, STOCKS, cpu_base=base, capper=cap, **KW)
-    assert not rep.ok and rep.done == [plan.steps[0].label] and "Rolled back" in rep.message
+    assert not rep.ok and rep.done == [plan.steps[0].label] and "Nothing else was changed" in rep.message
+    zen.run_write.assert_not_called()
     assert (base / "cpu5" / "online").read_text().strip() == "1"
 
 
@@ -1032,3 +1032,252 @@ def test_every_tuning_start_asks_first():
         main_window.MainWindow._start_test(win)
         win._config_tab.get_profile.assert_not_called()
     assert gate.call_count == 3
+
+
+# --- lifted for a run, back when it ends ---------------------------------------------------
+
+
+class _Engine:
+    """A stand-in tuner engine: records the clock of cpu1 when it starts, then completes."""
+
+    def __init__(self, sysfs, seen):
+        from PySide6.QtCore import QObject, QTimer, Signal
+
+        class E(QObject):
+            log_message = Signal(str)
+            session_completed = Signal(str)
+            status_changed = Signal(str)
+
+            def start(self_inner):
+                seen.append(khz(sysfs, 1))
+                self_inner.status = "running"
+                QTimer.singleShot(0, lambda: self_inner.session_completed.emit("{}"))
+
+            def abort(self_inner):
+                self_inner.status = "idle"
+
+        self.engine = E()
+        self.engine.status = "idle"
+
+
+@pytest.fixture
+def cli_env(tmp_path, capper, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    import corecycler.config.paths as paths
+    from corecycler.history.db import HistoryDB
+    from corecycler.power import fmax_floor
+
+    QApplication.instance() or QApplication([])
+    monkeypatch.setattr(paths, "user_home", lambda: tmp_path)
+    monkeypatch.setattr(fmax_floor, "_capper", lambda: capper)
+    db = HistoryDB(":memory:")
+    yield db
+    db.close()
+
+
+def test_a_cli_or_service_run_lifts_the_limits_and_puts_them_back(cli_env, capper, sysfs):
+    from corecycler import cli
+
+    core_limits.apply({1: 3800}, capper)
+    seen: list[int] = []
+    code = cli.cmd_run(None, None, False, engine_factory=lambda *_: _Engine(sysfs, seen).engine, db=cli_env)
+    assert code == cli.EXIT_COMPLETED
+    assert seen == [MAX]  # the run itself never ran under the limit
+    assert khz(sysfs, 1) == 3_800_000 and capper.core_set() == {1: 3800} and capper.held_set() == {}
+
+
+def test_a_cli_run_refuses_when_the_limits_cannot_be_lifted(cli_env, capper, sysfs):
+    from corecycler import cli
+
+    core_limits.apply({1: 3800}, capper)
+    seen: list[int] = []
+    (sysfs / "cpu5" / "cpufreq" / "scaling_max_freq").chmod(0o444)
+    try:
+        code = cli.cmd_run(None, None, False, engine_factory=lambda *_: _Engine(sysfs, seen).engine, db=cli_env)
+    finally:
+        (sysfs / "cpu5" / "cpufreq" / "scaling_max_freq").chmod(0o644)
+    assert code == cli.EXIT_REFUSED and seen == []
+    assert khz(sysfs, 1) == 3_800_000 and capper.held_set() == {}
+
+
+def test_a_gui_run_gets_its_limits_back_when_it_ends(capper, sysfs):
+    from corecycler.gui import core_limits_prompt
+
+    core_limits.apply({1: 3800}, capper)
+    with patch(f"{PROMPT}.ask", return_value=True) as ask:
+        assert core_limits_prompt.clear_for_run(None, capper)
+    assert "come back when the run ends" in ask.call_args.args[2]
+    assert khz(sysfs, 1) == MAX and capper.held_set() == {1: 3800}
+    assert core_limits_prompt.put_back(None, capper)
+    assert khz(sysfs, 1) == 3_800_000 and capper.core_set() == {1: 3800} and capper.held_set() == {}
+
+
+def test_a_failed_put_back_says_so_and_keeps_the_set_recorded(capper, sysfs):
+    from corecycler.gui import core_limits_prompt
+
+    core_limits.apply({1: 3800}, capper)
+    assert core_limits.suspend_for_run(capper)[0]
+    (sysfs / "cpu5" / "cpufreq" / "scaling_max_freq").chmod(0o444)
+    try:
+        with patch(f"{PROMPT}.warn") as warn:
+            assert not core_limits_prompt.put_back(None, capper)
+    finally:
+        (sysfs / "cpu5" / "cpufreq" / "scaling_max_freq").chmod(0o644)
+    assert "could not be put back" in warn.call_args.args[2]
+    assert capper.held_set() == {1: 3800}
+    assert core_limits.put_back(capper)[0] and khz(sysfs, 1) == 3_800_000  # tried again later
+
+
+def test_put_back_waits_for_a_run_in_another_process(capper, sysfs):
+    core_limits.apply({1: 3800}, capper)
+    assert core_limits.suspend_for_run(capper)[0]
+    with patch.object(core_limits, "tuner_elsewhere", return_value=True):
+        assert core_limits.put_back(capper) == (True, "")
+        assert freq_cap.restore_stale(capper) is None
+    assert khz(sysfs, 1) == MAX and capper.held_set() == {1: 3800}
+
+
+def test_a_run_that_died_gets_its_limits_back_at_the_next_start(capper, sysfs):
+    core_limits.apply({1: 3800}, capper)
+    assert core_limits.suspend_for_run(capper)[0]
+    assert capper.apply((2, 6), 50) is None  # a test cap the dead run left
+    note = freq_cap.restore_stale(capper, tuning_elsewhere=lambda: False)
+    assert "back after the run" in note
+    assert khz(sysfs, 2) == MAX and khz(sysfs, 1) == 3_800_000 and capper.held_set() == {}
+
+
+def test_every_run_end_puts_the_limits_back():
+    from corecycler.gui import main_window, tuner_tab
+
+    with patch(f"{PROMPT}.put_back") as back:
+        tuner_tab.TunerTab._set_running_state(MagicMock(), False)
+        main_window.MainWindow._cleanup_worker(MagicMock())
+        with patch(f"{PROMPT}.clear_for_run", return_value=True):
+            tab = MagicMock()
+            tab._start_engine.return_value = False  # the run did not start
+            assert tuner_tab.TunerTab._run_engine(tab, MagicMock(), MagicMock()) is False
+    assert back.call_count == 3
+
+
+# --- rollback only what this apply wrote ---------------------------------------------------
+
+
+def test_a_failed_co_after_lowering_puts_the_earlier_set_back_after_the_rollback(capper, sysfs):
+    from corecycler.power.zensmu import ROLLBACK
+
+    core_limits.apply({1: 4000}, capper)
+    order = []
+    zen, igpu = MagicMock(), MagicMock()
+
+    def run_write(argv, **_kw):
+        order.append(tuple(argv[:2]))
+        return (False, "boom") if argv[:2] == ["co", "set"] else (True, "ok")
+
+    zen.run_write.side_effect = run_write
+    real = capper._write
+    with patch.object(capper, "_write", side_effect=lambda c, v: (order.append(("write", c, v)), real(c, v))):
+        rep = wl.apply(_bare(co_all=-10, core_max_mhz={1: 3500}), zen, igpu, STOCKS, capper=capper, **KW)
+    assert not rep.ok and rep.rolled_back and "Rolled back" in rep.message
+    rb = order.index(tuple(ROLLBACK[:2]))
+    assert ("write", 1, 3_500_000) in order[:rb] and ("write", 1, 4_000_000) in order[rb:]
+    assert khz(sysfs, 1) == 4_000_000 and capper.core_set() == {1: 4000}
+    igpu.reset.assert_not_called()
+
+
+def test_an_incomplete_firmware_rollback_keeps_the_lower_limits(capper, sysfs):
+    core_limits.apply({1: 4000}, capper)
+    zen, igpu = MagicMock(), MagicMock()
+    zen.run_write.return_value = (False, "boom")
+    rep = wl.apply(_bare(co_all=-10, core_max_mhz={1: 3500}), zen, igpu, STOCKS, capper=capper, **KW)
+    assert not rep.ok and not rep.rolled_back and "incomplete" in rep.message
+    assert khz(sysfs, 1) == 3_500_000
+
+
+# --- offline CPUs in restore and after a cores step -------------------------------------------
+
+
+def test_restore_skips_offline_cpus_and_keeps_them_recorded(capper, sysfs):
+    assert capper.apply((1, 5), 50) is None
+    take_offline(sysfs, 5, 1)
+    assert capper.restore()
+    assert khz(sysfs, 1) == MAX and capper.has_recorded()
+    assert "could not" not in (freq_cap.restore_stale(capper) or "")
+
+
+def _cores_step_brings_back(base, cpu, siblings, current):
+    from corecycler.power.cpu_online import CoresReport
+
+    def apply_mode(_mode, _base):
+        bring_online(base, cpu, siblings, current=current)
+        return CoresReport(True, "All cores online")
+
+    return patch.object(wl.cpu_online, "apply_mode", side_effect=apply_mode)
+
+
+def test_a_cpu_back_online_gets_its_original_or_the_set(capper, sysfs):
+    zen, igpu = MagicMock(), MagicMock()
+    assert core_limits.apply({1: 4000, 2: 3900}, capper)[0]
+    take_offline(sysfs, 5, 1)
+    take_offline(sysfs, 6, 2)
+    assert core_limits.apply({2: 3900}, capper)[0]  # C1 lifted while cpu5 was offline
+    (sysfs / "cpu5" / "online").write_text("0\n")
+    with _cores_step_brings_back(sysfs, 5, [1, 5], current=4_000_000):
+        rep = wl.apply(_bare(cores="all"), zen, igpu, STOCKS, cpu_base=sysfs, capper=capper, **KW)
+    assert rep.ok and khz(sysfs, 5) == MAX  # no limit any more: its original
+    with _cores_step_brings_back(sysfs, 6, [2, 6], current=MAX):
+        rep = wl.apply(_bare(cores="all"), zen, igpu, STOCKS, cpu_base=sysfs, capper=capper, **KW)
+    assert rep.ok and khz(sysfs, 6) == 3_900_000  # its core's limit
+
+
+# --- editing a bad stored map, the helper ------------------------------------------------------
+
+
+def test_editing_one_core_of_a_bad_map_is_refused_until_cleared(tmp_path):
+    path, side = _bad_profile(tmp_path)
+    before = side.read_bytes()
+    prof = store.load(path)
+    prof.core_max_mhz = {2: 4000}
+    with pytest.raises(ValueError, match="Clear limits"):
+        store.save(path, prof)
+    assert side.read_bytes() == before
+
+
+def test_the_editor_refuses_one_core_over_a_bad_map_and_clear_lets_it(panel, tmp_path):
+    _bad_profile(tmp_path / "profiles")
+    panel.reload("p")
+    _row(panel, 2).setValue(4000)
+    panel._save()
+    assert core_limits.EDIT_INVALID in panel._status.text()
+    panel._clear_core_limits()
+    _row(panel, 2).setValue(4000)
+    panel._save()
+    assert store.find("p", tmp_path / "profiles").profile.core_max_mhz == {2: 4000}
+
+
+def test_the_helper_takes_the_same_per_core_bounds_and_a_new_version():
+    from corecycler.access import zenwatt_helper as helper
+
+    assert helper.HELPER_VERSION == 3
+    helper.render("boot-conf", ["daily", "/p.toml", "", "", "1:7000"])
+    with pytest.raises(helper.HelperError):
+        helper.render("boot-conf", ["daily", "/p.toml", "", "", "1:7001"])
+
+
+def test_an_old_helper_is_named_before_anything_is_written(tmp_path):
+    bp = boot_profile.BootProfile(tmp_path / "root", MagicMock())
+    bp.helper_too_old = lambda: True  # type: ignore[method-assign]
+    bp._install = MagicMock()  # type: ignore[method-assign]
+    kw = {"python": "/py", "pythonpath": "/src", "owner": "alice"}
+    assert bp.enable("daily", "/p.toml", None, None, core_mhz={1: 3800}, **kw) == (False, boot_profile.HELPER_TOO_OLD)
+    bp._install.assert_not_called()
+    toml = tmp_path / "p.toml"
+    toml.write_text("")
+    zenwatt_profile.sidecar_path(toml).write_text(zenwatt_profile.sidecar_text(Extras(core_max_mhz={1: 3800})))
+    persist = MagicMock(return_value=(True, "ok"))
+    fake = MagicMock()
+    fake.helper_too_old.return_value = True
+    res = zenwatt_profile.set_boot(toml, persist, MagicMock(), fake, MagicMock())
+    assert res.failed == ("Hardware access", boot_profile.HELPER_TOO_OLD)
+    persist.assert_not_called()
+    fake.enable.assert_not_called()

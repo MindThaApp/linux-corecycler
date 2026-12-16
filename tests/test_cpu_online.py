@@ -130,7 +130,7 @@ def test_old_json_loads_as_all(tmp_path):
 def test_plan_contains_cores_step(sysfs):
     plan = wl.plan_apply(prof(cores="one_ccd"), [CPU, GPU], cpu_base=sysfs)
     assert [s.label for s in plan.steps if s.cores] == ["Cores: first CCD only (8 cores, 16 threads)"]
-    assert plan.steps[-1].cores == "one_ccd"
+    assert plan.steps[0].cores == "one_ccd"  # first: per-core limits then reach every thread that runs
     plan = wl.plan_apply(prof(cores="nope"), [CPU, GPU], cpu_base=sysfs)
     assert plan.refused
     plan = wl.plan_apply(prof(), [CPU, GPU], cpu_base=sysfs)  # all, nothing off

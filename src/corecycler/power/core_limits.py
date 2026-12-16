@@ -39,6 +39,11 @@ INVALID = (
     f"between {MIN_MHZ} and {MAX_MHZ}); fix or clear them in the profile. Nothing was changed."
 )
 
+EDIT_INVALID = (
+    "This profile's stored per-core clock limits are invalid, so changing one core would drop the others. "
+    "Press Clear limits first, then set the cores again; nothing was saved."
+)
+
 
 class InvalidLimits(ValueError):
     """A ``core_max_mhz`` that is not core number: whole MHz."""
@@ -251,10 +256,85 @@ def apply(core_mhz: dict[int, int] | None, capper: FreqCapper | None = None) -> 
 def reapply(capper: FreqCapper | None = None) -> tuple[bool, str]:
     """Write the recorded set again (after sleep, or after CPUs came back online)."""
     capper = _default(capper)
-    cores = capper.core_set()
-    if not cores:
-        return True, "No per-core clock limits in force"
-    return apply(cores, capper)
+    return apply(capper.core_set(), capper)
+
+
+def after_cores_change(capper: FreqCapper | None = None) -> tuple[bool, str]:
+    """After CPUs came back online: each recorded CPU back to its recorded
+    limit or its original, then the per-core set onto the threads now online."""
+    capper = _default(capper)
+    failed = capper.sync_online()
+    ok, msg = reapply(capper)
+    if failed:
+        return False, f"cpu{failed[0]} clock limit could not be put back after the cores change"
+    return ok, msg
+
+
+# --- a tuning run never runs under per-core limits ---------------------------------
+
+
+def tuner_elsewhere() -> bool:
+    """True while a live process other than this one holds the tuner lock."""
+    import os
+
+    from corecycler.service import LOCK_NAME, state_dir
+
+    try:
+        first = (state_dir() / LOCK_NAME).read_text().split("\n", 1)[0].strip()
+    except OSError:
+        return False
+    return first.isdigit() and int(first) != os.getpid() and Path("/proc", first).exists()
+
+
+def suspend_for_run(capper: FreqCapper | None = None) -> tuple[bool, str]:
+    """Lift the per-core set for a tuning or stress run, recording it first so
+    :func:`put_back` restores it when the run ends (a crash: the next start
+    does). (False, why) when it stays in force: the run must not start."""
+    capper = _default(capper)
+    try:
+        cores = capper.core_set()
+        if not cores and not capper.core_limits():
+            return True, ""
+        if cores:
+            capper.set_held(cores)  # before the lift: a crash in between still knows the set
+    except (OSError, ValueError) as e:
+        return False, f"Per-core clock limits could not be recorded for the run ({e}); not starting"
+    ok, msg = apply({}, capper)
+    if not ok:
+        with contextlib.suppress(OSError, ValueError):
+            capper.set_held({})  # still in force: nothing to put back
+        return False, f"{msg}; not starting"
+    names = ", ".join(f"C{c}" for c in sorted(cores)) or "some cores"
+    return True, f"Per-core clock limits on {names} lifted for this run; they come back when it ends"
+
+
+def put_back(capper: FreqCapper | None = None) -> tuple[bool, str]:
+    """Restore the set lifted for a run (after the run removed its own test
+    caps and reset its CO). (True, "") with nothing held, or while a tuner in
+    another process still runs; (False, why) when it cannot be restored (it
+    stays recorded and is tried again at exit and at the next start)."""
+    capper = _default(capper)
+    try:
+        held = capper.held_set()
+    except (OSError, ValueError) as e:
+        return False, f"Per-core clock limits lifted for the run could not be read back ({e})"
+    if not held:
+        return True, ""
+    if tuner_elsewhere():
+        return True, ""
+    if capper.core_set():  # a newer set was applied meanwhile: it wins
+        with contextlib.suppress(OSError):
+            capper.set_held({})
+        return True, "A newer per-core set is in force; the lifted one was dropped"
+    ok, msg = apply(held, capper)
+    if not ok:
+        log.error("per-core clock limits not put back after the run: %s", msg)
+        return False, f"Per-core clock limits could not be put back after the run: {msg}"
+    try:
+        capper.set_held({})
+    except OSError as e:
+        log.error("cannot update the clock-cap record: %s", e)
+    return True, f"Per-core clock limits back after the run: {label(held)[len('Limit core clocks: ') :]}"
 
 
 def fill_from_results(
