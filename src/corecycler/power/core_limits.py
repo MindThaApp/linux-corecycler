@@ -273,17 +273,16 @@ def after_cores_change(capper: FreqCapper | None = None) -> tuple[bool, str]:
 # --- a tuning run never runs under per-core limits ---------------------------------
 
 
-def tuner_elsewhere() -> bool:
-    """True while a live process other than this one holds the tuner lock."""
+def tuner_elsewhere(proc_root: Path = Path("/proc")) -> bool:
+    """True while a live ZenWatt process other than this one holds the tuner
+    lock (its command line is checked: a stale lock whose pid was reused by
+    another program does not count)."""
     import os
 
-    from corecycler.service import LOCK_NAME, state_dir
+    from corecycler.service import tuner_lock_holder
 
-    try:
-        first = (state_dir() / LOCK_NAME).read_text().split("\n", 1)[0].strip()
-    except OSError:
-        return False
-    return first.isdigit() and int(first) != os.getpid() and Path("/proc", first).exists()
+    pid = tuner_lock_holder(proc_root)
+    return pid is not None and pid != os.getpid()
 
 
 def suspend_for_run(capper: FreqCapper | None = None) -> tuple[bool, str]:

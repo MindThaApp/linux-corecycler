@@ -273,10 +273,21 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self._tabs, stretch=2)
 
     def _tuning_active(self) -> bool:
-        """True while the Auto-Tuner tab tunes in this window or the background service runs."""
-        from corecycler.service import service_running
+        """True while any run is open, so profiles wait: tuning here (paused
+        too), iGPU tuning, a manual or memory stress test, the undervolt check,
+        or a tuner in another process (the background service, a CLI run)."""
+        from corecycler.power import co_effect, core_limits
 
-        return self._tuner_tab.is_running or self._igpu_tab.is_running or service_running()
+        worker = getattr(self, "_worker", None)
+        stress = worker is not None and worker.isRunning()
+        return (
+            self._tuner_tab.has_open_run
+            or self._igpu_tab.is_running
+            or stress
+            or getattr(self, "_mem_stress_running", False)
+            or co_effect.running()
+            or core_limits.tuner_elsewhere()
+        )
 
     def _setup_toolbar(self) -> None:
         """Restore good and Panic sit in the tab bar's right corner: no strip of its own."""

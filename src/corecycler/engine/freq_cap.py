@@ -646,13 +646,19 @@ def restore_stale(
             if capper.restore_all():
                 return "Lifted the per-core CPU clock limits left over from an earlier boot."
             return failed
-    elif rec.held_set and not (tuning_elsewhere or core_limits.tuner_elsewhere)():
-        # Test caps first, then the set comes back on top of what remains.
-        rest = restore_stale(capper, keep_ceiling, lambda: True) if rec.originals else None
-        ok, msg = core_limits.put_back(capper)
-        return " ".join(x for x in (rest, msg if ok else f"{msg}.") if x) or None
-    if not rec.originals:
-        return None  # only per-core sets by core number: nothing to undo
+        return _undo_stale_caps(capper, rec, keep_ceiling, failed)
+    if (tuning_elsewhere or core_limits.tuner_elsewhere)():
+        return None  # the record belongs to a live run: its test caps and lifted set stay
+    rest = _undo_stale_caps(capper, rec, keep_ceiling, failed) if rec.originals else None
+    if not rec.held_set:
+        return rest
+    # The set lifted for a run that died comes back on top of what remains.
+    ok, msg = core_limits.put_back(capper)
+    return " ".join(x for x in (rest, msg if ok else f"{msg}.") if x) or None
+
+
+def _undo_stale_caps(capper: FreqCapper, rec: _Record, keep_ceiling, failed: str) -> str | None:
+    """Test caps and a stale ceiling go; a valid ceiling and per-core limits stay."""
     lines = []
     if rec.ceiling:
         keep = False
@@ -667,8 +673,12 @@ def restore_stale(
                 return failed
             return f"Lifted the CPU clock limit {rec.ceiling // 1000} MHz: its Fmax is no longer in force."
         lines.append(f"CPU clock limit {rec.ceiling // 1000} MHz (Fmax below the firmware floor) kept in force.")
+    # Offline CPUs are skipped and stay recorded: only online ones count as restored.
+    online = {c for c in rec.originals if not capper.offline(c)}
     if not capper.restore():
         return failed
-    if rec.tests or (not rec.ceiling and not rec.core_caps):
+    tests = set(rec.tests) & online
+    loose = not rec.ceiling and not rec.core_caps and online
+    if tests or loose:
         lines.insert(0, "Restored CPU clock limits (scaling_max_freq) left capped by an earlier run.")
     return " ".join(lines) or None

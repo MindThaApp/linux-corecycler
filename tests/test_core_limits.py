@@ -1281,3 +1281,85 @@ def test_an_old_helper_is_named_before_anything_is_written(tmp_path):
     assert res.failed == ("Hardware access", boot_profile.HELPER_TOO_OLD)
     persist.assert_not_called()
     fake.enable.assert_not_called()
+
+
+# --- last round: validation, runs block profiles, a stale lock, restore_stale -------------
+
+
+def test_validation_asks_first_and_puts_back_when_it_does_not_start():
+    from corecycler.gui import tuner_tab
+
+    tab = MagicMock()
+    tab._engine.session_id = 7
+    with patch(f"{PROMPT}.clear_for_run", return_value=False):
+        tuner_tab.TunerTab._on_validate(tab)
+    tab._engine.validate_profile.assert_not_called()
+    tab._engine.status = "idle"
+    with (
+        patch(f"{PROMPT}.clear_for_run", return_value=True),
+        patch(f"{PROMPT}.put_back") as back,
+        patch.object(tuner_tab.QMessageBox, "warning"),
+    ):
+        tuner_tab.TunerTab._on_validate(tab)
+    tab._engine.validate_profile.assert_called_once_with(7)
+    back.assert_called_once()
+
+
+def test_an_open_run_blocks_apply_and_try_now(panel, tmp_path, sysfs):
+    from corecycler.gui.profiles_panel import RUN_ACTIVE
+
+    panel._is_tuning = lambda: True
+    store.create(tmp_path / "profiles", wl.WorkloadProfile("Mine", core_max_mhz={2: 4100}))
+    panel.reload("Mine")
+    with patch(QUESTION, return_value=QMessageBox_YES()):
+        panel._apply()
+    assert panel._status.text() == RUN_ACTIVE and khz(sysfs, 2) == MAX
+    _row(panel, 1).setValue(3500)
+    with patch(QUESTION, return_value=QMessageBox_YES()):
+        panel._try_now()
+    assert panel._status.text() == RUN_ACTIVE and khz(sysfs, 1) == MAX
+
+
+def test_a_paused_session_counts_as_an_open_run():
+    from corecycler.gui import tuner_tab
+
+    tab = MagicMock()
+    tab._engine.status = "paused"
+    assert tuner_tab.TunerTab.has_open_run.fget(tab)
+    assert not tuner_tab.TunerTab.is_running.fget(tab)
+    tab._engine = None
+    assert not tuner_tab.TunerTab.has_open_run.fget(tab)
+
+
+def test_a_stale_lock_with_a_reused_pid_does_not_count(tmp_path, monkeypatch):
+    import os
+
+    from corecycler import service
+
+    monkeypatch.setattr(service, "state_dir", lambda: tmp_path)
+    proc = tmp_path / "proc"
+    (proc / "4242").mkdir(parents=True)
+    (tmp_path / service.LOCK_NAME).write_text("4242\nhost\n")
+    (proc / "4242" / "cmdline").write_bytes(b"/usr/bin/firefox\0--new-tab\0")
+    assert not core_limits.tuner_elsewhere(proc)
+    (proc / "4242" / "cmdline").write_bytes(b"/usr/bin/python3\0-m\0corecycler\0service\0")
+    assert core_limits.tuner_elsewhere(proc)
+    (tmp_path / service.LOCK_NAME).write_text(f"{os.getpid()}\nhost\n")
+    (proc / str(os.getpid())).mkdir()
+    (proc / str(os.getpid()) / "cmdline").write_bytes(b"python3\0-m\0corecycler\0")
+    assert not core_limits.tuner_elsewhere(proc)  # this process itself
+
+
+def test_only_offline_cpus_left_recorded_log_nothing(capper, sysfs):
+    assert capper.apply((1, 5), 50) is None
+    take_offline(sysfs, 5, 1)
+    assert capper.restore() and capper.has_recorded()  # cpu5 kept for when it is back
+    assert freq_cap.restore_stale(capper, tuning_elsewhere=lambda: False) is None
+
+
+def test_a_live_run_elsewhere_keeps_its_test_caps(capper, sysfs):
+    assert capper.apply((2, 6), 50) is None
+    assert freq_cap.restore_stale(capper, tuning_elsewhere=lambda: True) is None
+    assert khz(sysfs, 2) < MAX and capper.has_recorded()
+    assert "Restored" in freq_cap.restore_stale(capper, tuning_elsewhere=lambda: False)
+    assert khz(sysfs, 2) == MAX

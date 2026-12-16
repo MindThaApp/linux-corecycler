@@ -73,6 +73,7 @@ FILE_CO = "From the profile file"
 log = logging.getLogger(__name__)
 
 YES = QMessageBox.StandardButton.Yes
+RUN_ACTIVE = "A tuning, stress or check run is open (paused counts). Stop the run first."
 _btn = ZenSmuTab._button  # shared button helper
 
 # Values the firmware does not report: their "now" shows what was applied this boot.
@@ -1107,7 +1108,7 @@ class ProfilesPanel(QGroupBox):
     def _confirm_apply(self, prof: wl.WorkloadProfile, cur, card, plan: wl.Plan | None) -> None:
         if plan is None:
             self._busy = False
-            self._say("A tuning session is running; profiles cannot be applied now")
+            self._say(RUN_ACTIVE)
             return
         if plan.refused:
             self._busy = False

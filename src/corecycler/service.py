@@ -61,6 +61,30 @@ def acquire_tuner_lock(wait_ms: int = 0):
     return lock
 
 
+def _lock_args(proc_root: Path) -> tuple[int, list[str]] | None:
+    """(pid, command line) of the live process the tuner lock names; None when
+    there is no lock or its pid is not a running ZenWatt process (a dead
+    owner, or a pid reused by another program after a reboot)."""
+    try:
+        first = (state_dir() / LOCK_NAME).read_text().split("\n", 1)[0].strip()
+    except OSError:
+        return None
+    if not first.isdigit():
+        return None
+    try:
+        raw = (proc_root / first / "cmdline").read_bytes()
+    except OSError:
+        return None
+    args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+    return (int(first), args) if any("corecycler" in a for a in args) else None
+
+
+def tuner_lock_holder(proc_root: Path = Path("/proc")) -> int | None:
+    """The pid of the ZenWatt process holding the tuner lock, or None."""
+    got = _lock_args(proc_root)
+    return got[0] if got else None
+
+
 def service_running(proc_root: Path = Path("/proc")) -> bool:
     """True when the background service holds the tuner lock right now.
 

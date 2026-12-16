@@ -25,6 +25,14 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+_RUNNING = 0  # checks running in this process (profiles wait for them)
+
+
+def running() -> bool:
+    """True while a check runs in this process."""
+    return _RUNNING > 0
+
+
 APPLIED, NOT_APPLIED, UNCLEAR = "Applied", "Not applied", "Unclear"
 EXIT_CODES = {APPLIED: 0, NOT_APPLIED: 2, UNCLEAR: 3}
 
@@ -388,12 +396,19 @@ def measure_effect(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     progress: Callable[[str], None] | None = None,
+    lift_limits: Callable[[], tuple[bool, str]] | None = None,
+    put_back_limits: Callable[[], tuple[bool, str]] | None = None,
 ) -> CoEffectResult:
     """Alternate CO 0 and ``offset`` on a loaded core and compare the two.
 
     Restores every core it touched to its earlier value and stops the load,
-    whatever happens. Raises CoEffectError when it cannot run.
+    whatever happens. Per-core clock limits in force are lifted for the check
+    and put back after the CO restore. Raises CoEffectError when it cannot run.
     """
+    from corecycler.power import core_limits
+
+    lift_limits = lift_limits or core_limits.suspend_for_run
+    put_back_limits = put_back_limits or core_limits.put_back
     say = progress or (lambda _m: None)
     rounds = max(MIN_ROUNDS, int(rounds))
     if offset >= 0:
@@ -401,7 +416,15 @@ def measure_effect(
     lock = lock_acquirer()
     if lock is None:
         raise CoEffectError("Tuning is running. Stop it before checking.")
+    res: CoEffectResult | None = None
+    global _RUNNING
+    _RUNNING += 1
     try:
+        lifted, note = lift_limits()
+        if not lifted:
+            raise CoEffectError(note)
+        if note:
+            say(note)
         known = proven()
         if all_core:
             test_cores = cores()
@@ -466,6 +489,13 @@ def measure_effect(
         say(f"Done: {res.verdict}")
         return res
     finally:
+        back, back_note = put_back_limits()  # after the CO restore above
+        if not back:
+            log.error("%s", back_note)
+            say(back_note)
+            if res is not None:
+                res.warnings.append(back_note)
+        _RUNNING -= 1
         unlock = getattr(lock, "unlock", None)
         if callable(unlock):
             unlock()

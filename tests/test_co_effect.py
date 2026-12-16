@@ -227,3 +227,36 @@ def test_dialog_builds(qtbot=None):
     assert "Applied" in d._verdict.text()
     d._show_result("Tuning is running.")
     assert "Tuning" in d._verdict.text()
+
+
+def test_per_core_limits_are_lifted_for_the_check_and_back_after_the_co_restore():
+    rig = Rig(power_gain=0.06)
+    order = []
+
+    def write(vals):
+        order.append(("co", dict(vals)))
+        return rig.write(vals)
+
+    res = run(
+        rig,
+        writer=write,
+        previous=lambda: {0: -10},
+        lift_limits=lambda: (order.append("lift"), (True, "lifted"))[1],
+        put_back_limits=lambda: (order.append("back"), (True, ""))[1],
+    )
+    assert order[0] == "lift" and order[-1] == "back" and order[-2] == ("co", {0: -10})
+    assert not ce.running() and res.verdict == ce.APPLIED
+
+
+def test_the_check_refuses_when_the_limits_cannot_be_lifted():
+    rig = Rig()
+    lock = Lock()
+    with pytest.raises(ce.CoEffectError, match="not starting"):
+        run(rig, lock=lock, lift_limits=lambda: (False, "Per-core clock limits not set; not starting"))
+    assert rig.writes == [] and lock.unlocked
+
+
+def test_a_failed_put_back_is_a_warning_of_the_check():
+    rig = Rig(power_gain=0.06)
+    res = run(rig, put_back_limits=lambda: (False, "Per-core clock limits could not be put back"))
+    assert "Per-core clock limits could not be put back" in res.warnings

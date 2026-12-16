@@ -1701,9 +1701,12 @@ class TunerTab(QWidget):
         backend = self._get_backend()
         if backend is None:
             return
+        if not core_limits_prompt.clear_for_run(self):
+            return
         self._engine.stop_temperature_c = float(self._stop_temp_spin.value())
         self._engine.validate_profile(self._engine.session_id)
         if self._engine.status not in ACTIVE_STATUSES:
+            core_limits_prompt.put_back(self)  # it did not start: the limits come back now
             QMessageBox.warning(
                 self,
                 "Validation Did Not Start",
@@ -2527,3 +2530,8 @@ class TunerTab(QWidget):
     @property
     def is_running(self) -> bool:
         return self._engine is not None and self._engine.status in ACTIVE_STATUSES
+
+    @property
+    def has_open_run(self) -> bool:
+        """Running, or paused in this window (the session waits for Resume)."""
+        return self._engine is not None and self._engine.status in (*ACTIVE_STATUSES, "paused")
