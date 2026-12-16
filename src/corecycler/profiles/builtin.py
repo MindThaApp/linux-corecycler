@@ -31,7 +31,7 @@ BUILTIN_DIR_NAME = "zensmu-builtin"
 READ_ONLY_TIP = "Stock is built in and read-only. Use Duplicate to make a copy you can edit."
 NOT_READ = (
     "This PC's default power limits aren't recorded yet. They're recorded the first time ZenWatt "
-    "starts after a boot with no profile applied at boot."
+    "starts after a boot with no profile applied at boot. Open ZenWatt within 10 minutes of a restart to record them."
 )
 
 # Profile field -> stock_values key, with the name shown to the user.

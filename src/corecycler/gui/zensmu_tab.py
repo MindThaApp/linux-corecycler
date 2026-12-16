@@ -39,7 +39,7 @@ from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
-from corecycler.power import fmax_floor, os_power_mode, stock_values, zenwatt_profile
+from corecycler.power import fmax_floor, os_power_mode, power_writes, stock_values, zenwatt_profile
 from corecycler.power.boot_profile import HELPER_TOO_OLD, BootProfile, BootProfileStatus, summary_text
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
@@ -345,6 +345,7 @@ class ZenSmuTab(QWidget):
         self._last_pbo: PboInfo | None = None
         self._last_persist: dict | None = None
         self._defaults_done = False
+        power_writes.start_tracking()  # first start of this version: note the boot and the uptime
         self._zensmu_on: bool | None = None
         self._drift_off = False  # the user chose a value that differs from the startup one
         self._zen = zen or ZenSmu()

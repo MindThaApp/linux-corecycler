@@ -503,6 +503,7 @@ PBO = MagicMock(ppt_w=160.0, tdc_a=200.0, edc_a=None, tctl_c=100.0, scalar=1.0)
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     monkeypatch.setattr(power_writes, "boot_id", lambda: "boot-2")
+    monkeypatch.setattr(power_writes, "uptime_s", lambda: 120.0)  # opened soon after the restart
     return tmp_path / "data"
 
 
@@ -634,3 +635,62 @@ def test_stock_at_boot_snapshot_has_no_power_values(panel):
     assert all(getattr(boot, a) is None for a in builtin.POWER_ATTRS)
     assert boot.cpu_result == STOCK_CPU and boot.os_power_mode == "balanced" and boot.igpu_max_mhz == 2900
     assert panel.stock_snapshot().stapm_w == 120  # Apply still uses the recorded values
+
+
+def _earlier_tracking(board, boot="boot-0", up=50.0):
+    board.mkdir(parents=True, exist_ok=True)
+    (board / power_writes.TRACKING_NAME).write_text(json.dumps({"boot_id": boot, "uptime_s": up}))
+
+
+def test_tracking_started_in_an_earlier_boot_is_clean_at_any_uptime(board, monkeypatch):
+    _earlier_tracking(board)
+    monkeypatch.setattr(power_writes, "uptime_s", lambda: 86400.0)
+    assert _rec(board) is None
+
+
+def test_first_start_this_boot_soon_after_restart_is_clean(board):
+    assert _rec(board) is None
+    tracking = json.loads((board / power_writes.TRACKING_NAME).read_text())
+    assert tracking == {"boot_id": "boot-2", "uptime_s": 120.0}
+
+
+def test_first_start_this_boot_late_records_nothing(board, monkeypatch):
+    monkeypatch.setattr(power_writes, "uptime_s", lambda: 3600.0)  # older builds may have written before
+    assert "10 minutes" in _rec(board)
+    assert board_defaults.load(board) is None
+
+
+def test_tracking_is_never_replaced_once_started(board, monkeypatch):
+    _earlier_tracking(board, boot="boot-2", up=50.0)
+    monkeypatch.setattr(power_writes, "uptime_s", lambda: 9999.0)
+    power_writes.start_tracking(board)
+    assert json.loads((board / power_writes.TRACKING_NAME).read_text())["uptime_s"] == 50.0
+    assert _rec(board) is None  # started within 10 minutes of this boot
+
+
+def test_a_marker_that_could_not_be_written_makes_every_reading_unclean(board, monkeypatch):
+    monkeypatch.setattr(power_writes, "_UNMARKED", False)
+    monkeypatch.setattr(power_writes, "_atomic", MagicMock(side_effect=OSError("disk full")))
+    power_writes.mark(board)
+    assert power_writes.written_this_boot(board)
+    assert "power write" in _rec(board)
+
+
+def test_marker_temp_names_are_unique(board):
+    seen = []
+    real = power_writes.tempfile.mkstemp
+
+    def spy(*a, **k):
+        r = real(*a, **k)
+        seen.append(r[1])
+        return r
+
+    with patch.object(power_writes.tempfile, "mkstemp", spy):
+        power_writes.mark(board)
+        power_writes.mark(board)
+    assert len(set(seen)) == 2 and all(".tmp" in n for n in seen)
+    assert power_writes.written_this_boot(board)
+
+
+def test_the_refusal_names_the_ten_minute_window():
+    assert "within 10 minutes of a restart" in builtin.NOT_READ

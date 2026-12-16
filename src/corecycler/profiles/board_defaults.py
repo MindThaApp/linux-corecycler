@@ -82,6 +82,9 @@ def unclean_reason(
     """Why the current reading is not the firmware default, or None when it is clean."""
     if power_writes.written_this_boot(marker_base):
         return "a power write was made this boot"
+    problem = power_writes.tracking_problem(marker_base)
+    if problem:
+        return problem
     if remembered:
         return "values set from ZenWatt are recorded for this boot"
     if not isinstance(persist, dict):
@@ -121,6 +124,7 @@ def record_if_clean(
 ) -> str | None:
     """Store the live values when this reading is clean. Returns None when recorded, else why not.
     The file is replaced atomically, only from a clean reading, and never written otherwise."""
+    power_writes.start_tracking(base)
     boot = power_writes.boot_id()
     old = load(base)
     if old is not None and boot and old.get("boot_id") == boot:
