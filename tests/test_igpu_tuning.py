@@ -301,7 +301,7 @@ def test_find_tools_order_and_flags(tmp_path):
     have = {"vkmark": "/usr/bin/vkmark", "glmark2-wayland": "/usr/bin/glmark2-wayland", "llama-bench": "/b/llama-bench"}
     tools = gl.find_tools(have.get, llama_model=str(model), headless=lambda _b: True)
     assert list(tools) == [gl.VKMARK, gl.GLMARK2, gl.LLAMA]
-    assert tools[gl.VKMARK].argv[1:] == ("--present-mode", "immediate", "--run-forever", "--winsys", "headless")
+    assert tools[gl.VKMARK].argv[1:] == ("--present-mode", "mailbox", "--run-forever", "--winsys", "headless")
     assert "--off-screen" in tools[gl.GLMARK2].argv
     assert gl.pick_tool(gl.AUTO, tools).key == gl.VKMARK
     # llama-bench needs a model file; nothing found disables the mode

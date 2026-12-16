@@ -83,7 +83,9 @@ def find_tools(
     found: dict[str, LoadTool] = {}
     vk = which(VKMARK)
     if vk:
-        argv = [vk, "--present-mode", "immediate", "--run-forever"]
+        # Mailbox renders flat out without waiting for vsync and, unlike immediate,
+        # is offered by every driver tried (RADV headless lacks immediate).
+        argv = [vk, "--present-mode", "mailbox", "--run-forever"]
         if headless(vk):
             argv += ["--winsys", "headless"]
         found[VKMARK] = LoadTool(VKMARK, vk, tuple(argv))
