@@ -3,7 +3,9 @@
 zensmu cannot read the board's VRM/BIOS power ceilings; it only reports one
 when a write is clamped ("firmware clamped apu.stapm_w (req 140W cap 132)").
 Each such report is kept, so the power boxes can show when a value is above
-what this board accepts. Nothing here writes to the hardware.
+what this board accepts. The firmware's Fmax floor is learned the same way
+from a read-back (see corecycler.power.fmax_floor) and kept here too.
+Nothing here writes to the hardware.
 """
 
 from __future__ import annotations
@@ -43,22 +45,41 @@ def load(path: Path | None = None) -> dict[str, int]:
     return {str(k): int(v) for k, v in data.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0}
 
 
-def record(message: str, path: Path | None = None) -> dict[str, int]:
-    """Keep any ceilings a zensmu message reports; returns what it found."""
-    found = parse(message)
-    if not found:
-        return found
+def _store(known: dict[str, int], path: Path) -> None:
     from corecycler.config.paths import atomic_write
 
-    path = path or default_path()
-    known = load(path)
-    known.update(found)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, json.dumps(known, indent=2, sort_keys=True))
     except OSError as e:  # the write that reported it already happened
         log.info("Board limits not saved: %s", e)
+
+
+def record(message: str, path: Path | None = None) -> dict[str, int]:
+    """Keep any ceilings a zensmu message reports; returns what it found."""
+    found = parse(message)
+    if not found:
+        return found
+    path = path or default_path()
+    known = load(path)
+    known.update(found)
+    _store(known, path)
     return found
+
+
+def remember(key: str, value: int | None, path: Path | None = None) -> None:
+    """Keep one learned value under ``key``; None forgets it."""
+    path = path or default_path()
+    known = load(path)
+    if value is None:
+        if key not in known:
+            return
+        known.pop(key)
+    elif known.get(key) == int(value):
+        return
+    else:
+        known[key] = int(value)
+    _store(known, path)
 
 
 def over(field: str, value: float, path: Path | None = None) -> int | None:

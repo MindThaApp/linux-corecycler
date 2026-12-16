@@ -183,7 +183,7 @@ class ProfilesPanel(QGroupBox):
             ("Name", self._name),
             ("CPU result", self._cpu),
             ("GPU result", self._gpu),
-            ("Fmax", self._fmax),
+            ("Fmax", limit_hint.with_fmax_hint(self._fmax)),
             ("iGPU cap", ig),
             ("STAPM", limit_hint.with_hint(self._stapm, "stapm")),
             ("Slow PPT", limit_hint.with_hint(self._slow, "slow")),

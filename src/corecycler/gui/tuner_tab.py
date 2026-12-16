@@ -1065,7 +1065,8 @@ class TunerTab(QWidget):
         form.addRow("Use profile:", self._session_profile_combo)
         self._session_fmax_spin = _LeaveSpin(FMAX_MIN_MHZ, FMAX_MAX_MHZ, " MHz", 25)
         self._session_fmax_spin.setToolTip("Fmax (maximum boost clock) for this session; needs ZenSMU.")
-        form.addRow("Fmax:", self._session_fmax_spin)
+        # The session sets the SMU only: below the firmware floor it runs at the floor.
+        form.addRow("Fmax:", limit_hint.with_fmax_hint(self._session_fmax_spin, linux_limit=False))
         power_row = QHBoxLayout()
         self._session_power_spins = []
         for label, key in (("STAPM", "stapm"), ("Slow", "slow"), ("Fast", "fast")):

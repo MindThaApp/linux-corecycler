@@ -12,6 +12,7 @@ from corecycler.engine.freq_cap import FreqCapper, restore_stale, target_khz
 
 MAX = 5_187_500
 MIN = 625_000
+_REAL_DEFAULT_PATH = freq_cap.default_state_path  # before the autouse isolation swaps it
 
 
 def make_sysfs(tmp_path, cpus=(0, 16), *, scaling_min: int | None = 2_000_000, current: int = MAX):
@@ -190,4 +191,4 @@ class TestStaleCapAtStartup:
 
     def test_default_record_lives_with_the_other_user_state(self, monkeypatch, tmp_path):
         monkeypatch.setattr("corecycler.config.paths.user_home", lambda: tmp_path)
-        assert freq_cap.default_state_path() == tmp_path / ".local" / "share" / "corecycler" / "freq_caps.json"
+        assert _REAL_DEFAULT_PATH() == tmp_path / ".local" / "share" / "corecycler" / "freq_caps.json"

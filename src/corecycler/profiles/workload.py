@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import atomic_write
-from corecycler.power import cpu_online
+from corecycler.power import cpu_online, fmax_floor
 from corecycler.power.zensmu import (
     APU_MODES,
     CO_RESET,
@@ -29,6 +29,7 @@ from corecycler.profiles.results import STOCK_CPU, STOCK_GPU, TuningResult, find
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+    from corecycler.engine.freq_cap import FreqCapper
     from corecycler.power.igpu_clock import IgpuClock
 
 log = logging.getLogger(__name__)
@@ -272,6 +273,7 @@ class Step:
     argv: tuple[str, ...] | None = None  # a zensmu write
     igpu: tuple | None = None  # ("set_max", mhz) | ("reset",)
     cores: str | None = None  # a cpu_online mode
+    fmax: int | None = None  # the requested Fmax (written through fmax_floor)
 
 
 @dataclass(frozen=True)
@@ -318,7 +320,13 @@ def plan_apply(
     # CPU domain
     fmax_step = None
     if cur.fmax_mhz is None or cur.fmax_mhz != profile.fmax_mhz:
-        fmax_step = Step(f"Set Fmax to {profile.fmax_mhz} MHz", tuple(pbo_set_args({"fmax": profile.fmax_mhz})))
+        # Below the firmware floor: the SMU takes the floor and a Linux clock
+        # limit holds the requested value (corecycler.power.fmax_floor).
+        smu, limit = fmax_floor.split(profile.fmax_mhz, fmax_floor.floor_mhz())
+        label = f"Set Fmax to {profile.fmax_mhz} MHz" + (
+            f" (firmware floor {smu} MHz plus Linux clock limit {limit} MHz)" if limit else ""
+        )
+        fmax_step = Step(label, tuple(pbo_set_args({"fmax": smu})), fmax=profile.fmax_mhz)
     cpu_offsets = {int(k): v for k, v in cpu.offsets.items() if k.lstrip("-").isdigit()}
     if cpu.stock or not cpu_offsets:
         co_cpu = Step("Reset core offsets to stock", tuple(CO_RESET))
@@ -394,6 +402,7 @@ def apply(
     current: CurrentState | None = None,
     card_max_mhz: int | None = None,
     cpu_base: Path | None = None,
+    capper: FreqCapper | None = None,
 ) -> ApplyReport:
     """Preview (optional) then write each step; on the first failure roll back."""
     if (is_tuning or default_is_tuning)():
@@ -422,7 +431,10 @@ def apply(
                 return report
             report.done.append(s.label)
             continue
-        if s.argv is not None:
+        if s.fmax is not None:
+            r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme)
+            ok, text = r.ok, r.message
+        elif s.argv is not None:
             ok, text = zensmu.run_write(list(s.argv), allow_extreme=_extreme(s.argv, allow_extreme))
         elif s.igpu and s.igpu[0] == "set_max":
             ok, text = igpu.set_max(s.igpu[1])
@@ -431,6 +443,8 @@ def apply(
         if not ok:
             rb_ok, _ = zensmu.run_write(list(ROLLBACK), allow_extreme=allow_extreme)
             ig_ok, _ = igpu.reset()
+            # A Linux clock limit set by this apply must not outlive its Fmax.
+            rb_ok = fmax_floor.sync(zensmu, capper) and rb_ok
             report.ok = False
             report.rolled_back = rb_ok and ig_ok
             report.message = f"{s.label} failed: {text}. " + (

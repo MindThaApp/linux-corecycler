@@ -35,8 +35,10 @@ from PySide6.QtWidgets import (
 
 from corecycler.config.paths import user_home
 from corecycler.config.settings import load_settings
+from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
+from corecycler.power import fmax_floor
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
@@ -232,9 +234,12 @@ class ZenSmuTab(QWidget):
         igpu_boot: IgpuBoot | None = None,
         is_tuning: Callable[[], bool] | None = None,
         clock_guard: Callable[..., bool | None] | None = None,
+        capper: FreqCapper | None = None,
     ) -> None:
         super().__init__()
         self._is_tuning = is_tuning
+        # Holds an Fmax below the firmware floor as a Linux clock limit.
+        self._capper = capper
         # Asked before a clock goes above the proven one (gui.clock_raise_dialog).
         self._clock_guard = clock_guard
         # The iGPU CO this tab last applied (None = unknown), for the panic record.
@@ -480,13 +485,17 @@ class ZenSmuTab(QWidget):
         self._pbo_form = form
         self._pbo: dict[str, _Spin] = {}
         self._pbo_cap: dict[str, str] = {}
+        self._pbo_row: dict[str, QWidget] = {}
         for key, label, lo, hi, suffix, tip, cap in _PBO_FIELDS:
             sp = _Spin(lo, hi, suffix)
             sp.setToolTip(f"{tip} {_RESET_NOTE}")
             self._pbo[key] = sp
             self._pbo_cap[key] = cap
-            form.addRow(label, sp)
-            form.setRowVisible(sp, False)  # shown once read
+            # Fmax turns red below the firmware floor (Linux clock limit used).
+            row_w = limit_hint.with_fmax_hint(sp) if key == "fmax" else sp
+            self._pbo_row[key] = row_w
+            form.addRow(label, row_w)
+            form.setRowVisible(row_w, False)  # shown once read
         for key, val in _load_remembered().get("pbo", {}).items():
             if key in self._pbo and isinstance(val, (int, float)):
                 self._pbo[key].prefill(val)
@@ -894,6 +903,7 @@ class ZenSmuTab(QWidget):
         def work() -> None:
             data = {
                 "pbo": self._zen.pbo_get() if pbo_caps else None,
+                "fmax_limit": fmax_floor.limit_mhz(self._clock_capper()),
                 "persist": self._zen.persist_status(),
                 "profiles": self._zen.profile_list(self._profile_dir),
                 "igpu_clock": self._igpu_clock.read(),
@@ -933,7 +943,7 @@ class ZenSmuTab(QWidget):
         self._show_igpu_boot(data.get("igpu_boot"))
         self._show_igpu_clock(data.get("igpu_clock"), heal=True)
         pbo: PboInfo | None = data.get("pbo")
-        self._pbo_view.setText(_describe_pbo(pbo))
+        self._pbo_view.setText(_describe_pbo(pbo, data.get("fmax_limit")))
         if pbo is not None:
             self._pbo_prefilled = True
             for key, val in (
@@ -948,7 +958,11 @@ class ZenSmuTab(QWidget):
                 if val is not None and not sp.editing:
                     sp.prefill(round(val))
                 # Unreadable (None) still shows: "not readable" or the value set here this boot.
-                self._pbo_form.setRowVisible(sp, True)
+                self._pbo_form.setRowVisible(self._pbo_row[key], True)
+            limit = data.get("fmax_limit")
+            if limit is not None and not self._pbo["fmax"].editing:
+                # The SMU sits at the floor; the Fmax in force is the Linux limit.
+                self._pbo["fmax"].prefill(limit)
         self._persist_view.setText(_describe_persist(data.get("persist")))
         self._profiles = data.get("profiles") or []
         current = self._profile_combo.currentData()
@@ -999,25 +1013,63 @@ class ZenSmuTab(QWidget):
             _remember("apu", {k: v for k, v in values.items() if k not in _POWER_KEYS})
         limit_hint.refresh_all()  # the write may have taught a new ceiling
 
+    def _clock_capper(self) -> FreqCapper:
+        if self._capper is None:
+            self._capper = FreqCapper()
+        return self._capper
+
     def _apply_pbo(self) -> None:
         values = {k: sp.sent() for k, sp in self._pbo.items() if sp.isEnabled()}
         if all(v is None for v in values.values()):
             self._say("Nothing changed")
             return
-        args = pbo_set_args(values)
+        fmax = round(values["fmax"]) if values.get("fmax") is not None else None
+        smu_values = dict(values)
+        extra = ""
+        if fmax is not None:
+            smu, limit = fmax_floor.split(fmax, fmax_floor.floor_mhz())
+            smu_values["fmax"] = smu
+            if limit is not None:
+                extra = (
+                    f"Fmax {fmax} MHz is below the firmware floor of {smu} MHz. Fmax is set to {smu} MHz and "
+                    f"every CPU gets a Linux clock limit of {limit} MHz (scaling_max_freq), undone when Fmax "
+                    "is raised to the floor or above, on reset, and after a reboot."
+                )
+        args = pbo_set_args(smu_values)
 
         def write() -> bool:
-            ok = self._run_confirmed("Apply PBO", args)
+            ok = self._run_confirmed("Apply PBO", args, extra)
             if ok:
                 for sp in self._pbo.values():
                     sp.settle()
                 _remember("pbo", values)
+                if fmax is not None:
+                    self._finish_fmax(fmax, smu_values["fmax"])
             return ok
 
         self._guarded(write, new_fmax=values.get("fmax"))
 
+    def _finish_fmax(self, requested: int, smu: int) -> None:
+        """After the SMU write: learn the floor, set or lift the Linux limit."""
+        back = fmax_floor.read_fmax(self._zen)
+        fmax_floor.learn(smu, back)
+        res = fmax_floor.finish(self._zen, requested, smu, back, self._clock_capper())
+        self._say(res.message)
+        limit_hint.refresh_all()  # the read-back may have taught the floor
+        self._refresh_slow()
+
+    def _lift_fmax_limit(self, reset: bool) -> None:
+        """A reset lifts the Linux clock limit; a rollback or profile apply
+        lifts it when the live Fmax no longer stands for it."""
+        capper = self._clock_capper()
+        ok = fmax_floor.lift(capper) if reset else fmax_floor.sync(self._zen, capper)
+        if not ok:
+            self._say("The Linux clock limit could not be lifted; it is retried at the next start")
+        self._refresh_slow()
+
     def _reset_pbo(self) -> None:
-        self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits.")
+        if self._run_confirmed("Reset PBO", PBO_RESET, "Restores the fused factory PBO limits."):
+            self._lift_fmax_limit(reset=True)
 
     def _apply_shaper_all(self) -> None:
         v = self._sh_all.sent()
@@ -1064,10 +1116,14 @@ class ZenSmuTab(QWidget):
         if path is None or not self._validate_profile():
             return
         args = ["profile", "apply", str(path)]
-        self._guarded(
-            lambda: self._run_confirmed("Apply profile", args, f"Applies {path.name} to the hardware."),
-            new_fmax=profile_fmax(path),
-        )
+
+        def write() -> bool:
+            ok = self._run_confirmed("Apply profile", args, f"Applies {path.name} to the hardware.")
+            if ok:
+                self._lift_fmax_limit(reset=False)
+            return ok
+
+        self._guarded(write, new_fmax=profile_fmax(path))
 
     def _save_profile(self, per_core: dict[int, int] | None) -> None:
         name = self._profile_name.text().strip() or "corecycler"
@@ -1121,20 +1177,24 @@ class ZenSmuTab(QWidget):
         )
 
     def _rollback(self) -> None:
-        self._run_confirmed("Rollback", ROLLBACK, "Restores the state saved before the last change.")
+        if self._run_confirmed("Rollback", ROLLBACK, "Restores the state saved before the last change."):
+            self._lift_fmax_limit(reset=False)
 
     def _reset_boot(self) -> None:
-        self._run_confirmed("Reset to boot baseline", RESET_BASELINE, "Restores the boot-time snapshot.")
+        if self._run_confirmed("Reset to boot baseline", RESET_BASELINE, "Restores the boot-time snapshot."):
+            self._lift_fmax_limit(reset=True)
 
     def _reset_stock(self) -> None:
-        self._run_confirmed("Reset to stock", RESET_STOCK, "Reverts CO, Shaper, scalar, PBO and APU limits to factory.")
+        text = "Reverts CO, Shaper, scalar, PBO and APU limits to factory."
+        if self._run_confirmed("Reset to stock", RESET_STOCK, text):
+            self._lift_fmax_limit(reset=True)
 
     def closeEvent(self, event) -> None:
         self._timer.stop()
         super().closeEvent(event)
 
 
-def _describe_pbo(pbo: PboInfo | None) -> str:
+def _describe_pbo(pbo: PboInfo | None, fmax_limit: int | None = None) -> str:
     if pbo is None:
         return "PBO state: unknown"
 
@@ -1144,6 +1204,7 @@ def _describe_pbo(pbo: PboInfo | None) -> str:
     lines = [
         f"Active: PPT {f(pbo.ppt_w, ' W')}, TDC {f(pbo.tdc_a, ' A')}, EDC {f(pbo.edc_a, ' A')}, "
         f"Tctl {f(pbo.tctl_c, ' C')}; scalar {f(pbo.scalar, 'x')}, Fmax {f(pbo.fmax_mhz, ' MHz')}"
+        + (f" (firmware floor) + Linux clock limit {fmax_limit} MHz" if fmax_limit else "")
     ]
     if pbo.fused:
         lines.append("Fused: " + ", ".join(f"{k} {v}" for k, v in pbo.fused.items() if v is not None))
