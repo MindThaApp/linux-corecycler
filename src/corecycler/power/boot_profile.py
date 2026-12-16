@@ -204,18 +204,23 @@ def holds(ceiling_khz: int) -> bool:
     return mhz is not None and ceiling_khz // 1000 == mhz
 
 
-def status_text(boot: BootProfileStatus, igpu_enabled: bool = False, igpu_mhz: int | None = None) -> str:
-    """The line the ZenSMU tab shows for the profile used at boot."""
-    if boot.name is None:
-        if igpu_enabled and igpu_mhz is not None:
-            return (
-                f"At boot: no ZenWatt profile. iGPU startup cap {igpu_mhz} MHz was set before boot profiles; "
-                "save a profile and use it at boot to keep it."
-            )
-        return "At boot: no ZenWatt profile."
-    bits = [f"CPU clock limit {boot.cpu_mhz} MHz" if boot.cpu_mhz else "no CPU clock limit"]
-    bits.append(f"iGPU {boot.igpu_mhz} MHz" if boot.igpu_mhz else "iGPU automatic")
-    return f"At boot: {boot.name} ({', '.join(bits)})."
+def summary_text(boot: BootProfileStatus, igpu=None, zensmu_on: bool | None = None) -> str:
+    """One line: what is applied at boot and after sleep, and where it comes from.
+
+    ``igpu`` is the iGPU startup cap status (igpu_boot.BootStatus) and
+    ``zensmu_on`` whether zensmu-apply.service is enabled (None: unknown).
+    """
+    bits = [f"profile {boot.name}" if boot.name else "no ZenWatt profile"]
+    if zensmu_on is not None:
+        bits.append("ZenSMU limits on" if zensmu_on else "ZenSMU limits off")
+    if igpu is not None and igpu.enabled and igpu.mhz is not None:
+        every = f"re-checked every {igpu.check_minutes} min" if igpu.check_minutes else "no re-check"
+        legacy = "" if boot.name else ", set before boot profiles"
+        bits.append(f"iGPU max {igpu.mhz} MHz ({every}{legacy})")
+    else:
+        bits.append("iGPU automatic")
+    bits.append(f"CPU clock limit {boot.cpu_mhz} MHz" if boot.cpu_mhz else "no CPU clock limit")
+    return "At boot: " + " \u00b7 ".join(bits)
 
 
 def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> int:

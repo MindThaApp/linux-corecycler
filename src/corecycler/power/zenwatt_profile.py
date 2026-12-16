@@ -153,7 +153,7 @@ class Steps:
         return " ".join(parts) or "Nothing to do"
 
 
-def _run_steps(steps: list[tuple[str, Callable[[], tuple[bool, str]]]], res: Steps | None = None) -> Steps:
+def run_steps(steps: list[tuple[str, Callable[[], tuple[bool, str]]]], res: Steps | None = None) -> Steps:
     res = res or Steps()
     for i, (name, fn) in enumerate(steps):
         try:
@@ -207,7 +207,7 @@ def apply_now(
                 return True, ""
             return False, "the Linux clock limit could not be lifted; it is retried at the next start"
 
-        return _run_steps([("ZenSMU profile", toml_step), ("clock limit check", sync)])
+        return run_steps([("ZenSMU profile", toml_step), ("clock limit check", sync)])
 
     def clock_step() -> tuple[bool, str]:
         limit = extras.cpu_clock_limit_mhz
@@ -228,7 +228,7 @@ def apply_now(
 
     limit = extras.cpu_clock_limit_mhz
     igpu = extras.igpu_max_mhz
-    return _run_steps(
+    return run_steps(
         [
             ("ZenSMU profile", toml_step),
             (f"CPU clock limit {limit} MHz" if limit else "CPU clock limit off", clock_step),
@@ -280,7 +280,7 @@ def set_boot(
 
     igpu = f"iGPU startup cap {extras.igpu_max_mhz} MHz" if extras.igpu_max_mhz else "iGPU startup cap off"
     cpu = extras.cpu_clock_limit_mhz
-    return _run_steps(
+    return run_steps(
         [
             ("ZenSMU boot profile", persist),
             (igpu, igpu_step),
@@ -303,7 +303,7 @@ def _check_name(name: str) -> str | None:
     return None
 
 
-def _same(a: Path | str | None, b: Path) -> bool:
+def same_file(a: Path | str | None, b: Path) -> bool:
     if a is None:
         return False
     try:
@@ -322,7 +322,7 @@ def rename(toml: Path, new_name: str, boot_source: Path | str | None = None) -> 
     err = _check_name(new_name)
     if err:
         return False, err, None
-    if _same(boot_source, toml):
+    if same_file(boot_source, toml):
         return False, "This profile is used at boot; set another boot profile first, then rename it", None
     new = toml.with_name(new_name.strip() + ".toml")
     if new == toml:
@@ -369,7 +369,7 @@ def trash(
 ) -> tuple[bool, str]:
     """Move the TOML and its sidecar to the desktop Trash (``gio trash``), never a
     permanent delete. Refused for the profile used at boot."""
-    if _same(boot_source, toml):
+    if same_file(boot_source, toml):
         return False, "This profile is used at boot; set another boot profile first, then delete it"
     gio = shutil.which("gio")
     if gio is None:

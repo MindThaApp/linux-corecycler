@@ -99,8 +99,8 @@ def test_advanced_group_collapsed_by_default(qapp):
     assert not tab._groups["live"].isHidden()
     tab._adv_toggle.setChecked(True)
     assert not tab._adv_body.isHidden()
-    # Boot options stay inside the iGPU clock group.
-    assert tab._groups["igpu_clock"].isAncestorOf(tab._igpu_boot_chk)
+    # The startup cap line stays inside the iGPU clock group; it is set by the boot profile.
+    assert tab._groups["igpu_clock"].isAncestorOf(tab._igpu_enforced_lbl)
 
 
 def test_boot_profiles_group_renamed(qapp):

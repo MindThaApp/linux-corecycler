@@ -75,14 +75,16 @@ class TestZenSmuTab:
         assert tab._groups["advanced"].title() == "Live on the chip (applies now)"
         assert tab._workload_panel._editor_box.title() == "Saved in profile (applies when the profile is applied)"
 
-    def test_startup_cap_has_its_own_box_and_shows_the_conflict(self, qapp):
+    def test_startup_cap_follows_the_boot_profile_and_shows_the_conflict(self, qapp):
         tab = zensmu_tab(BootStatus(True, 2600, 5), live=2650)
         tab._show_igpu_boot(BootStatus(True, 2600, 5))
         tab._show_igpu_clock(_clock_state(2650))
-        assert tab._igpu_boot_box.title() == "Startup cap (kept across reboots)"
-        assert tab._igpu_boot_box.isAncestorOf(tab._igpu_boot_chk)
+        assert not hasattr(tab, "_igpu_boot_chk")  # no separate startup-cap setting any more
         assert "set back within 5 min" in tab._igpu_enforced_lbl.text()
-        assert "corecycler-igpu-clock-check" in tab._igpu_boot_box.toolTip()
+        assert "corecycler-igpu-clock-check" in tab._igpu_enforced_lbl.toolTip()
+        # The summary at the top says where the 2600 MHz every 5 min comes from.
+        assert "iGPU max 2600 MHz (re-checked every 5 min, set before boot profiles)" in tab._boot_summary.text()
+        assert tab._summary_stop_btn.isEnabled()
 
     def test_pbo_fmax_below_the_floor_is_red_with_the_floor(self, qapp):
         fmax_floor.learn(4000, 4150.0)
