@@ -6,6 +6,7 @@ import math
 import os
 import time
 
+from corecycler.config.paths import user_home
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -166,7 +167,7 @@ class HistoryDialog(QDialog):
             return
         name = "corecycler-monitor-history.csv" if all_sensors else "corecycler-monitor-" + self.sensor.currentText().replace(" · ", "-") \
             .replace(" ", "-").replace("/", "-").lower() + ".csv"
-        path, _ = QFileDialog.getSaveFileName(self, "Export history", os.path.join(os.path.expanduser("~"), name),
+        path, _ = QFileDialog.getSaveFileName(self, "Export history", os.path.join(user_home(), name),
                                               "CSV (*.csv)")
         if path:
             rows = self.recorder.export_csv(path, time.time() - self._range, ids)

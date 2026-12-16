@@ -68,6 +68,9 @@ def tiles(device: Device) -> list[list[str]]:
         s = _by_suffix(device, "/signal")
         if s:
             out.append([s[0].id])
+    elif device.id == "power":        # added for CoreCycler: APU power split and zensmu limits
+        out += [[i] for i in ("power/split/package", "power/split/cpu", "power/split/gpu", "power/limit/stapm/used")
+                if device.reading(i)]
     else:
         temps = [r for g in device.groups for r in g.readings if r.kind == Kind.TEMP][:3]
         fans = [r for g in device.groups for r in g.readings if r.kind == Kind.FAN and r.value][:2]
@@ -92,6 +95,11 @@ def summary(device: Device) -> str:
     elif k == DeviceKind.NETWORK:
         for r in _by_suffix(device, "/down", "/up"):
             parts.append(("↓ " if r.id.endswith("/down") else "↑ ") + format_reading(r))
+    elif device.id == "power":
+        for i in ("power/split/package", "power/limit/stapm/used"):
+            r = device.reading(i)
+            if r is not None:
+                parts.append(("pkg " if i.endswith("package") else "STAPM ") + format_reading(r))
     else:
         t = _first(device, Kind.TEMP)
         if t:
@@ -173,4 +181,6 @@ def default_widget(snap: Snapshot) -> list[str]:
         elif d.kind == DeviceKind.NETWORK and d.reading(f"{d.id}/link") and \
                 (d.reading(f"{d.id}/link").text or "").startswith("Connected"):
             ids += [r.id for r in _by_suffix(d, "/down", "/up")]
+        elif d.id == "power" and d.reading("power/split/package"):
+            ids.append("power/split/package")
     return ids[:8]

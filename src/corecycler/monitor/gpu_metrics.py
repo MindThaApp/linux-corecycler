@@ -39,7 +39,7 @@ class PowerSplit:
     package_w: float
     cpu_w: float
     gpu_w: float
-    core_w: tuple[float | None, ...]       # per core slot; None = the slot is not reported
+    core_w: tuple[float | None, ...]  # per core slot; None = the slot is not reported
 
     @property
     def rest_w(self) -> float:
@@ -57,8 +57,9 @@ def parse_metrics(blob: bytes) -> PowerSplit | None:
     if _U32_NONE in (package, gpu, cpu):
         return None
     cores = struct.unpack_from(f"<{CORE_SLOTS}H", blob, OFF_CORES)
-    return PowerSplit(package / 1000.0, cpu / 1000.0, gpu / 1000.0,
-                      tuple(None if c == _U16_NONE else c / 1000.0 for c in cores))
+    return PowerSplit(
+        package / 1000.0, cpu / 1000.0, gpu / 1000.0, tuple(None if c == _U16_NONE else c / 1000.0 for c in cores)
+    )
 
 
 def find_amdgpu_metrics(drm_root: str = DRM_ROOT) -> Path | None:

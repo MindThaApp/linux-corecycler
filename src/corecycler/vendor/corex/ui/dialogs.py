@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from corecycler.config.paths import user_home
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -143,7 +144,7 @@ class ReportDialog(QDialog):
 
     def _save(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save system report",
-                                              os.path.join(os.path.expanduser("~"), "corecycler-monitor-report.txt"),
+                                              os.path.join(user_home(), "corecycler-monitor-report.txt"),
                                               "Text (*.txt)")
         if not path:
             return

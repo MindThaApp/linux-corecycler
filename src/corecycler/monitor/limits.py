@@ -10,18 +10,20 @@ import json
 import subprocess
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-POLL_S = 1.0               # never more often than this
-STALE_S = 4.0              # an older reading is not shown
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+POLL_S = 1.0  # never more often than this
+STALE_S = 4.0  # an older reading is not shown
 RUN_TIMEOUT_S = 2.0
-POWER_MARGIN = 0.03        # a value within 3% of its limit counts as "at the limit"
-HEAT_C = 94.0              # Tctl from this temperature up counts as heat-limited
+POWER_MARGIN = 0.03  # a value within 3% of its limit counts as "at the limit"
+HEAT_C = 94.0  # Tctl from this temperature up counts as heat-limited
 
 # zensmu key prefix -> label
-LIMITS = (("stapm", "STAPM (sustained)"), ("slow", "Slow PPT"), ("ppt", "Fast PPT"),
-          ("apu_slow", "APU slow PPT"))
+LIMITS = (("stapm", "STAPM (sustained)"), ("slow", "Slow PPT"), ("ppt", "Fast PPT"), ("apu_slow", "APU slow PPT"))
 
 POWER, HEAT, NONE = "power", "heat", "none"
 
@@ -44,9 +46,9 @@ class LimitRow:
 
 @dataclass(frozen=True)
 class LimitState:
-    kind: str                       # POWER / HEAT / NONE
-    text: str                       # badge text
-    detail: str                     # tooltip
+    kind: str  # POWER / HEAT / NONE
+    text: str  # badge text
+    detail: str  # tooltip
     rows: tuple[LimitRow, ...] = ()  # the limits that are at their ceiling
 
 
@@ -65,8 +67,9 @@ def parse_limits(data: dict) -> list[LimitRow]:
     return rows
 
 
-def limit_state(rows: list[LimitRow], tctl_c: float | None, heat_c: float = HEAT_C,
-                margin: float = POWER_MARGIN) -> LimitState:
+def limit_state(
+    rows: list[LimitRow], tctl_c: float | None, heat_c: float = HEAT_C, margin: float = POWER_MARGIN
+) -> LimitState:
     """What limits the chip right now: heat first (it cannot be tuned away with a power limit), then power."""
     hit = tuple(r for r in rows if r.at_limit(margin))
     names = ", ".join(r.label for r in hit)
@@ -75,14 +78,14 @@ def limit_state(rows: list[LimitRow], tctl_c: float | None, heat_c: float = HEAT
         return LimitState(HEAT, "heat-limited", f"Tctl is {tctl_c:.0f} C (at or above {heat_c:.0f} C).{extra}", hit)
     if hit:
         return LimitState(POWER, "power-limited", f"At the limit (within {margin:.0%}): {names}.", hit)
-    return LimitState(NONE, "within limits", "No power limit is reached and Tctl is below "
-                                             f"{heat_c:.0f} C.")
+    return LimitState(NONE, "within limits", f"No power limit is reached and Tctl is below {heat_c:.0f} C.")
 
 
 def run_telemetry(binary: str) -> dict | None:
     try:
-        proc = subprocess.run([binary, "telemetry", "--json"], capture_output=True, text=True,
-                              timeout=RUN_TIMEOUT_S, check=False)
+        proc = subprocess.run(
+            [binary, "telemetry", "--json"], capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False
+        )
         data = json.loads(proc.stdout) if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -92,11 +95,16 @@ def run_telemetry(binary: str) -> dict | None:
 class TelemetryPoller:
     """Runs ``zensmu telemetry --json`` about once a second on a background thread."""
 
-    def __init__(self, binary: str | None, runner: Callable[[str], dict | None] = run_telemetry,
-                 interval_s: float = POLL_S, min_interval_s: float = POLL_S):
+    def __init__(
+        self,
+        binary: str | None,
+        runner: Callable[[str], dict | None] = run_telemetry,
+        interval_s: float = POLL_S,
+        min_interval_s: float = POLL_S,
+    ):
         self.binary = binary
         self._runner = runner
-        self._interval = max(interval_s, min_interval_s)       # tests lower the floor, the app never does
+        self._interval = max(interval_s, min_interval_s)  # tests lower the floor, the app never does
         self._latest: tuple[float, dict] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None

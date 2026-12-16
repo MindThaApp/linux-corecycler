@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from corecycler.monitor import hw_source, limits
-from corecycler.vendor.corex.core.model import Snapshot
+
+if TYPE_CHECKING:
+    from corecycler.vendor.corex.core.model import Snapshot
 
 
 @dataclass(frozen=True)
 class CoreRow:
     core_id: int
-    clock_mhz: float | None      # highest clock of its threads
-    load_pct: float | None       # busiest of its threads
+    clock_mhz: float | None  # highest clock of its threads
+    load_pct: float | None  # busiest of its threads
     power_w: float | None
 
 
@@ -67,6 +70,7 @@ def core_rows(snap: Snapshot, topology) -> list[CoreRow]:
         clocks = [r.value for t in threads if (r := snap.reading(f"cpu/clock/{t}")) and r.value is not None]
         loads = [r.value for t in threads if (r := snap.reading(f"cpu/load/{t}")) and r.value is not None]
         power = snap.reading(hw_source.core_power_id(slot))
-        rows.append(CoreRow(cid, max(clocks) if clocks else None, max(loads) if loads else None,
-                            power.value if power else None))
+        rows.append(
+            CoreRow(cid, max(clocks) if clocks else None, max(loads) if loads else None, power.value if power else None)
+        )
     return rows

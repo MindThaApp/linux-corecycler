@@ -22,7 +22,7 @@ class Settings:
     labels: dict[str, str] = field(default_factory=dict)          # reading id -> user label
     widget_readings: list[str] | None = None                      # None = pick on first run
     widget_pos: list[int] | None = None
-    widget_visible: bool = True
+    widget_visible: bool = False
     widget_opacity: float = 0.92                                  # before 2.2: became widget_style background
     widget_style: dict = field(default_factory=dict)              # look and layout, see ui/overlay.py
     last_page: str = "overview"
