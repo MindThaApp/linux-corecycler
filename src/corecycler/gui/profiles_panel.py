@@ -134,6 +134,15 @@ class _OptSpin(QSpinBox):
         self.setValue(self._lo - 1 if v is None else max(self._lo, min(self.maximum(), round(v))))
 
 
+def _has_comments(toml: Path) -> bool:
+    """True when a profile file holds comments, which a save does not keep."""
+    try:
+        text = toml.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return any(line.lstrip().startswith("#") for line in text.splitlines())
+
+
 class _Section(QWidget):
     """A titled part of the editor that folds away."""
 
@@ -710,6 +719,16 @@ class ProfilesPanel(QGroupBox):
 
     def _save(self) -> None:
         prof = self._from_editor()
+        if self._editing is not None and _has_comments(self._editing):
+            ask = QMessageBox.question(
+                self,
+                "Save profile",
+                f"{self._editing.name} has comments. Saving writes the file anew without them. Save?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ask != QMessageBox.StandardButton.Yes:
+                return
         try:
             if self._editing is None:
                 path = store.create(self._dir, prof, self._results, self._target())

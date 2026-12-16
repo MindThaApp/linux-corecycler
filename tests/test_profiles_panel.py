@@ -353,3 +353,17 @@ def test_profile_buttons_are_short_with_tooltips(panel):
             continue
         assert btn.toolTip(), btn.text()
         assert len(btn.text()) <= 12, btn.text()
+
+
+def test_saving_a_file_with_comments_asks_first(panel, tmp_path):
+    path = tmp_path / "profiles" / "daily.toml"
+    path.write_text("# my notes\n" + BOOT_TOML)
+    panel.reload()
+    _select(panel, "daily")
+    panel._spins["stapm"].setValue(100)
+    with patch(Q, return_value=NO):
+        panel._save()
+    assert path.read_text().startswith("# my notes")
+    with patch(Q, return_value=YES):
+        panel._save()
+    assert _get(tmp_path, "daily").stapm_w == 100
