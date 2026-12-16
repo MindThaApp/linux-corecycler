@@ -93,14 +93,26 @@ def _build(
     monkeypatch.setattr(mw, "MSRReader", MagicMock)
     monkeypatch.setattr(mw, "HWMonReader", MagicMock)
     monkeypatch.setattr(mw, "read_core_frequencies", lambda: {0: 4500.0, 1: 4400.0})
-    return mw.MainWindow()
+    win = mw.MainWindow()
+    _built.append(win)
+    return win
+
+
+_built: list = []
+
+
+@pytest.fixture(autouse=True)
+def _shutdown_windows():
+    """Join the sensor thread of every window a test built, or Qt aborts at exit."""
+    yield
+    while _built:
+        _built.pop()._hw_monitor_tab.shutdown()
 
 
 @pytest.fixture
 def window(monkeypatch, tmp_path, db):
     win = _build(monkeypatch, tmp_path, db=db)
     yield win
-    win._hw_monitor_tab.shutdown()  # join the sensor thread a test may have started
     win._history_db = None
 
 
