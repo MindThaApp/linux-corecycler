@@ -188,33 +188,54 @@ The setup installs:
 | What | Where |
 |---|---|
 | Group `zenwatt`, your user added to it | `/etc/group` |
-| Root-owned helper (a copy; the app's own folder is never run as root) | `/usr/local/lib/zenwatt/zenwatt-helper` |
-| udev rule: re-applies permissions when `ryzen_smu`, the GPU or RAPL appear | `/etc/udev/rules.d/70-zenwatt.rules` |
-| Boot oneshot: applies them at boot | `/etc/systemd/system/zenwatt-perms.service` |
-| polkit action + rule: the group may run the helper's zensmu and power-mode commands, and switch power-profiles-daemon modes, without a password | `/usr/share/polkit-1/actions/io.github.mindthaapp.zenwatt.policy`, `/etc/polkit-1/rules.d/70-zenwatt.rules` |
+| Three root-owned copies of one helper (the app's own folder is never run as root) | `/usr/local/lib/zenwatt/zenwatt-hw`, `zenwatt-extreme`, `zenwatt-admin` |
+| udev rule (GPU) and boot oneshot that apply the file permissions | `/etc/udev/rules.d/70-zenwatt.rules`, `/etc/systemd/system/zenwatt-perms.service` |
+| polkit actions and rule | `/usr/share/polkit-1/actions/io.github.mindthaapp.zenwatt.policy`, `/etc/polkit-1/rules.d/70-zenwatt.rules` |
 
-Group `zenwatt` gets write access (owner stays root) to `ryzen_smu_drv/{smu_args,rsmu_cmd,
-mp1_smu_cmd,hsmp_smu_cmd,smn}`, `cpuN/cpufreq/scaling_max_freq`, `cpuN/online`,
-`smt/control`, and on amdgpu `pp_od_clk_voltage` and `power_dpm_force_performance_level`;
-read access to `intel-rapl:*/energy_uj`. A udev rule alone cannot chgrp sysfs attributes
-that a driver creates after the event on every kernel, and tmpfiles.d runs once, early, and
-misses module reloads; so a udev `RUN` (module, GPU, RAPL add events) plus a boot oneshot
-both call the same idempotent `zenwatt-helper perms`.
+Each helper program does one class of work and has its own polkit action:
+
+| Program | Does | Password |
+|---|---|---|
+| `zenwatt-hw` | SMU commands from a fixed list (Curve Optimizer, PPT/TDC/EDC, scalar, boost limit) with range checks per CPU generation; reads the core-fuse SMN addresses only; zensmu writes within its safe limits; the OS power mode | none for group `zenwatt` in a local session (or a service without a session) |
+| `zenwatt-extreme` | zensmu writes with `--allow-extreme` | administrator, every time |
+| `zenwatt-admin` | boot services, the zensmu boot profile, setup and undo | administrator, every time |
+
+Group `zenwatt` gets write access (owner stays root) to `cpuN/cpufreq/scaling_max_freq`,
+`cpuN/online` (the workload profile's Cores option) and, on amdgpu, `pp_od_clk_voltage` and
+`power_dpm_force_performance_level`. The SMU mailbox (`smu_args`, `rsmu_cmd`, `mp1_smu_cmd`,
+`hsmp_smu_cmd`) and `smn` stay root-only: every SMU command goes through `zenwatt-hw`, so a
+program running as you can send only the listed commands with in-range values. `smt/control`
+stays root-only (SMT off switches the sibling threads off one by one) and so does the RAPL
+energy counter (a power side channel; the package power readout falls back to hwmon).
+
+The helper validates every argument with full-string matches, runs `zensmu` only from
+`/usr/bin` or `/usr/local/bin` when every path component is root-owned and not group- or
+world-writable (no symlinks), takes zensmu profiles and boot-service files on stdin (root
+never opens a path you name), and refuses a unit that would run a user-writable program,
+`PYTHONPATH` or pinned tool as root. ZenWatt's own boot and crash-resume services run as your
+user (`User=`, `SupplementaryGroups=zenwatt`), never as root.
+
+A remote desktop session (logind `Remote=yes`, no seat) is not "local" to polkit. When the
+setup runs from one it adds `--remote`, which lets group `zenwatt` use `zenwatt-hw` from
+remote sessions too.
 
 Not covered: `/dev/cpu/*/msr` needs `CAP_SYS_RAWIO` in the kernel, not file permissions,
 so clock-stretch and per-core MSR power stay root-only; `dmidecode` stays root-only. MCE
 detection falls back from `dmesg` to the kernel journal (groups `adm`/`systemd-journal`).
 
-Security: any program running as you can then change CPU power and voltage settings, like
-with other tuning tools. The energy counter is root-only by default because fine-grained
-readings are a power side channel; the group can read it after setup. Installing boot
-services still asks for the administrator password every time.
+Security: any program running as you can then change CPU power and voltage settings within
+the helper's limits, like with other tuning tools.
 
 Group membership starts at the next login; the app offers to restart itself with `sg
 zenwatt` to use it at once. **Remove setup** in the same dialog undoes everything (rules,
 helper, permissions back to root, your group membership; the group is deleted only if the
-setup created it and nobody else is in it). When the app is updated and the helper changes,
-the dialog offers **Update**.
+setup created it and nobody else is in it).
+
+Updates: the helper this app would install comes from the app's own folder, which you can
+write to, so ZenWatt never pushes an update. When its copy differs from the installed one,
+the status bar says "helper update available" and the dialog offers **Install update**,
+showing the source path and SHA-256 first; the installed helper keeps working until then.
+Packaged installs (deb, AUR, Nix) are the trusted source for the helper.
 
 A launcher without sudo (`corecycler access launcher APP_DIR PYTHON` prints one):
 
@@ -232,7 +253,10 @@ cd "$APP" && exec env CORECYCLER_TRUST_CO_WRITES=1 QT_QPA_PLATFORM="xcb;wayland"
   PYTHONPATH="$APP/src" "$PY" src/corecycler/main.py "$@"
 ```
 
-Running as root (the old `sudo` launcher) keeps working unchanged.
+Running as root (the old `sudo` launcher) keeps working unchanged. The password-free panic
+sudoers rule (`/etc/sudoers.d/corecycler-panic`) is legacy and can only be installed from a
+root run: it lets your user run the app's own Python as root. With the setup a shortcut can
+run `corecycler panic` as you instead.
 
 ### Grant it to your user by hand (no sudo)
 
