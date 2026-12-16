@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 from corecycler import service as svc
 from corecycler.engine.backends import gpu_load as gl
 from corecycler.engine.backends import llama_model
+from corecycler.gui import access_dialog
 from corecycler.gui import tuner_tab as tt
 from corecycler.gui.style import button_qss, font_mono, theme
 from corecycler.gui.widgets import limit_hint
@@ -583,6 +584,8 @@ class IgpuTab(QWidget):
 
     def apply_manual(self, value: int) -> bool:
         """Set the iGPU Curve Optimizer by hand. Refuses while any tuner runs."""
+        if not access_dialog.ensure_access(self, "set the iGPU Curve Optimizer"):
+            return False
         if self.is_running:
             QMessageBox.warning(self, "iGPU Curve Optimizer", "A tuner is running; stop it first.")
             return False
@@ -606,6 +609,8 @@ class IgpuTab(QWidget):
         return ok
 
     def apply_result(self) -> None:
+        if not access_dialog.ensure_access(self, "apply the iGPU result"):
+            return
         st = igt.load_state()
         if st is None or st.result_value is None or self.is_running:
             return

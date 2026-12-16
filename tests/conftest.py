@@ -859,3 +859,19 @@ def _qt_gui_app():
         yield None
         return
     yield QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def _hardware_access_assumed(monkeypatch):
+    """Tests run as a normal user on a machine that may or may not have the
+    hardware access setup: privileged GUI actions must not open the setup
+    dialog, and zensmu/systemctl must not route through a real installed
+    helper. Tests of the access code restore the originals themselves."""
+    import corecycler.access as acc
+
+    monkeypatch.setattr(acc, "use_helper", lambda root=None: None)
+    try:
+        import corecycler.gui.access_dialog as ad
+    except Exception:  # Qt not available: no GUI gate to stub
+        return
+    monkeypatch.setattr(ad, "ensure_access", lambda parent, reason: True)

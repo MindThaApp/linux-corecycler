@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from corecycler.config.paths import user_home
 from corecycler.config.settings import trust_forced_by_env
+from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.columns import resizable_columns
 from corecycler.gui.widgets.folded_table import FoldedTable
@@ -402,6 +403,8 @@ class SMUTab(QWidget):
                 self._spinboxes[core_id].setValue(val)
 
     def _apply_single(self, core_id: int) -> None:
+        if not access_dialog.ensure_access(self, "write Curve Optimizer values"):
+            return
         if not self._smu:
             QMessageBox.warning(self, "Error", "ryzen_smu driver not available")
             return
@@ -431,6 +434,8 @@ class SMUTab(QWidget):
             QMessageBox.warning(self, "Error", f"Failed to set CO for core {core_id}")
 
     def _apply_all_co(self) -> None:
+        if not access_dialog.ensure_access(self, "write Curve Optimizer values"):
+            return
         if not self._smu:
             QMessageBox.warning(self, "Error", "ryzen_smu driver not available")
             return
