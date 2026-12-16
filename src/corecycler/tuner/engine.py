@@ -1247,9 +1247,10 @@ class TunerEngine(QObject):
                     # Alternate between T1/T2 labels for any number of tiers
                     cs.phase = TunerPhase.HARDENING_T1 if next_tier % 2 == 0 else TunerPhase.HARDENING_T2
             else:
-                # Back off linearly by fine_step
+                # Back off linearly by fine_step. Only stock (0) is accepted
+                # without a test; any other value must pass this tier first.
                 new_offset = cs.current_offset - (direction * cfg.fine_step)
-                if self._at_or_past_baseline(new_offset, cs):
+                if self._reached_stock_floor(cs, new_offset):
                     cs.current_offset = cs.baseline_offset
                     cs.best_offset = cs.baseline_offset
                     cs.phase = TunerPhase.HARDENED
@@ -1376,9 +1377,7 @@ class TunerEngine(QObject):
                 else:
                     # No passing value found at all — settle at the proven
                     # floor (stock after a retreat), never at a failed start.
-                    cs.phase = TunerPhase.CONFIRMED
-                    cs.best_offset = cs.baseline_offset
-                    cs.current_offset = cs.baseline_offset
+                    self._settle_at_floor(cs)
 
             case TunerPhase.CONFIRMING:
                 if passed:
@@ -1395,7 +1394,7 @@ class TunerEngine(QObject):
                 # Back off by one fine step and enter backoff preconfirm
                 if cs.best_offset is not None:
                     new_best = cs.best_offset - direction * cfg.fine_step
-                    if self._at_or_past_baseline(new_best, cs):
+                    if self._reached_stock_floor(cs, new_best):
                         # Can't back off further
                         cs.phase = TunerPhase.CONFIRMED
                         cs.best_offset = cs.baseline_offset
@@ -1408,9 +1407,7 @@ class TunerEngine(QObject):
                         cs.confirm_attempts = 0
                         cs.consecutive_backoff_fails = 0
                 else:
-                    cs.phase = TunerPhase.CONFIRMED
-                    cs.best_offset = cs.baseline_offset
-                    cs.current_offset = cs.baseline_offset
+                    self._settle_at_floor(cs)
 
             case TunerPhase.BACKOFF_PRECONFIRM:
                 if passed:
@@ -1446,12 +1443,18 @@ class TunerEngine(QObject):
                         # Jump to midpoint between current and baseline
                         cs.backoff_fail_bound = cs.best_offset
                         midpoint = cs.best_offset - direction * (abs(cs.best_offset - cs.baseline_offset) // 2)
+                        stuck = midpoint == cs.best_offset
+                        if stuck and cs.baseline_offset != 0:
+                            # No room for a midpoint above an untested baseline:
+                            # step toward stock instead of accepting it.
+                            midpoint = cs.best_offset - direction * cfg.fine_step
+                            stuck = False
                         floor = self._backoff_floor(cs, midpoint)
                         if floor is not None:
                             cs.phase = TunerPhase.CONFIRMED
                             cs.best_offset = floor
                             cs.current_offset = floor
-                        elif self._at_or_past_baseline(midpoint, cs) or midpoint == cs.best_offset:
+                        elif stuck or self._reached_stock_floor(cs, midpoint):
                             cs.phase = TunerPhase.CONFIRMED
                             cs.best_offset = cs.baseline_offset
                             cs.current_offset = cs.baseline_offset
@@ -1467,7 +1470,7 @@ class TunerEngine(QObject):
                             cs.phase = TunerPhase.CONFIRMED
                             cs.best_offset = floor
                             cs.current_offset = floor
-                        elif self._at_or_past_baseline(new_offset, cs):
+                        elif self._reached_stock_floor(cs, new_offset):
                             cs.phase = TunerPhase.CONFIRMED
                             cs.best_offset = cs.baseline_offset
                             cs.current_offset = cs.baseline_offset
@@ -1505,7 +1508,7 @@ class TunerEngine(QObject):
                         cs.phase = TunerPhase.CONFIRMED
                         cs.best_offset = floor
                         cs.current_offset = floor
-                    elif self._at_or_past_baseline(new_offset, cs):
+                    elif self._reached_stock_floor(cs, new_offset):
                         cs.phase = TunerPhase.CONFIRMED
                         cs.best_offset = cs.baseline_offset
                         cs.current_offset = cs.baseline_offset
@@ -1600,7 +1603,7 @@ class TunerEngine(QObject):
         if fb is None or self._is_more_aggressive(fb, cs.current_offset):
             return False
         step_back = fb - self._config.direction * self._config.fine_step
-        if self._at_or_past_baseline(step_back, cs):
+        if self._reached_stock_floor(cs, step_back):
             cs.phase = TunerPhase.CONFIRMED
             cs.best_offset = cs.baseline_offset
             cs.current_offset = cs.baseline_offset
@@ -1630,6 +1633,40 @@ class TunerEngine(QObject):
         if self._config.direction < 0:
             return offset >= cs.baseline_offset
         return offset <= cs.baseline_offset
+
+    def _reached_stock_floor(self, cs: CoreState, offset: int) -> bool:
+        """True when backing off to ``offset`` reaches a value that may be
+        accepted WITHOUT a test — only stock (CO 0), the one trusted floor.
+
+        A non-zero baseline is an untested start value: reaching it (or
+        stepping past it toward stock) is not acceptance. The baseline then
+        descends to ``offset`` — the core idles there, never at a value more
+        aggressive than the one about to be tested — and the caller tests
+        ``offset``. At or past 0 the baseline becomes 0 and True is returned.
+        """
+        if not self._at_or_past_baseline(offset, cs):
+            return False
+        if cs.baseline_offset == 0 or not self._is_more_aggressive(offset, 0):
+            cs.baseline_offset = 0
+            return True
+        cs.baseline_offset = offset
+        return False
+
+    def _settle_at_floor(self, cs: CoreState) -> None:
+        """No passing value to settle on: stock is accepted as is; a non-zero
+        baseline is untested, so it is tested first (back-off), never
+        reported as proven."""
+        if cs.baseline_offset == 0:
+            cs.phase = TunerPhase.CONFIRMED
+            cs.best_offset = 0
+            cs.current_offset = 0
+            return
+        cs.phase = TunerPhase.BACKOFF_PRECONFIRM
+        cs.backoff_mode = True
+        cs.best_offset = cs.baseline_offset
+        cs.current_offset = cs.baseline_offset
+        cs.confirm_attempts = 0
+        cs.consecutive_backoff_fails = 0
 
     def _is_more_aggressive(self, a: int, b: int) -> bool:
         """Returns True if offset a is more aggressive than b."""
@@ -1793,16 +1830,17 @@ class TunerEngine(QObject):
         """State-estimator consistency check on resume: a core CLAIMING
         confirmed/hardened status must be backed by a logged pass at least as
         aggressive as its best_offset (its confirm run logged exactly that).
-        best == baseline is exempt (the null result needs no proof; baseline is
-        the ambient state). A claim without evidence — corruption, a hand-edited
-        row, an upstream bug — is demoted to re-earn confirmation rather than
+        best == 0 is exempt (stock needs no proof). A non-zero baseline is an
+        untested start value, so it needs proof like any other offset. A
+        claim without evidence — corruption, a hand-edited row, an upstream
+        bug — is demoted to re-earn confirmation rather than
         being re-applied as truth by validation/finalize.
         """
         carried = self._carried_proof()
         for cs in self._core_states.values():
             if cs.phase not in (TunerPhase.CONFIRMED, TunerPhase.HARDENED):
                 continue
-            if cs.best_offset is None or cs.best_offset == cs.baseline_offset:
+            if cs.best_offset is None or cs.best_offset == 0:
                 continue
             held = carried.get(cs.core_id)
             if held is not None and not self._is_more_aggressive(cs.best_offset, held):
@@ -2353,7 +2391,10 @@ class TunerEngine(QObject):
         """Check if core has exceeded its time budget. Returns True if settled."""
         if cs.cumulative_test_time <= self._config.max_core_time_seconds:
             return False
-        settled_offset = cs.best_offset if cs.best_offset is not None else cs.baseline_offset
+        # No passing value: stock, never an untested non-zero baseline.
+        settled_offset = cs.best_offset if cs.best_offset is not None else 0
+        if cs.best_offset is None:
+            cs.baseline_offset = 0
         cs.current_offset = settled_offset
         cs.phase = TunerPhase.CONFIRMED
         cs.backoff_mode = False

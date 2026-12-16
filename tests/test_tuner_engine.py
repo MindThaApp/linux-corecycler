@@ -1024,9 +1024,11 @@ class TestBackoffAlgorithm:
         )
         eng._core_states = {0: cs}
         eng._advance_core(0, passed=False)
-        # -3 - (-1)*1 = -2 = baseline, so should settle at baseline
-        assert cs.phase == TunerPhase.CONFIRMED
+        # -3 - (-1)*1 = -2 = baseline: a non-zero baseline is an untested
+        # start value, so it is tested (back-off), not accepted as proven.
+        assert cs.phase == TunerPhase.BACKOFF_PRECONFIRM
         assert cs.best_offset == -2
+        assert cs.current_offset == -2
 
     def test_backoff_with_positive_direction(self, db, simple_topology, mock_smu, mock_backend):
         """Binary search works with direction=+1 (overvolting)."""
@@ -2888,3 +2890,114 @@ class TestResumeStopTemperature:
         eng.resume(sid)
         assert eng._config.max_temperature_c == 92.0
         eng.abort()
+
+
+class TestUntestedBaselineIsNeverAccepted:
+    """A non-zero baseline (the start offset) has never been tested: a back-off
+    that reaches it must test it, and keep stepping toward stock until a value
+    passes. Only stock (0) is accepted without a test."""
+
+    def _make_engine(self, db, simple_topology, mock_smu, mock_backend):
+        cfg = TunerConfig(coarse_step=5, fine_step=1, max_offset=-50, start_offset=-45, cores_to_test=[0])
+        return TunerEngine(db=db, topology=simple_topology, smu=mock_smu, backend=mock_backend, config=cfg)
+
+    def _hardening(self, eng, offset, baseline):
+        cs = CoreState(
+            core_id=0,
+            phase=TunerPhase.HARDENING_T1,
+            current_offset=offset,
+            best_offset=offset,
+            baseline_offset=baseline,
+            hardening_tier_index=0,
+        )
+        eng._core_states = {0: cs}
+        return cs
+
+    def test_hardening_backoff_tests_the_baseline_instead_of_accepting_it(
+        self, db, simple_topology, mock_smu, mock_backend
+    ):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = self._hardening(eng, -50, -45)
+        for _ in range(5):  # -50 .. -46 all fail at this tier (session 13, core 1)
+            eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.HARDENING_T1
+        assert cs.current_offset == -45
+        assert cs.hardening_tier_index == 0
+
+    def test_hardening_backoff_continues_past_a_nonzero_baseline_toward_stock(
+        self, db, simple_topology, mock_smu, mock_backend
+    ):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = self._hardening(eng, -45, -45)
+        eng._advance_core(0, passed=False)  # the baseline itself fails
+        assert cs.phase == TunerPhase.HARDENING_T1
+        assert cs.current_offset == -44
+        assert cs.best_offset == -44
+        # The core never idles at a value more aggressive than the one under test.
+        assert cs.baseline_offset == -44
+        eng._advance_core(0, passed=True)  # -44 passes tier 0 -> next tier, same value
+        assert cs.phase == TunerPhase.HARDENING_T2
+        assert cs.current_offset == -44
+
+    def test_hardening_failure_all_the_way_down_ends_at_stock(self, db, simple_topology, mock_smu, mock_backend):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = self._hardening(eng, -3, -3)
+        eng._advance_core(0, passed=False)
+        eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.HARDENING_T1 and cs.current_offset == -1
+        eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.HARDENED
+        assert cs.best_offset == 0
+        assert cs.baseline_offset == 0
+
+    def test_stock_baseline_is_accepted_without_a_test(self, db, simple_topology, mock_smu, mock_backend):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = self._hardening(eng, -1, 0)
+        eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.HARDENED
+        assert cs.best_offset == 0
+
+    def test_midpoint_jump_next_to_a_nonzero_baseline_steps_and_tests(
+        self, db, simple_topology, mock_smu, mock_backend
+    ):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = CoreState(
+            core_id=0,
+            phase=TunerPhase.BACKOFF_PRECONFIRM,
+            current_offset=-46,
+            best_offset=-46,
+            backoff_mode=True,
+            consecutive_backoff_fails=2,
+            baseline_offset=-45,
+        )
+        eng._core_states = {0: cs}
+        eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.BACKOFF_PRECONFIRM
+        assert cs.current_offset == -45
+
+    def test_settling_with_no_pass_tests_a_nonzero_baseline(self, db, simple_topology, mock_smu, mock_backend):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = CoreState(core_id=0, phase=TunerPhase.SETTLED, current_offset=-45, best_offset=None, baseline_offset=-45)
+        eng._core_states = {0: cs}
+        eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.BACKOFF_PRECONFIRM
+        assert cs.current_offset == -45
+
+    def test_settling_with_no_pass_at_a_stock_baseline_confirms_stock(
+        self, db, simple_topology, mock_smu, mock_backend
+    ):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        cs = CoreState(core_id=0, phase=TunerPhase.SETTLED, current_offset=0, best_offset=None, baseline_offset=0)
+        eng._core_states = {0: cs}
+        eng._advance_core(0, passed=False)
+        assert cs.phase == TunerPhase.CONFIRMED
+        assert cs.best_offset == 0
+
+    def test_resume_demotes_an_unproven_claim_at_a_nonzero_baseline(self, db, simple_topology, mock_smu, mock_backend):
+        eng = self._make_engine(db, simple_topology, mock_smu, mock_backend)
+        eng._session_id = tp.create_session(db, eng._config, "", "")
+        cs = CoreState(core_id=0, phase=TunerPhase.CONFIRMED, current_offset=-45, best_offset=-45, baseline_offset=-45)
+        eng._core_states = {0: cs}
+        eng._reconcile_confirmed_evidence()
+        assert cs.phase == TunerPhase.CONFIRMING
+        assert cs.current_offset == -45
