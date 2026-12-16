@@ -411,8 +411,11 @@ def export_bundle(toml: Path, dest: Path, overwrite: bool = False) -> tuple[bool
         return False, f"Could not read the profile: {e}"
     tmp = dest.with_name(f".{dest.name}.tmp")
     try:
-        with open(tmp, "xb") as f:
+        with open(tmp, "xb") as f:  # "x": a stray temp file of the same name is left alone
             f.write(buf.getvalue())
+    except OSError as e:
+        return False, f"Could not write {dest.name}: {e}"
+    try:
         if overwrite:
             os.replace(tmp, dest)
         else:
@@ -420,7 +423,7 @@ def export_bundle(toml: Path, dest: Path, overwrite: bool = False) -> tuple[bool
     except OSError as e:
         return False, f"Could not write {dest.name}: {e}"
     finally:
-        tmp.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)  # only the temp file made above
     return True, f"Exported to {dest}"
 
 

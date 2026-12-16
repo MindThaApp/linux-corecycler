@@ -349,6 +349,10 @@ def test_export_overwrite_only_when_asked(tmp_path):
     assert not ok and "not overwriting" in msg and dest.read_text() == "old"
     assert zenwatt_profile.export_bundle(toml, dest, overwrite=True)[0]
     assert zipfile.is_zipfile(dest)
+    stray = tmp_path / ".y.zenwatt-profile.zip.tmp"
+    stray.write_text("not ours")
+    assert not zenwatt_profile.export_bundle(toml, tmp_path / "y.zenwatt-profile.zip")[0]
+    assert stray.read_text() == "not ours"
 
 
 def test_plain_toml_import_and_never_overwrites(tmp_path):
