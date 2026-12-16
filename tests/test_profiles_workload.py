@@ -216,3 +216,30 @@ def test_power_step_lifts_zensmu_100w_guard_only_for_power():
     wl.apply(_p(), zen, igpu, RESULTS, is_tuning=lambda: False)
     assert ("apu", True) in seen
     assert all(extreme is False for group, extreme in seen if group != "apu")
+
+
+@pytest.mark.parametrize(
+    ("kw", "word"),
+    [
+        ({"co_all": -15}, "CPU"),
+        ({"co_per_core": {0: 0, 3: -20}}, "CPU"),
+        ({"co_igpu": -10}, "iGPU"),
+    ],
+)
+def test_file_offsets_without_a_result_are_unproven(kw, word):
+    st = wl.check(_p(cpu_result=None, gpu_result=None, **kw), RESULTS, 2900)
+    assert not st.proven and any(word in r and "offset" in r for r in st.reasons)
+
+
+def test_zero_file_offsets_or_offsets_from_a_result_stay_proven():
+    zero = _p(cpu_result=None, gpu_result=None, co_all=0, co_per_core={0: 0}, co_igpu=0)
+    assert wl.check(zero, RESULTS, 2900).proven
+    # A chosen result replaces the file offsets, so they are not judged.
+    tuned = _p(co_all=-30, co_igpu=-30)
+    assert wl.check(tuned, RESULTS, 2400).proven
+
+
+def test_unproven_file_offsets_are_never_applied_without_allow(tmp_path):
+    p = _p(cpu_result=None, gpu_result=None, co_all=-15)
+    plan = wl.plan_apply(p, RESULTS, None, False, 2900, cpu_base=tmp_path)
+    assert plan.refused and "unproven" in plan.refused.lower()

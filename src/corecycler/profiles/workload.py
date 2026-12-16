@@ -221,7 +221,8 @@ class ProofStatus:
 def check(profile: WorkloadProfile, results: Iterable[TuningResult], card_max_mhz: int | None = None) -> ProofStatus:
     """Proven iff the clocks stay within what the chosen results proved.
 
-    Stock results and no result at all are always fine. An automatic (or not
+    Stock results are always fine, and so is no result unless the profile
+    file itself sets non-zero Curve Optimizer offsets. An automatic (or not
     set) iGPU cap counts as the card maximum, so it needs ``card_max_mhz`` to
     be judged against a tuned result; so does a tuned CPU result without Fmax.
     """
@@ -229,7 +230,9 @@ def check(profile: WorkloadProfile, results: Iterable[TuningResult], card_max_mh
     reasons: list[str] = []
     cpu = find_result(results, profile.cpu_result) if profile.cpu_result is not None else None
     if profile.cpu_result is None:
-        pass
+        file_co = [profile.co_all or 0, *(profile.co_per_core or {}).values()]
+        if any(v != 0 for v in file_co):
+            reasons.append("CPU offsets come from the profile file, not from a tested result")
     elif cpu is None:
         reasons.append(f"CPU result {profile.cpu_result!r} not found")
     elif not cpu.stock:
@@ -241,7 +244,8 @@ def check(profile: WorkloadProfile, results: Iterable[TuningResult], card_max_mh
             reasons.append(f"Fmax {profile.fmax_mhz} MHz is above the proven {cpu.proven_fmax_mhz:g} MHz")
     gpu = find_result(results, profile.gpu_result) if profile.gpu_result is not None else None
     if profile.gpu_result is None:
-        pass
+        if profile.co_igpu:
+            reasons.append("The iGPU offset comes from the profile file, not from a tested result")
     elif gpu is None:
         reasons.append(f"GPU result {profile.gpu_result!r} not found")
     elif not gpu.stock:

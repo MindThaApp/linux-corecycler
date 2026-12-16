@@ -312,7 +312,8 @@ def test_profile_with_file_co_applies_it_and_extra_settings():
     prof = wl.WorkloadProfile(
         "f", cpu_result=None, gpu_result=None, co_all=-10, co_igpu=-5, tdc_soc_a=60, tdc_a=150, igpu_set=False
     )
-    plan = wl.plan_apply(prof, RESULTS, wl.CurrentState(4800, 2900, (45, 45, 55)))
+    assert wl.plan_apply(prof, RESULTS, wl.CurrentState(4800, 2900, (45, 45, 55))).refused  # unproven
+    plan = wl.plan_apply(prof, RESULTS, wl.CurrentState(4800, 2900, (45, 45, 55)), allow_unproven=True)
     argvs = [s.argv for s in plan.steps if s.argv]
     assert ("co", "set", "--all", "-10") in argvs
     assert ("co", "set", "--igpu", "-5") in argvs
