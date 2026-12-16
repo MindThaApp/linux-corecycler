@@ -59,7 +59,7 @@ class PowerSource:
                         Reading(SPLIT_IDS["package"], "Package", Kind.POWER, split.package_w),
                         Reading(SPLIT_IDS["cpu"], "CPU cores", Kind.POWER, split.cpu_w),
                         Reading(SPLIT_IDS["gpu"], "GPU", Kind.POWER, split.gpu_w),
-                        Reading(SPLIT_IDS["rest"], "Rest (SoC, memory, I/O)", Kind.POWER, split.rest_w),
+                        Reading(SPLIT_IDS["rest"], "Memory & SoC", Kind.POWER, split.rest_w),
                     ),
                 )
             )

@@ -58,7 +58,7 @@ class FakeEngine:
                         r("power/split/package", "Package", Kind.POWER, 20.0),
                         r("power/split/cpu", "CPU cores", Kind.POWER, 5.0),
                         r("power/split/gpu", "GPU", Kind.POWER, 3.0),
-                        r("power/split/rest", "Rest", Kind.POWER, 12.0),
+                        r("power/split/rest", "Memory & SoC", Kind.POWER, 12.0),
                     ),
                 ),
                 Group("CPU core power", (r("power/core/0", "Core 0", Kind.POWER, 2.5),)),

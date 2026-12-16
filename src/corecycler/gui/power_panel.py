@@ -28,6 +28,13 @@ def _w(value: float) -> str:
     return f"{value:.1f} W" if value < 100 else f"{value:.0f} W"
 
 
+MEMORY_SOC_TIP = (
+    "Memory & SoC: everything outside the CPU and GPU cores: memory controller and RAM interface, "
+    "internal fabric, caches, display, media and I/O. High while the GPU streams data from RAM, "
+    "for example a local language model."
+)
+
+
 class SplitBar(QWidget):
     """Package power as one bar: CPU cores, GPU and the rest, each with its watts."""
 
@@ -37,7 +44,7 @@ class SplitBar(QWidget):
         self._parts: list[tuple[str, float]] = []
 
     def set_values(self, split: hw_view.SplitView) -> None:
-        self._parts = [("CPU cores", split.cpu_w), ("GPU", split.gpu_w), ("Rest", split.rest_w)]
+        self._parts = [("CPU cores", split.cpu_w), ("GPU", split.gpu_w), ("Memory & SoC", split.rest_w)]
         self.update()
 
     @staticmethod
@@ -215,12 +222,14 @@ class PowerPanel(QScrollArea):
         names = (
             f"CPU cores {_w(split.cpu_w)}",
             f"GPU {_w(split.gpu_w)}",
-            f"Rest (SoC, memory, I/O) {_w(split.rest_w)}",
+            f"Memory &amp; SoC {_w(split.rest_w)}",
         )
         legend = "&nbsp;&nbsp;&nbsp;".join(
             f"<span style='color:{c}'>&#9632;</span> {n}" for c, n in zip(SplitBar.colors(), names, strict=True)
         )
         self.split_text.setText(f"<b>Package {_w(split.package_w)}</b> &nbsp;=&nbsp; {legend}")
+        self.split_text.setToolTip(MEMORY_SOC_TIP)
+        self.split_bar.setToolTip(MEMORY_SOC_TIP)
 
     def _refresh_limits(self, snap: Snapshot) -> None:
         rows = hw_view.limit_rows(snap)

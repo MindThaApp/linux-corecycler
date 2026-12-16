@@ -34,7 +34,8 @@ _U16_NONE = 0xFFFF
 
 @dataclass(frozen=True)
 class PowerSplit:
-    """Watts. ``rest`` is what the package draws beyond the CPU cores and the GPU (SoC, memory, I/O)."""
+    """Watts. ``rest`` is what the package draws beyond the CPU and GPU cores
+    (memory controller, RAM interface, fabric, caches, display, media, I/O), shown as "Memory & SoC"."""
 
     package_w: float
     cpu_w: float
