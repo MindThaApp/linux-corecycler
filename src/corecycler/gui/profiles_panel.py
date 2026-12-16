@@ -713,7 +713,8 @@ class ProfilesPanel(QGroupBox):
     def _target(self) -> dict | None:
         try:
             codename = self._zen.info().codename
-        except Exception:  # a missing codename is filled in by a later save
+        except Exception as e:  # a missing codename is filled in by a later save
+            log.info("chip codename not read: %s", e)
             codename = ""
         return store.target_from(self._dir, codename if isinstance(codename, str) else "")
 
