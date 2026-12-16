@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -140,27 +139,6 @@ class IgpuBoot(SystemdManaged):
             *(self._unit_p(n) for n in (_SVC, _RESUME, _CHECK_SVC, _TIMER)),
         ]
 
-    def _write(self, path: Path, text: str, mode: int) -> None:
-        if self._dry:
-            log.info("dry-run: write %s", path)
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.tmp")
-        try:
-            with open(tmp, "w") as f:
-                f.write(text)
-            os.chmod(tmp, mode)
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-
-    def _remove_ours(self, path: Path) -> None:
-        if self._ours(path):
-            if self._dry:
-                log.info("dry-run: remove %s", path)
-            else:
-                path.unlink(missing_ok=True)
-
     def status(self) -> BootStatus:
         conf = self._p(_CONF)
         if not self._ours(conf):
@@ -190,13 +168,13 @@ class IgpuBoot(SystemdManaged):
                 return False, f"{p} exists and is not managed by ZenWatt; not overwriting"
         conf = f"{MARKER}\nMAX_MHZ={mhz}\nCHECK_MINUTES={check_minutes}\n"
         try:
-            self._write(self._p(_CONF), conf, 0o644)
-            self._write(self._p(_SCRIPT), APPLY_SCRIPT, 0o755)
-            self._write(self._unit_p(_SVC), SERVICE, 0o644)
-            self._write(self._unit_p(_RESUME), RESUME_SERVICE, 0o644)
+            self._write_file(self._p(_CONF), conf, 0o644)
+            self._write_file(self._p(_SCRIPT), APPLY_SCRIPT, 0o755)
+            self._write_file(self._unit_p(_SVC), SERVICE, 0o644)
+            self._write_file(self._unit_p(_RESUME), RESUME_SERVICE, 0o644)
             if check_minutes > 0:
-                self._write(self._unit_p(_CHECK_SVC), CHECK_SERVICE, 0o644)
-                self._write(self._unit_p(_TIMER), timer_unit(check_minutes), 0o644)
+                self._write_file(self._unit_p(_CHECK_SVC), CHECK_SERVICE, 0o644)
+                self._write_file(self._unit_p(_TIMER), timer_unit(check_minutes), 0o644)
         except OSError as e:
             return False, f"Could not write startup files: {e}"
         if check_minutes == 0:

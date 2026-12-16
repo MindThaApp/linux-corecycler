@@ -1,0 +1,538 @@
+"""One ZenWatt profile: a ZenSMU TOML plus a small settings file beside it.
+
+The TOML holds everything ZenSMU's profile format can express (PBO, APU
+limits including Fast, Curve Optimizer all-core, per-core and iGPU). The
+sidecar ``<name>.zenwatt.json`` holds only what ZenSMU cannot:
+
+* ``cpu_clock_limit_mhz``: the Linux clock limit (scaling_max_freq) that holds
+  an Fmax below the firmware floor, or null for none;
+* ``igpu_max_mhz``: the amdgpu iGPU maximum clock, or null for automatic.
+
+A profile without a sidecar is a plain ZenSMU profile and applies exactly as
+before. Every file action here (save, rename, duplicate, delete, export,
+import) treats the TOML and its sidecar as one profile and never overwrites
+an existing file.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from corecycler.power.zensmu import SIDECAR_SUFFIX, unique_path
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+log = logging.getLogger(__name__)
+
+SCHEMA = 1
+MIN_MHZ, MAX_MHZ = 100, 10000
+BUNDLE_SUFFIX = ".zenwatt-profile.zip"
+BUNDLE_TOML = "profile.toml"
+BUNDLE_SIDECAR = "zenwatt.json"
+MAX_IMPORT_BYTES = 1 << 20  # the whole file picked for import
+MAX_MEMBER_BYTES = 64 << 10  # one TOML or sidecar
+MAX_MEMBERS = 16
+
+
+# --- sidecar ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Extras:
+    """The settings ZenSMU's TOML cannot hold. None means none / automatic."""
+
+    cpu_clock_limit_mhz: int | None = None
+    igpu_max_mhz: int | None = None
+
+
+def sidecar_path(toml: Path) -> Path:
+    return toml.with_name(toml.stem + SIDECAR_SUFFIX)
+
+
+def _mhz(data: dict, key: str) -> int | None:
+    v = data.get(key)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int) or not MIN_MHZ <= v <= MAX_MHZ:
+        raise ValueError(f"{key} must be a whole number of MHz between {MIN_MHZ} and {MAX_MHZ}, or null")
+    return v
+
+
+def parse_sidecar(text: str) -> Extras:
+    """Parse sidecar text; raises ValueError with a readable reason."""
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise ValueError(f"not valid JSON ({e})") from None
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    if data.get("schema") != SCHEMA:
+        raise ValueError(f"unsupported schema {data.get('schema')!r}")
+    return Extras(_mhz(data, "cpu_clock_limit_mhz"), _mhz(data, "igpu_max_mhz"))
+
+
+def sidecar_text(extras: Extras) -> str:
+    return (
+        json.dumps(
+            {
+                "schema": SCHEMA,
+                "cpu_clock_limit_mhz": extras.cpu_clock_limit_mhz,
+                "igpu_max_mhz": extras.igpu_max_mhz,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def load_sidecar(toml: Path) -> tuple[Extras | None, str | None]:
+    """(extras, None); (None, None) without a sidecar; (None, reason) for a bad one."""
+    path = sidecar_path(toml)
+    if not path.exists():
+        return None, None
+    try:
+        if path.stat().st_size > MAX_MEMBER_BYTES:
+            return None, f"{path.name} is too large"
+        return parse_sidecar(path.read_text(encoding="utf-8")), None
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        return None, f"{path.name}: {e}"
+
+
+def capture_extras(capper, igpu_clock) -> Extras:
+    """The live values: the Linux clock limit in force and a manual iGPU cap."""
+    from corecycler.power import fmax_floor
+
+    limit = fmax_floor.limit_mhz(capper)
+    st = igpu_clock.read() if igpu_clock is not None else None
+    igpu = st.od_max if st is not None and st.level == "manual" else None
+    return Extras(limit, igpu)
+
+
+def files(toml: Path) -> list[Path]:
+    """The profile's files that exist: the TOML and, when present, its sidecar."""
+    return [p for p in (toml, sidecar_path(toml)) if p.exists()]
+
+
+# --- multi-part results ------------------------------------------------------
+
+
+@dataclass
+class Steps:
+    """Which parts of a multi-part action went through. The first failure stops the rest."""
+
+    applied: list[str] = field(default_factory=list)
+    failed: tuple[str, str] | None = None
+    skipped: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.failed is None
+
+    def message(self) -> str:
+        parts = []
+        if self.applied:
+            parts.append("Done: " + ", ".join(self.applied) + ".")
+        if self.failed:
+            parts.append(f"Failed: {self.failed[0]} ({self.failed[1]}).")
+        if self.skipped:
+            parts.append("Not done: " + ", ".join(self.skipped) + ".")
+        parts += self.notes
+        return " ".join(parts) or "Nothing to do"
+
+
+def _run_steps(steps: list[tuple[str, Callable[[], tuple[bool, str]]]], res: Steps | None = None) -> Steps:
+    res = res or Steps()
+    for i, (name, fn) in enumerate(steps):
+        try:
+            ok, msg = fn()
+        except Exception as e:  # report, never leave the rest half-known
+            log.exception("%s failed", name)
+            ok, msg = False, str(e)
+        if not ok:
+            res.failed = (name, msg or "failed")
+            res.skipped = [n for n, _ in steps[i + 1 :]]
+            return res
+        res.applied.append(name)
+    return res
+
+
+# --- apply now ----------------------------------------------------------------
+
+
+def apply_now(
+    toml: Path,
+    apply_toml: Callable[[], bool],
+    zen,
+    capper,
+    igpu_clock,
+) -> Steps:
+    """Apply every part of a profile, in order: the ZenSMU TOML (its own
+    preview and confirm in ``apply_toml``), then the CPU clock limit, then the
+    iGPU clock. Stops at the first failure and says what went through.
+
+    A failed clock limit leaves the CPUs uncapped (FreqCapper undoes itself)
+    and a failed iGPU write resets it to automatic (IgpuClock); the ZenSMU
+    part stays and can be undone with Undo > Roll back.
+    """
+    from corecycler.power import fmax_floor
+    from corecycler.power.zensmu import profile_fmax
+
+    extras, err = load_sidecar(toml)
+    res = Steps()
+    if err:
+        res.failed = ("ZenWatt settings file", err)
+        res.skipped = ["ZenSMU profile", "CPU clock limit", "iGPU clock"]
+        return res
+
+    def toml_step() -> tuple[bool, str]:
+        return (True, "") if apply_toml() else (False, "not applied")
+
+    if extras is None:
+        # A plain ZenSMU profile: exactly the old path.
+        def sync() -> tuple[bool, str]:
+            if fmax_floor.sync(zen, capper):
+                return True, ""
+            return False, "the Linux clock limit could not be lifted; it is retried at the next start"
+
+        return _run_steps([("ZenSMU profile", toml_step), ("clock limit check", sync)])
+
+    def clock_step() -> tuple[bool, str]:
+        limit = extras.cpu_clock_limit_mhz
+        if limit is None:
+            return (True, "") if fmax_floor.lift(capper) else (False, "the Linux clock limit could not be lifted")
+        back = fmax_floor.read_fmax(zen)
+        smu = profile_fmax(toml) or back or limit
+        r = fmax_floor.finish(zen, int(limit), int(smu), back, capper)
+        return r.ok, r.message
+
+    def igpu_step() -> tuple[bool, str]:
+        mhz = extras.igpu_max_mhz
+        if mhz is None:
+            if igpu_clock.read() is None:
+                return True, ""  # no iGPU: nothing to set back to automatic
+            return igpu_clock.reset()
+        return igpu_clock.set_max(mhz)
+
+    limit = extras.cpu_clock_limit_mhz
+    igpu = extras.igpu_max_mhz
+    return _run_steps(
+        [
+            ("ZenSMU profile", toml_step),
+            (f"CPU clock limit {limit} MHz" if limit else "CPU clock limit off", clock_step),
+            (f"iGPU clock {igpu} MHz" if igpu else "iGPU clock automatic", igpu_step),
+        ]
+    )
+
+
+# --- use at boot ----------------------------------------------------------------
+
+
+def set_boot(
+    toml: Path,
+    persist: Callable[[], tuple[bool, str]],
+    igpu_boot,
+    boot_profile,
+    spec,
+    keep_minutes: int = 5,
+) -> Steps:
+    """Make ``toml`` the profile used at boot and after sleep, in order:
+    ZenSMU's active profile (``persist``: zensmu persist save --from --enable),
+    the iGPU startup cap, then the CPU clock limit and the record of which
+    profile is set. Stops at the first failure and says what went through."""
+    extras, err = load_sidecar(toml)
+    res = Steps()
+    if err:
+        res.failed = ("ZenWatt settings file", err)
+        res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
+        return res
+    extras = extras or Extras()
+
+    def igpu_step() -> tuple[bool, str]:
+        if extras.igpu_max_mhz is not None:
+            return igpu_boot.enable(extras.igpu_max_mhz, keep_minutes)
+        if igpu_boot.status().enabled:
+            return igpu_boot.disable()
+        return True, ""
+
+    def clock_step() -> tuple[bool, str]:
+        return boot_profile.enable(
+            toml.stem,
+            toml,
+            extras.cpu_clock_limit_mhz,
+            extras.igpu_max_mhz,
+            python=spec.python,
+            pythonpath=spec.pythonpath,
+            owner=spec.owner,
+        )
+
+    igpu = f"iGPU startup cap {extras.igpu_max_mhz} MHz" if extras.igpu_max_mhz else "iGPU startup cap off"
+    cpu = extras.cpu_clock_limit_mhz
+    return _run_steps(
+        [
+            ("ZenSMU boot profile", persist),
+            (igpu, igpu_step),
+            (f"CPU clock limit {cpu} MHz at boot" if cpu else "no CPU clock limit at boot", clock_step),
+        ]
+    )
+
+
+# --- file management ------------------------------------------------------------
+
+
+def _check_name(name: str) -> str | None:
+    name = name.strip()
+    if not name:
+        return "Enter a name"
+    if "/" in name or "\x00" in name or "\n" in name or name.startswith("."):
+        return "A name cannot contain '/' or a line break, or start with '.'"
+    if len(name) > 120:
+        return "The name is too long"
+    return None
+
+
+def _same(a: Path | str | None, b: Path) -> bool:
+    if a is None:
+        return False
+    try:
+        return Path(a).resolve() == b.resolve()
+    except OSError:
+        return False
+
+
+def rename(toml: Path, new_name: str, boot_source: Path | str | None = None) -> tuple[bool, str, Path | None]:
+    """Rename the TOML and its sidecar. Refuses an existing name and the boot profile.
+
+    Each file is hard-linked to its new name first (link fails if the name
+    exists, so nothing is ever overwritten); the old names are removed only
+    once every new name is in place.
+    """
+    err = _check_name(new_name)
+    if err:
+        return False, err, None
+    if _same(boot_source, toml):
+        return False, "This profile is used at boot; set another boot profile first, then rename it", None
+    new = toml.with_name(new_name.strip() + ".toml")
+    if new == toml:
+        return False, "That is already its name", None
+    pairs = [(toml, new)]
+    if sidecar_path(toml).exists():
+        pairs.append((sidecar_path(toml), sidecar_path(new)))
+    for dst in (new, sidecar_path(new)):  # a stray sidecar would be picked up too
+        if dst.exists() or dst.is_symlink():
+            return False, f"{dst.name} already exists; not overwriting", None
+    made: list[Path] = []
+    try:
+        for src, dst in pairs:
+            os.link(src, dst)
+            made.append(dst)
+    except OSError as e:
+        for p in made:  # only the new links just made; the originals are untouched
+            p.unlink(missing_ok=True)
+        return False, f"Could not rename: {e}", None
+    for src, _ in pairs:
+        src.unlink()
+    return True, f"Renamed to {new.name}", new
+
+
+def duplicate(toml: Path) -> tuple[bool, str, Path | None]:
+    """Copy the TOML and its sidecar to a unique "name (2)"."""
+    dest = unique_path(toml.parent, toml.stem)
+    pairs = [(sidecar_path(toml), sidecar_path(dest))] if sidecar_path(toml).exists() else []
+    pairs.append((toml, dest))  # TOML last: it is what makes the profile visible
+    try:
+        for src, dst in pairs:
+            data = src.read_bytes()
+            with open(dst, "xb") as f:  # "x": never overwrite
+                f.write(data)
+    except OSError as e:
+        return False, f"Could not duplicate: {e}", None
+    return True, f"Duplicated as {dest.name}", dest
+
+
+def trash(
+    toml: Path,
+    boot_source: Path | str | None = None,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> tuple[bool, str]:
+    """Move the TOML and its sidecar to the desktop Trash (``gio trash``), never a
+    permanent delete. Refused for the profile used at boot."""
+    if _same(boot_source, toml):
+        return False, "This profile is used at boot; set another boot profile first, then delete it"
+    gio = shutil.which("gio")
+    if gio is None:
+        return False, "gio is not installed, so the profile cannot be moved to the Trash; nothing deleted"
+    targets = [str(p) for p in files(toml)]
+    if not targets:
+        return False, "The profile file is gone"
+    try:
+        r = run([gio, "trash", "--", *targets], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"Could not move to the Trash: {e}"
+    if r.returncode != 0:
+        return False, f"Could not move to the Trash: {(r.stderr or '').strip() or r.returncode}"
+    return True, f"Moved {toml.stem} to the Trash"
+
+
+# --- export and import ----------------------------------------------------------
+
+
+def bundle_name(toml: Path) -> str:
+    return toml.stem + BUNDLE_SUFFIX
+
+
+def export_bundle(toml: Path, dest: Path, overwrite: bool = False) -> tuple[bool, str]:
+    """Write one zip holding the TOML and its sidecar. Only reads the profile.
+
+    An existing ``dest`` is replaced only with ``overwrite`` (after the save
+    dialog asked); the new file is written beside it and renamed over it.
+    """
+    if dest.exists() and not overwrite:
+        return False, f"{dest.name} already exists; not overwriting"
+    buf = io.BytesIO()
+    try:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(BUNDLE_TOML, toml.read_bytes())
+            if sidecar_path(toml).exists():
+                z.writestr(BUNDLE_SIDECAR, sidecar_path(toml).read_bytes())
+    except OSError as e:
+        return False, f"Could not read the profile: {e}"
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    try:
+        with open(tmp, "xb") as f:
+            f.write(buf.getvalue())
+        if overwrite:
+            os.replace(tmp, dest)
+        else:
+            os.link(tmp, dest)  # fails rather than overwrite a file made meanwhile
+    except OSError as e:
+        return False, f"Could not write {dest.name}: {e}"
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True, f"Exported to {dest}"
+
+
+def _read_capped(path: Path) -> bytes:
+    with open(path, "rb") as f:
+        data = f.read(MAX_IMPORT_BYTES + 1)
+    if len(data) > MAX_IMPORT_BYTES:
+        raise ValueError(f"the file is larger than {MAX_IMPORT_BYTES // 1024} KiB")
+    return data
+
+
+def read_import(path: Path) -> tuple[str, str | None, str]:
+    """(toml text, sidecar text or None, suggested name) from a bundle or a
+    plain .toml. Untrusted input: sizes are capped, a bundle's member names
+    must be plain, and only the two known members are read."""
+    data = _read_capped(path)
+    name = path.name
+    for suffix in (BUNDLE_SUFFIX, ".zip", ".toml"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if data[:4] == b"PK\x03\x04":
+        try:
+            z = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile as e:
+            raise ValueError(f"not a valid profile bundle ({e})") from None
+        with z:
+            infos = z.infolist()
+            if len(infos) > MAX_MEMBERS:
+                raise ValueError("the bundle has too many files")
+            for info in infos:
+                n = info.filename
+                if n.startswith(("/", "\\")) or ".." in Path(n.replace("\\", "/")).parts or ":" in n:
+                    raise ValueError(f"unsafe path in bundle: {n!r}")
+            members = {i.filename: i for i in infos if i.filename in (BUNDLE_TOML, BUNDLE_SIDECAR)}
+
+            def member(key: str) -> str | None:
+                info = members.get(key)
+                if info is None:
+                    return None
+                if info.file_size > MAX_MEMBER_BYTES:
+                    raise ValueError(f"{key} in the bundle is too large")
+                with z.open(info) as f:
+                    raw = f.read(MAX_MEMBER_BYTES + 1)
+                if len(raw) > MAX_MEMBER_BYTES:
+                    raise ValueError(f"{key} in the bundle is too large")
+                try:
+                    return raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ValueError(f"{key} in the bundle is not text") from None
+
+            toml_text = member(BUNDLE_TOML)
+            if toml_text is None:
+                raise ValueError(f"the bundle has no {BUNDLE_TOML}")
+            return toml_text, member(BUNDLE_SIDECAR), name or "imported"
+    if len(data) > MAX_MEMBER_BYTES:
+        raise ValueError(f"the profile is larger than {MAX_MEMBER_BYTES // 1024} KiB")
+    try:
+        return data.decode("utf-8"), None, name or "imported"
+    except UnicodeDecodeError:
+        raise ValueError("not a text TOML profile") from None
+
+
+def import_profile(path: Path, directory: Path, zen, allow_extreme: bool = False) -> tuple[bool, str, Path | None]:
+    """Check a bundle or plain TOML and save it as a new profile with a unique
+    name. Never applies it and never sets it for boot."""
+    try:
+        toml_text, side_text, name = read_import(path)
+        data = tomllib.loads(toml_text)
+        target = data.get("target")
+        if not isinstance(target, dict) or not isinstance(target.get("codename"), str):
+            raise ValueError("the profile names no target CPU ([target] codename)")
+        extras = parse_sidecar(side_text) if side_text is not None else None
+    except (OSError, ValueError) as e:  # tomllib.TOMLDecodeError is a ValueError
+        return False, f"Not imported: {e}", None
+    with tempfile.TemporaryDirectory(prefix="corecycler-import-") as tmp:
+        cand = Path(tmp) / "candidate.toml"
+        cand.write_text(toml_text, encoding="utf-8")
+        ok, msg = zen.profile_check("validate", cand, allow_extreme)
+    if not ok:
+        return False, f"Not imported: {msg}", None
+    err = _check_name(name)
+    if err:
+        name = "imported"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        dest = unique_path(directory, name)
+        if extras is not None:
+            with open(sidecar_path(dest), "x", encoding="utf-8") as f:
+                f.write(sidecar_text(extras))
+        with open(dest, "x", encoding="utf-8") as f:
+            f.write(toml_text)
+    except OSError as e:
+        return False, f"Could not save the import: {e}", None
+    return True, f"Imported as {dest.name} (not applied)", dest
+
+
+def open_folder(path: Path, popen: Callable[..., object] = subprocess.Popen) -> tuple[bool, str]:
+    """Open ``path`` in the desktop's file manager, as the desktop user when run
+    under sudo (a file manager should never run as root)."""
+    xdg = shutil.which("xdg-open")
+    if xdg is None:
+        return False, f"xdg-open is not installed; the folder is {path}"
+    argv = [xdg, str(path)]
+    user = os.environ.get("SUDO_USER")
+    if os.geteuid() == 0:
+        runuser = shutil.which("runuser")
+        if not user or user == "root" or runuser is None:
+            return False, f"Not opening a file manager as root; the folder is {path}"
+        argv = [runuser, "-u", user, "--", *argv]
+    try:
+        popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return False, f"Could not open the folder: {e}"
+    return True, f"Opened {path}"

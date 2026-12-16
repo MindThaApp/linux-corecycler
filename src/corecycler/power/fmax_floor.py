@@ -9,7 +9,9 @@ A lower request then runs as two halves: the SMU Fmax at the floor, plus a
 Linux clock limit (cpufreq ``scaling_max_freq`` on every CPU) at the
 requested value through FreqCapper, which records every original first. The
 Linux limit is lifted when Fmax is raised to or above the floor, on a reset,
-and at start-up when it no longer stands for a live Fmax.
+and at start-up when it no longer stands for a live Fmax. A limit equal to
+the boot profile's CPU clock limit (corecycler.power.boot_profile) is kept:
+it is put back at every boot and after sleep.
 """
 
 from __future__ import annotations
@@ -157,7 +159,12 @@ def lift(capper: FreqCapper | None = None) -> bool:
 
 def ceiling_still_valid(ceiling_khz: int, zen=None) -> bool:
     """True while the live SMU Fmax sits at the known floor and the limit is
-    below it: the request the limit stands for is still in force."""
+    below it: the request the limit stands for is still in force. The boot
+    profile's CPU clock limit stands for that profile and is always valid."""
+    from corecycler.power import boot_profile
+
+    if boot_profile.holds(ceiling_khz):
+        return True
     floor = floor_mhz()
     if floor is None or ceiling_khz // 1000 >= floor:
         return False
