@@ -296,7 +296,15 @@ def _rising(new: float | None, cur: float | None) -> bool:
 
 
 def _bad_number(profile: WorkloadProfile) -> str | None:
-    for attr in ("fmax_mhz", "igpu_max_mhz", *(a for a, _ in APU_EXTRA), *(a for a, _ in PBO_FIELDS)):
+    for attr in (
+        "fmax_mhz",
+        "igpu_max_mhz",
+        "stapm_w",
+        "slow_w",
+        "fast_w",
+        *(a for a, _ in APU_EXTRA),
+        *(a for a, _ in PBO_FIELDS),
+    ):
         v = getattr(profile, attr)
         if v is not None and (isinstance(v, bool) or not isinstance(v, int | float) or v <= 0):
             return f"{attr} must be a positive number"

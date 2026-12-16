@@ -543,6 +543,9 @@ def migrate(
             log.info("profile copy lock not taken: %s", e)
         try:
             return _migrate(directory, legacy, legacy_base, results, target)
+        except Exception as e:  # never stops the app: no marker, so the next start tries again
+            log.warning("old workload profiles not copied: %s", e, exc_info=True)
+            return f"Old workload profiles not copied: {e}; tried again at the next start"
         finally:
             if lock is not None:
                 lock.close()
@@ -594,10 +597,14 @@ def _migrate(
             if isinstance(src, str):
                 strays.setdefault(src, toml)
     copied = 0
+    skipped: dict[str, str] = {}
     for prof in profiles:
         if prof.name in done:
             continue
         try:
+            bad = wl._bad_number(prof)
+            if bad:
+                raise ValueError(bad)
             if prof.name in strays:
                 # The run before stopped between the sidecar and the TOML: finish it.
                 toml_text, _side = to_files(prof, None, {"migrated_from": prof.name}, results, target)
@@ -609,9 +616,9 @@ def _migrate(
                 path = create(directory, copy_, results, target, {"migrated_from": prof.name})
                 done[prof.name] = path.stem
             copied += 1
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, TypeError) as e:
             log.warning("profile %r not copied: %s", prof.name, e)
-            return f"Old workload profiles not fully copied ({prof.name}: {e}); retried at the next start"
+            skipped[prof.name] = str(e)
 
     def renamed(name: object) -> object:
         return done.get(name, name) if isinstance(name, str) else name
@@ -625,10 +632,15 @@ def _migrate(
     try:
         mkdir_for_user(legacy)
         with contextlib.suppress(FileExistsError):
-            _create_exclusive(marker, json.dumps({"from": source, "to": str(directory), "names": done}, indent=2))
+            info = {"from": source, "to": str(directory), "names": done, "skipped": sorted(skipped)}
+            _create_exclusive(marker, json.dumps(info, indent=2))
     except OSError as e:
         log.warning("profile copy marker not written: %s", e)
+    msg = None
     if copied:
         log.info("copied %d workload profiles from %s to %s", copied, source, directory)
-        return f"Copied {copied} profiles into {directory}"
-    return None
+        msg = f"Copied {copied} profiles into {directory}"
+    if skipped:
+        bad = "; ".join(f"{name}: {why}" for name, why in skipped.items())
+        msg = (msg + ". " if msg else "") + f"Not copied (left in {source}): {bad}"
+    return msg

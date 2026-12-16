@@ -476,3 +476,62 @@ def test_keys_and_lists_from_the_file_survive_a_save(tmp_path):
     store.save(path, prof)
     data = tomllib.loads(path.read_text())
     assert data["notes"] == ["a", "b"] and data["extra"] == {"my key": {"a.b": [1, 2]}} and data["apu"]["stapm_w"] == 90
+
+
+# --- one bad old profile never blocks the others ---------------------------------
+
+
+def _old(tmp_path, profiles):
+    legacy = tmp_path / "share"
+    legacy.mkdir()
+    (legacy / wl.WORKLOADS_NAME).write_text(json.dumps({"seeded": True, "profiles": profiles}))
+    return legacy, tmp_path / "profiles"
+
+
+def test_a_bad_old_profile_is_skipped_and_the_rest_copied_once(tmp_path):
+    legacy, pdir = _old(
+        tmp_path,
+        [
+            {"name": "A", "fmax_mhz": 4000},
+            {"name": "B", "fmax_mhz": "fast"},
+            {"name": "C", "stapm_w": [1]},
+            {"name": "D", "fmax_mhz": 4200},
+        ],
+    )
+    before = (legacy / wl.WORKLOADS_NAME).read_bytes()
+    msg = store.migrate(pdir, legacy, RESULTS, TARGET)
+    assert "Copied 2" in msg and "B" in msg and "C" in msg
+    assert sorted(e.name for e in store.list_entries(pdir)) == ["A", "D"]
+    marker = json.loads((legacy / store.MARKER_NAME).read_text())
+    assert sorted(marker["skipped"]) == ["B", "C"]
+    (pdir / "A.toml").unlink()  # the user deleted a copy: it is not made again
+    assert store.migrate(pdir, legacy, RESULTS, TARGET) is None
+    assert sorted(e.name for e in store.list_entries(pdir)) == ["D"]
+    assert (legacy / wl.WORKLOADS_NAME).read_bytes() == before
+
+
+def test_a_failing_copy_does_not_stop_the_others(tmp_path, monkeypatch):
+    legacy, pdir = _old(tmp_path, [{"name": "A"}, {"name": "B"}])
+    real = store.create
+
+    def create(directory, prof, *a, **kw):
+        if prof.name == "A":
+            raise TypeError("boom")
+        return real(directory, prof, *a, **kw)
+
+    monkeypatch.setattr(store, "create", create)
+    msg = store.migrate(pdir, legacy, RESULTS, TARGET)
+    assert "Copied 1" in msg and "A" in msg
+    assert [e.name for e in store.list_entries(pdir)] == ["B"]
+
+
+def test_migrate_never_raises(tmp_path, monkeypatch):
+    legacy, pdir = _old(tmp_path, [{"name": "A"}])
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(store, "list_entries", boom)
+    msg = store.migrate(pdir, legacy, RESULTS, TARGET)
+    assert "not copied" in msg and "disk on fire" in msg
+    assert not (legacy / store.MARKER_NAME).exists()
