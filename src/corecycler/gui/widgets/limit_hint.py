@@ -8,12 +8,15 @@ known stays plain.
 
 from __future__ import annotations
 
+import logging
 import weakref
 
 from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QHBoxLayout, QLabel, QWidget
 
 from corecycler.gui.style import theme
 from corecycler.power import board_limits, fmax_floor
+
+log = logging.getLogger(__name__)
 
 _ROWS: weakref.WeakSet[HintRow] = weakref.WeakSet()
 
@@ -124,7 +127,8 @@ def load_igpu_boot() -> None:
     """Read the startup cap status (a file and one systemctl call)."""
     try:
         boot = _read_igpu_boot()
-    except Exception:  # a hint only: never let it break a tab
+    except Exception as e:  # a hint only: never let it break a tab
+        log.info("iGPU startup cap status unreadable: %s", e)
         return
     set_igpu_boot(boot)
 

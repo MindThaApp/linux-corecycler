@@ -824,3 +824,11 @@ def no_real_igpu_startup_cap(monkeypatch):
 
     monkeypatch.setattr(limit_hint, "_read_igpu_boot", lambda: None)
     monkeypatch.setattr(limit_hint, "_IGPU_BOOT", [None])
+
+
+@pytest.fixture(autouse=True)
+def isolated_zensmu_remembered(tmp_path, monkeypatch):
+    """Values the ZenSMU tab remembers for this boot go to a per-test file."""
+    from corecycler.gui import zensmu_tab
+
+    monkeypatch.setattr(zensmu_tab, "_remembered_path", lambda: tmp_path / "zensmu-set.json")

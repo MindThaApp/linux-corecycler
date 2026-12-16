@@ -247,7 +247,8 @@ class ProfilesPanel(QGroupBox):
             st = self._igpu.read()
             try:
                 boot = limit_hint._read_igpu_boot()
-            except Exception:
+            except Exception as e:  # a hint only
+                log.info("iGPU startup cap status unreadable: %s", e)
                 boot = None
             return results, (st.range_max if st else None), boot
 
