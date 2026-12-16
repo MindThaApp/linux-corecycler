@@ -337,7 +337,16 @@ def to_files(
         _put(side, "flat_power", True if prof.flat_power else None)
     side_text = json.dumps(side, indent=2) + "\n"
     zenwatt_profile.parse_sidecar(side_text)  # what the boot path reads must stay valid
-    return dump_toml(data), side_text
+    toml_text = dump_toml(data)
+    # Read both back before anything is written: a file that would not say
+    # exactly what was meant is never written.
+    try:
+        same = tomllib.loads(toml_text) == data and json.loads(side_text) == side
+    except ValueError:
+        same = False
+    if not same:
+        raise ValueError(f"{prof.name}: the profile could not be written exactly; nothing was saved")
+    return toml_text, side_text
 
 
 def _check_name(name: str) -> str | None:

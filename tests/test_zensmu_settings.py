@@ -360,3 +360,15 @@ def test_a_preview_records_nothing(tmp_path, monkeypatch):
     with patch(RUN, return_value=_ok("clamped apu.stapm_w (req 140W cap 132)")):
         _zen().run_write(["apu", "set", "--stapm", "140"], preview=True)
     assert not f.exists()
+
+
+def test_dump_toml_writes_arrays_quoted_keys_and_nested_tables():
+    data = {
+        "schema": 1,
+        "list": [1, 2.5, "x"],
+        "nested": [[1, 2], [{"a": 1}]],
+        "odd keys": {"with space": 1, "dot.ted": "v", "": 0, "ünï": True},
+        "deep": {"a": {"b": {"c": [3]}, "s": 'quote " and \\ and \x7f and \x01 and 😀'}},
+        "empty": {},
+    }
+    assert tomllib.loads(dump_toml(data)) == data

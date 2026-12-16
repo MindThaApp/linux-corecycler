@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -466,22 +467,39 @@ def unique_path(directory: Path, name: str) -> Path:
         n += 1
 
 
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _toml_str(v: str) -> str:
+    """A TOML basic string: JSON escapes, plus DEL, which TOML wants escaped."""
+    return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _toml_key(k: object) -> str:
+    k = str(k)
+    return k if _BARE_KEY.fullmatch(k) else _toml_str(k)
+
+
 def _toml_val(v: object) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
         return repr(v)
-    return json.dumps(str(v))  # JSON strings are valid TOML basic strings
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_val(x)}" for k, x in v.items()) + " }"
+    return _toml_str(str(v))
 
 
 def dump_toml(data: dict, _prefix: str = "") -> str:
-    """Minimal TOML writer for profile dicts (scalars and nested tables)."""
+    """TOML writer for profile dicts: scalars, arrays and nested tables."""
     scalars = [(k, v) for k, v in data.items() if not isinstance(v, dict)]
     tables = [(k, v) for k, v in data.items() if isinstance(v, dict)]
-    lines = [f"{k} = {_toml_val(v)}" for k, v in scalars]
+    lines = [f"{_toml_key(k)} = {_toml_val(v)}" for k, v in scalars]
     out = "\n".join(lines) + ("\n" if lines else "")
     for k, v in tables:
-        name = f"{_prefix}{k}"
+        name = f"{_prefix}{_toml_key(k)}"
         body = dump_toml(v, name + ".")
         out += f"\n[{name}]\n{body}"
     return out

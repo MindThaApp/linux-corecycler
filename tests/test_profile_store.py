@@ -452,3 +452,27 @@ def test_apply_always_sets_or_clears_the_clock_limit_the_profile_asks_for():
     prof = wl.WorkloadProfile("f", cpu_result=None, gpu_result=None, fmax_mhz=4800, igpu_set=False)
     plan = wl.plan_apply(prof, RESULTS, wl.CurrentState(4800, 2900, (45, 45, 55)))
     assert [s.fmax for s in plan.steps if s.fmax] == [4800]  # SMU already at 4800: the Linux limit still follows
+
+
+@pytest.mark.parametrize("bad", ["schema = 1\n[apu\n", "schema = 2\n"])
+def test_a_file_that_does_not_read_back_the_same_is_never_written(odd, monkeypatch, bad):
+    before = odd.read_bytes(), zenwatt_profile.sidecar_path(odd).read_bytes()
+    prof = store.load(odd)
+    prof.slow_w = 140
+    monkeypatch.setattr(store, "dump_toml", lambda data: bad)
+    with pytest.raises(ValueError, match="could not be written exactly"):
+        store.save(odd, prof)
+    with pytest.raises(ValueError, match="could not be written exactly"):
+        store.create(odd.parent, prof)
+    assert (odd.read_bytes(), zenwatt_profile.sidecar_path(odd).read_bytes()) == before
+    assert sorted(p.name for p in odd.parent.iterdir()) == ["odd.toml", "odd.zenwatt.json"]
+
+
+def test_keys_and_lists_from_the_file_survive_a_save(tmp_path):
+    path = tmp_path / "k.toml"
+    path.write_text('schema = 1\nnotes = ["a", "b"]\n\n[apu]\nstapm_w = 100\n\n[extra."my key"]\n"a.b" = [1, 2]\n')
+    prof = store.load(path)
+    prof.stapm_w = 90
+    store.save(path, prof)
+    data = tomllib.loads(path.read_text())
+    assert data["notes"] == ["a", "b"] and data["extra"] == {"my key": {"a.b": [1, 2]}} and data["apu"]["stapm_w"] == 90
