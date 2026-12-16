@@ -86,7 +86,7 @@ def _set_via_helper(mode: str, run: Run, denied: str) -> tuple[bool, str]:
     if access.use_helper() is None:
         return False, denied + " (set up hardware access to change it as a normal user)"
     try:
-        r = run(helper_argv("power-mode", mode), capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+        r = run(helper_argv("hw", "power-mode", mode), capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"zenwatt-helper failed: {e}"
     if r.returncode != 0:

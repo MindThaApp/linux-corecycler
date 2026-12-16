@@ -372,11 +372,11 @@ class MainWindow(QMainWindow):
         from corecycler import access
 
         st = access.detect()
-        missing = [] if st.msr_readable else ["MSR (clock stretch, per-core power)"]
-        if st.smu_present and not (st.is_root or st.smu_writable):
-            missing.append("Curve Optimizer (SMU)")
         if st.ready:
-            self._access_label.setText("  \u26a0 " + " and ".join(missing) + " unavailable" if missing else "")
+            note = "" if st.msr_readable else "  \u26a0 MSR (clock stretch, per-core power) unavailable"
+            if st.update_available:
+                note += "  helper update available"
+            self._access_label.setText(note)
             self._access_label.setToolTip("MSR registers need root (CAP_SYS_RAWIO); everything else works")
         else:
             self._access_label.setText("  Read-only mode")

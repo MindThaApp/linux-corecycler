@@ -1,11 +1,15 @@
-"""Run the one-time setup, its undo, and the root helper, through pkexec.
+"""Run the one-time setup, its undo, and the root helper programs, through pkexec.
 
 The setup never runs code from the app's own folder as root: that folder is
 user-writable (a venv, an unpacked folder, an AppImage mount). Instead the
 helper's bytes are staged in a private temp dir, and a short bootstrap run by
 the system Python (isolated mode) reads them ONCE, checks their SHA-256
-against the value computed here, copies them to /usr/local/lib/zenwatt as
-root-owned 0755, and only then runs that installed copy.
+against the value shown to the user, copies them to /usr/local/lib/zenwatt as
+three root-owned 0755 programs, and only then runs the installed admin copy.
+
+The SHA-256 comes from the same user-writable folder, so it proves only that
+what is installed is what was shown. Installing or updating happens only on an
+explicit click; packaged installs (deb, AUR) are the trusted source.
 """
 
 from __future__ import annotations
@@ -22,13 +26,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 from corecycler import access
-from corecycler.access import zenwatt_helper as helper
 
 log = logging.getLogger(__name__)
 
 SYSTEM_PYTHON = "/usr/bin/python3"
 PKEXEC_TIMEOUT_S = 600  # the user may take a while to type the password
-HELPER_TIMEOUT_S = 180
+HELPER_TIMEOUT_S = 60
 
 # pkexec exit codes when no command ran.
 _PKEXEC_DISMISSED = 126
@@ -38,44 +41,54 @@ Run = Callable[..., subprocess.CompletedProcess]
 
 BOOTSTRAP = """\
 import hashlib, os, stat, sys
-want, src = sys.argv[1], sys.argv[2]
+want, src, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
+if extra not in ([], ["--remote"]):
+    sys.exit("zenwatt: bad arguments; nothing installed")
 fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
 with os.fdopen(fd, "rb") as f:
     data = f.read(1 << 20)
 if hashlib.sha256(data).hexdigest() != want:
     sys.exit("zenwatt: helper checksum mismatch; nothing installed")
+os.chdir("/")
 d = "/usr/local/lib/zenwatt"
 os.makedirs(d, mode=0o755, exist_ok=True)
 st = os.lstat(d)
 if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     sys.exit("zenwatt: " + d + " is not a root-owned directory; nothing installed")
-dest = d + "/zenwatt-helper"
-if os.path.lexists(dest):
-    st = os.lstat(dest)
-    with open(dest, "rb") as f:
-        ours = stat.S_ISREG(st.st_mode) and b"Managed by zenwatt-helper" in f.read(1 << 20)
-    if not ours:
-        sys.exit("zenwatt: " + dest + " exists and was not installed by ZenWatt; nothing installed")
-tmp = d + "/.zenwatt-helper.new"
-if os.path.lexists(tmp):
-    os.unlink(tmp)
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
-with os.fdopen(fd, "wb") as f:
-    f.write(data)
-    f.flush()
-    os.fsync(f.fileno())
-os.chmod(tmp, 0o755)
-os.replace(tmp, dest)
-os.execv(dest, [dest, "install"])
+names = ("zenwatt-hw", "zenwatt-extreme", "zenwatt-admin")
+for name in names:
+    dest = d + "/" + name
+    if os.path.lexists(dest):
+        st = os.lstat(dest)
+        with open(dest, "rb") as f:
+            ours = stat.S_ISREG(st.st_mode) and b"Managed by zenwatt-helper" in f.read(1 << 20)
+        if not ours:
+            sys.exit("zenwatt: " + dest + " exists and was not installed by ZenWatt; nothing installed")
+for name in names:
+    dest = d + "/" + name
+    tmp = d + "/." + name + ".new"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+admin = d + "/zenwatt-admin"
+os.execv(admin, [admin, "install", *extra])
 """
 
 
-def setup_argv(src: Path, sha: str) -> list[str]:
-    return ["pkexec", SYSTEM_PYTHON, "-I", "-S", "-c", BOOTSTRAP, sha, str(src)]
+def setup_argv(src: Path, sha: str, allow_remote: bool = False, as_root: bool = False) -> list[str]:
+    head = [] if as_root else ["pkexec"]
+    return [*head, SYSTEM_PYTHON, "-I", "-S", "-c", BOOTSTRAP, sha, str(src), *(["--remote"] if allow_remote else [])]
 
 
-def helper_argv(*args: str) -> list[str]:
-    return ["pkexec", helper.HELPER_PATH, *args]
+def helper_argv(role: str, *args: str) -> list[str]:
+    """pkexec + the root helper program for ``role`` (hw, extreme, admin)."""
+    return ["pkexec", access.ROLE_PATHS[role], *args]
 
 
 def _result(proc: subprocess.CompletedProcess, done: str) -> tuple[bool, str]:
@@ -87,26 +100,74 @@ def _result(proc: subprocess.CompletedProcess, done: str) -> tuple[bool, str]:
 
 
 def missing_tools(which: Callable[[str], str | None] = shutil.which) -> list[str]:
-    out = [] if which("pkexec") else ["pkexec (polkit)"]
+    out = [] if which("pkexec") or os.geteuid() == 0 else ["pkexec (polkit)"]
     if not Path(SYSTEM_PYTHON).is_file():
         out.append(SYSTEM_PYTHON)
     return out
 
 
-def run_setup(run: Run = subprocess.run, which: Callable[[str], str | None] = shutil.which) -> tuple[bool, str]:
-    """Install or update the helper and the access rules. Asks for the admin password once."""
+def session_is_remote(run: Run | None = None) -> bool:
+    """True when this desktop session is a remote one (logind Remote=yes)."""
+    run = run or subprocess.run
+    sid = os.environ.get("XDG_SESSION_ID", "")
+    if not sid:
+        return False
+    try:
+        r = run(
+            ["loginctl", "show-session", sid, "-p", "Remote", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and (r.stdout or "").strip() == "yes"
+
+
+def source_description() -> tuple[str, str]:
+    """(source path, SHA-256) of the helper this app would install: shown before installing."""
+    return str(access.HELPER_SOURCE), access.helper_sha256()
+
+
+def run_setup(
+    run: Run | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    allow_remote: bool | None = None,
+) -> tuple[bool, str]:
+    """Install or update the helper and the access rules. Asks for the admin
+    password once (as root: no prompt; the caller is the invoking user)."""
+    run = run or subprocess.run
     missing = missing_tools(which)
     if missing:
         return False, "Cannot set up hardware access: missing " + ", ".join(missing)
+    if allow_remote is None:
+        allow_remote = session_is_remote(run)
     data = access.helper_bytes()
     sha = hashlib.sha256(data).hexdigest()
+    as_root = os.geteuid() == 0
+    env = None
+    if as_root:
+        from corecycler.config.paths import invoking_uid
+
+        uid = invoking_uid()
+        if uid == 0:
+            return False, "Run the setup from your desktop user (or with sudo), not as plain root"
+        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "PKEXEC_UID": str(uid)}
     stage = Path(tempfile.mkdtemp(prefix="zenwatt-setup-"))  # 0700, ours
+    src = stage / "zenwatt-helper"
     try:
-        src = stage / "zenwatt-helper"
         with open(src, "xb") as f:
             f.write(data)
         try:
-            proc = run(setup_argv(src, sha), capture_output=True, text=True, timeout=PKEXEC_TIMEOUT_S, check=False)
+            proc = run(
+                setup_argv(src, sha, allow_remote, as_root),
+                capture_output=True,
+                text=True,
+                timeout=PKEXEC_TIMEOUT_S,
+                check=False,
+                env=env,
+            )
         except (OSError, subprocess.SubprocessError) as e:
             return False, f"pkexec failed: {e}"
         return _result(proc, "Hardware access set up")
@@ -115,31 +176,42 @@ def run_setup(run: Run = subprocess.run, which: Callable[[str], str | None] = sh
         stage.rmdir()
 
 
-def run_uninstall(run: Run = subprocess.run) -> tuple[bool, str]:
-    """Undo the setup: rules, boot unit, polkit rule, group membership, helper."""
+def run_uninstall(run: Run | None = None) -> tuple[bool, str]:
+    """Undo the setup: rules, boot unit, polkit rules, group membership, helper."""
+    run = run or subprocess.run
     if access.installed_helper() is None:
         return False, "Hardware access is not set up (no helper installed)"
     try:
-        proc = run(helper_argv("uninstall"), capture_output=True, text=True, timeout=PKEXEC_TIMEOUT_S, check=False)
+        proc = run(
+            helper_argv("admin", "uninstall"), capture_output=True, text=True, timeout=PKEXEC_TIMEOUT_S, check=False
+        )
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"pkexec failed: {e}"
     return _result(proc, "Hardware access removed")
 
 
-def run_helper(args: list[str], run: Run = subprocess.run, timeout: int = HELPER_TIMEOUT_S) -> tuple[int, str, str]:
+def run_helper(
+    args: list[str],
+    run: Run | None = None,
+    timeout: int = HELPER_TIMEOUT_S,
+    role: str = "hw",
+    stdin: str | None = None,
+) -> tuple[int, str, str]:
     """Run one helper command; (code, stdout, stderr). Never raises."""
+    run = run or subprocess.run
+    kw = {"input": stdin} if stdin is not None else {}
     try:
-        proc = run(helper_argv(*args), capture_output=True, text=True, timeout=timeout, check=False)
+        proc = run(helper_argv(role, *args), capture_output=True, text=True, timeout=timeout, check=False, **kw)
     except (OSError, subprocess.SubprocessError) as e:
         return 1, "", f"pkexec failed: {e}"
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
-def repair_perms(run: Run = subprocess.run) -> bool:
+def repair_perms(run: Run | None = None) -> bool:
     """Re-apply the file permissions (no password for group members)."""
     code, _, err = run_helper(["perms"], run)
     if code != 0:
-        log.info("zenwatt-helper perms failed: %s", err.strip())
+        log.info("zenwatt-hw perms failed: %s", err.strip())
     return code == 0
 
 

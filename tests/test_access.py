@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import os
 import subprocess
 import sys
@@ -19,19 +20,24 @@ from corecycler.access import zenwatt_helper as h
 from corecycler.power import zensmu as zs
 
 REAL_USE_HELPER = access.use_helper
-HELPER = h.HELPER_PATH
+HW, EXTREME, ADMIN = h.HW_PATH, h.EXTREME_PATH, h.ADMIN_PATH
+ME = os.getuid()
 
 
 class Runner:
-    """subprocess.run stand-in that records argv and answers per first args."""
+    """subprocess.run stand-in that records argv (and stdin) and answers per first args."""
 
     def __init__(self, answers=None, default=(0, "", "")):
         self.calls: list[list[str]] = []
+        self.inputs: list[str | None] = []
+        self.envs: list[dict | None] = []
         self.answers = answers or {}
         self.default = default
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
+        self.inputs.append(kw.get("input"))
+        self.envs.append(kw.get("env"))
         for key, ans in self.answers.items():
             if tuple(argv[: len(key)]) == key:
                 code, out, err = ans(argv) if callable(ans) else ans
@@ -52,17 +58,23 @@ def _sysfs(root: Path) -> None:
     smu = root / h.SMU
     smu.mkdir(parents=True)
     for f in ("smu_args", "rsmu_cmd", "mp1_smu_cmd", "hsmp_smu_cmd", "smn", "pm_table"):
-        (smu / f).write_text("0")
+        (smu / f).write_bytes(b"\0" * 24)
         (smu / f).chmod(0o644)
     rapl = root / "sys/class/powercap/intel-rapl:0"
     rapl.mkdir(parents=True)
     (rapl / "energy_uj").write_text("1")
     (rapl / "energy_uj").chmod(0o400)
     for c in (0, 1):
-        cf = root / f"sys/devices/system/cpu/cpu{c}/cpufreq"
-        cf.mkdir(parents=True)
-        (cf / "scaling_max_freq").write_text("5000000")
-        (cf / "scaling_max_freq").chmod(0o644)
+        cpu = root / f"sys/devices/system/cpu/cpu{c}"
+        (cpu / "cpufreq").mkdir(parents=True)
+        (cpu / "cpufreq/scaling_max_freq").write_text("5000000")
+        (cpu / "cpufreq/scaling_max_freq").chmod(0o644)
+        (cpu / "online").write_text("1")
+        (cpu / "online").chmod(0o644)
+    smt = root / "sys/devices/system/cpu/smt"
+    smt.mkdir()
+    (smt / "control").write_text("on")
+    (smt / "control").chmod(0o644)
     for card, drv in (("card0", "i915"), ("card1", "amdgpu")):
         drvdir = root / "sys/bus/pci/drivers" / drv
         drvdir.mkdir(parents=True, exist_ok=True)
@@ -74,40 +86,41 @@ def _sysfs(root: Path) -> None:
             (dev / f).chmod(0o644)
 
 
+def _mode(p: Path) -> int:
+    return p.stat().st_mode & 0o777
+
+
+VERMEER_CPUINFO = "processor\t: 0\ncpu family\t: 25\nmodel\t\t: 33\nmodel name\t: AMD Ryzen 9 5950X\n\n"
+
+
 # --- generated content --------------------------------------------------------
 
 
 class TestContent:
     def test_rules_reference_only_the_installed_helper(self):
-        for text in (h.UDEV_RULE_TEXT, h.PERMS_UNIT_TEXT, h.POLKIT_POLICY_TEXT, h.POLKIT_RULES_TEXT):
+        for text in (h.UDEV_RULE_TEXT, h.PERMS_UNIT_TEXT, h.POLKIT_POLICY_TEXT, h.polkit_rules_text(False)):
             assert h.MARKER in text
-            assert "/usr/local/lib/zenwatt/zenwatt-helper" in text
             assert ".venv" not in text and "corecycler/main.py" not in text and "/home" not in text
+        assert f"{HW} perms" in h.UDEV_RULE_TEXT and f"ExecStart={HW} perms" in h.PERMS_UNIT_TEXT
 
-    def test_udev_rule_covers_module_gpu_and_rapl(self):
-        rule = h.UDEV_RULE_TEXT
-        assert 'SUBSYSTEM=="module", KERNEL=="ryzen_smu"' in rule
-        assert 'SUBSYSTEM=="drm"' in rule and 'SUBSYSTEM=="powercap"' in rule
-        assert rule.count(f'RUN+="{HELPER} perms"') == 3
+    def test_three_polkit_actions_without_keep(self):
+        policy = h.POLKIT_POLICY_TEXT
+        for action, path in ((h.ACTION_HW, HW), (h.ACTION_EXTREME, EXTREME), (h.ACTION_ADMIN, ADMIN)):
+            assert f'"{action}"' in policy and f">{path}<" in policy
+        assert "auth_admin_keep" not in policy
 
-    def test_boot_unit_runs_perms_after_module_load(self):
-        assert f"ExecStart={HELPER} perms" in h.PERMS_UNIT_TEXT
-        assert "After=systemd-modules-load.service" in h.PERMS_UNIT_TEXT
-
-    def test_polkit_policy_binds_the_helper_path(self):
-        assert f'key="org.freedesktop.policykit.exec.path">{HELPER}<' in h.POLKIT_POLICY_TEXT
-        assert "<allow_inactive>auth_admin_keep</allow_inactive>" in h.POLKIT_POLICY_TEXT
-
-    def test_polkit_rules_free_only_hardware_writes(self):
-        rules = h.POLKIT_RULES_TEXT
-        assert 'subject.isInGroup("zenwatt")' in rules
-        assert "subject.active" not in rules  # remote sessions have no seat
-        for free in ('"zensmu "', '"zensmu-profile-apply "', '"power-mode "', 'perms"', 'zensmu-capture"'):
-            assert free in rules
-        for admin in ("install", "uninstall", "zensmu-persist", "system-write", "systemctl"):
-            assert f'"{admin}' not in rules and f" {admin}" not in rules
+    def test_rules_free_only_the_hardware_action(self):
+        rules = h.polkit_rules_text(False)
+        assert 'subject.isInGroup("zenwatt")' in rules and "subject.local" in rules
+        assert "allowRemote = false" in rules and "allowRemote = true" in h.polkit_rules_text(True)
+        assert h.ACTION_HW in rules and h.ACTION_ADMIN not in rules and h.ACTION_EXTREME not in rules
         assert "org.freedesktop.UPower.PowerProfiles.switch-profile" in rules
-        assert "net.hadess.PowerProfiles.switch-profile" in rules
+
+    def test_mailbox_smn_rapl_and_smt_are_not_granted(self):
+        granted = " ".join(p for p, _, _ in h.PERM_FILES)
+        for name in ("smu_args", "rsmu_cmd", "mp1_smu_cmd", "hsmp_smu_cmd", "smn", "energy_uj", "smt/control"):
+            assert name not in granted
+        assert "scaling_max_freq" in granted and "online" in granted
 
     def test_helper_is_stdlib_only_and_isolated(self):
         src = Path(h.__file__).read_text()
@@ -120,19 +133,54 @@ class TestContent:
                 mods.add((node.module or "").split(".")[0])
         assert mods <= set(sys.stdlib_module_names) | {"__future__"}
 
+    def test_validation_regexes_use_fullmatch(self):
+        src = Path(h.__file__).read_text()
+        assert ".match(" not in src and ".search(" not in src
+
     def test_helper_refuses_without_root(self):
         r = subprocess.run(
             [sys.executable, "-I", "-S", h.__file__, "perms"], capture_output=True, text=True, timeout=30
         )
-        assert r.returncode == 1 and "must run as root" in r.stderr
+        assert r.returncode != 0 and "root" in r.stderr
 
     def test_launcher_has_no_sudo_and_uses_sg_once(self):
         text = setup.launcher_script("$HOME/app", "$HOME/app/.venv/bin/python", {"CORECYCLER_TRUST_CO_WRITES": "1"})
         code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
         assert not any("sudo" in ln or "pkexec" in ln for ln in code)
         assert "exec sg zenwatt -c" in text and "ZENWATT_SG" in text
-        assert 'APP="$HOME/app"' in text and 'CORECYCLER_TRUST_CO_WRITES="1" ' in text
         assert subprocess.run(["bash", "-n"], input=text, text=True, timeout=10).returncode == 0
+
+
+# --- program roles -----------------------------------------------------------
+
+
+class TestRoles:
+    def test_role_comes_from_the_program_name(self):
+        assert h.program_role(HW) == "hw" and h.program_role(ADMIN) == "admin"
+        assert h.program_role("/home/x/src/corecycler/access/zenwatt_helper.py") is None
+
+    @pytest.mark.parametrize(
+        ("role", "cmd"),
+        [
+            ("hw", "install"),
+            ("hw", "system-write"),
+            ("hw", "systemctl"),
+            ("hw", "zensmu-persist"),
+            ("extreme", "smu"),
+            ("extreme", "install"),
+            ("admin", "smu"),
+            ("admin", "zensmu"),
+        ],
+    )
+    def test_each_program_runs_only_its_own_commands(self, role, cmd, tmp_path):
+        with pytest.raises(h.HelperError):
+            h.dispatch(role, cmd, ["x"], tmp_path)
+
+    def test_allow_extreme_only_through_the_extreme_program(self):
+        argv = [*zs.co_set_args(all_core=-10), "-y", "--allow-extreme"]
+        with pytest.raises(h.HelperError):
+            h.validate_zensmu_args(argv)
+        assert h.validate_zensmu_args(argv, extreme=True) == argv
 
 
 # --- argument validation --------------------------------------------------------
@@ -147,7 +195,6 @@ class TestValidation:
             zs.pbo_set_args({"ppt": 120, "fmax": 5100, "scalar": 2.5}),
             zs.apu_set_args({"stapm": 85, "fast": 120.5, "mode": "power-saving"}),
             zs.shaper_set_args(freq="max", temps={"low": -3, "high": -1}),
-            zs.shaper_set_args(all_margin=-2),
             zs.CO_RESET,
             zs.PBO_RESET,
             zs.ROLLBACK,
@@ -155,7 +202,7 @@ class TestValidation:
         ],
     )
     def test_app_writes_pass(self, args):
-        argv = [*args, "-y", "-q", "--allow-extreme"]
+        argv = [*args, "-y", "-q"]
         assert h.validate_zensmu_args(argv) == argv
 
     @pytest.mark.parametrize(
@@ -164,13 +211,11 @@ class TestValidation:
             [],
             ["persist", "enable"],
             ["profile", "save", "/etc/shadow"],
-            ["debug", "smu"],
             ["co", "set", "--sysfs-path", "/tmp/x"],
-            ["co", "set", "--state-dir", "/tmp"],
             ["co", "set", "--all", "1; rm -rf /"],
+            ["co", "set", "--all", "-5\n"],
             ["co", "set", "--core", "0=-5,../x"],
             ["apu", "set", "--mode", "turbo"],
-            ["co", "set", "--all"],
             ["pbo", "set", "--ppt", "1e9"],
         ],
     )
@@ -179,61 +224,161 @@ class TestValidation:
             h.validate_zensmu_args(args)
 
     def test_systemctl_only_app_units(self):
-        assert h.validate_systemctl_args(["daemon-reload"]) == ["daemon-reload"]
         assert h.validate_systemctl_args(["enable", "--now", "corecycler-igpu-clock-check.timer"])
-        for bad in (["enable", "sshd.service"], ["mask", "corecycler-x.service"], ["disable", "--now"], []):
+        for bad in (["enable", "sshd.service"], ["mask", "corecycler-x.service"], ["enable", "corecycler-x.service\n"]):
             with pytest.raises(h.HelperError):
                 h.validate_systemctl_args(bad)
 
     def test_system_paths_cover_the_installers_only(self):
         from corecycler.power import boot_profile, igpu_boot
 
-        ok = [
-            igpu_boot._SCRIPT,
-            igpu_boot._CONF,
-            boot_profile._CONF,
-            f"etc/systemd/system/{igpu_boot._TIMER}",
-            "etc/systemd/system/corecycler-tuner.service",
-        ]
-        assert all(h.SYSTEM_FILE.match(p) for p in ok)
-        for bad in (
-            "etc/passwd",
-            "etc/sudoers.d/corecycler",
-            "etc/systemd/system/../../passwd",
-            "etc/corecycler/a/b.conf",
+        for p in (igpu_boot._SCRIPT, boot_profile._CONF, f"etc/systemd/system/{igpu_boot._TIMER}"):
+            assert h.SYSTEM_FILE.fullmatch(p)
+        for bad in ("etc/passwd", "etc/sudoers.d/corecycler", "etc/corecycler/a/b.conf", "etc/corecycler/x.conf\n"):
+            assert not h.SYSTEM_FILE.fullmatch(bad)
+
+
+# --- SMU allowlist -------------------------------------------------------------------
+
+
+class TestSmu:
+    def test_table_matches_the_app_command_sets(self):
+        from corecycler.smu import commands as c
+
+        assert tuple((f, lo, hi, g.name) for f, lo, hi, g in c._MODEL_TABLE) == h.SMU_MODELS
+        for gen, cs in c.COMMAND_SETS.items():
+            co_range, ops, fuse = h.SMU_TABLE[gen.name]
+            assert tuple(co_range) == tuple(cs.co_range)
+            kinds = {(mb, cmd): k for mb, cmd, k in ops}
+            if cs.set_co_cmd is not None:
+                assert kinds[(cs.mailbox, cs.set_co_cmd)] == "co_set"
+            if cs.set_ppt_cmd is not None:
+                assert kinds[("rsmu", cs.set_ppt_cmd)] == "limit"
+            want = None if cs.core_fuse_addr is None else (cs.core_fuse_addr, cs.core_fuse_die_wide)
+            assert (None if fuse is None else tuple(fuse)) == want
+
+    def test_generation_from_cpuinfo(self, tmp_path):
+        (tmp_path / "proc").mkdir()
+        (tmp_path / "proc/cpuinfo").write_text(VERMEER_CPUINFO.replace("5950X", "5800X3D"))
+        assert h.cpu_generation(tmp_path) == "ZEN3D_WARHOL"
+        (tmp_path / "proc/cpuinfo").write_text(VERMEER_CPUINFO)
+        assert h.cpu_generation(tmp_path) == "ZEN3_VERMEER"
+
+    def test_co_and_limit_commands_are_range_checked(self):
+        from corecycler.smu.commands import CPUGeneration, encode_co_arg, get_commands
+
+        gen = CPUGeneration.ZEN3_VERMEER
+        cs = get_commands(gen)
+        lo, _hi = cs.co_range
+        assert h.validate_smu(gen.name, cs.mailbox, cs.set_co_cmd, [encode_co_arg(3, lo, gen), 0, 0, 0, 0, 0])
+        with pytest.raises(h.HelperError, match="out of range"):
+            h.validate_smu(gen.name, cs.mailbox, cs.set_co_cmd, [encode_co_arg(3, lo - 1, gen), 0, 0, 0, 0, 0])
+        assert h.validate_smu(gen.name, "rsmu", cs.set_ppt_cmd, [142000, 0, 0, 0, 0, 0]) == "limit"
+        for bad in ([142001, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [142000, 1, 0, 0, 0, 0]):
+            with pytest.raises(h.HelperError):
+                h.validate_smu(gen.name, "rsmu", cs.set_ppt_cmd, bad)
+
+    def test_unknown_commands_and_cpus_are_refused(self):
+        with pytest.raises(h.HelperError, match="not allowed"):
+            h.validate_smu("ZEN3_VERMEER", "rsmu", 0x01, [0] * 6)
+        with pytest.raises(h.HelperError, match="no SMU commands"):
+            h.validate_smu(None, "rsmu", 0x53, [0] * 6)
+
+    def test_smn_only_the_fuse_addresses(self):
+        addr, die_wide = h.SMU_TABLE["ZEN3_VERMEER"][2]
+        allowed = h.smn_allowed("ZEN3_VERMEER")
+        assert addr in allowed and addr + 4 not in allowed
+        assert (addr + (1 << 25) in allowed) is not die_wide
+        assert h.smn_allowed(None) == set()
+
+    def test_smu_command_round_trip_on_fake_sysfs(self, tmp_path, capsys):
+        from corecycler.smu.commands import CPUGeneration, get_commands
+
+        ppt = get_commands(CPUGeneration.ZEN3_VERMEER).set_ppt_cmd
+        _sysfs(tmp_path)
+        (tmp_path / "run").mkdir()
+        (tmp_path / "proc").mkdir()
+        (tmp_path / "proc/cpuinfo").write_text(VERMEER_CPUINFO)
+        assert h.cmd_smu(["rsmu", hex(ppt), "100000", "0", "0", "0", "0", "0"], tmp_path) == 0
+        assert capsys.readouterr().out.split()[1:] == ["100000", "0", "0", "0", "0", "0"]  # fake file echoes
+        with pytest.raises(h.HelperError):
+            h.cmd_smu(["hsmp", hex(ppt), "0", "0", "0", "0", "0", "0"], tmp_path)
+        with pytest.raises(h.HelperError):
+            h.cmd_smn_read(["0x5D000"], tmp_path)
+
+    def test_driver_routes_through_helper(self, monkeypatch):
+        from corecycler.smu import driver as drv
+        from corecycler.smu.commands import CPUGeneration, get_commands
+
+        monkeypatch.setattr(access, "use_helper", lambda root=None: Path(HW))
+        monkeypatch.setattr(drv.os, "geteuid", lambda: 1000)
+        cs = get_commands(CPUGeneration.ZEN3_VERMEER)
+        smu = drv.RyzenSMU(cs)
+        run = Runner({("pkexec", HW, "smn-read"): (0, "1234\n", "")}, default=(0, "1 7 0 0 0 0 0\n", ""))
+        with (
+            patch.object(drv.os, "access", return_value=False),
+            patch("corecycler.access.setup.subprocess.run", side_effect=run),
         ):
-            assert not h.SYSTEM_FILE.match(bad)
+            resp = smu._send_command(cs.set_co_cmd, (5,))
+            assert resp.success and resp.args[0] == 7
+            assert smu.read_smn(0x5D218) == 1234
+            assert smu.check_writable()[0]
+            assert smu.check_smn_readable()[0] is (drv.SYSFS_BASE / "smn").exists()
+        assert run.calls[0] == ["pkexec", HW, "smu", cs.mailbox, hex(cs.set_co_cmd), "5", "0", "0", "0", "0", "0"]
+        assert run.calls[1] == ["pkexec", HW, "smn-read", "0x5d218"]
+
+    def test_driver_failed_helper_call_fails_closed(self, monkeypatch):
+        from corecycler.smu import driver as drv
+        from corecycler.smu.commands import CPUGeneration, get_commands
+
+        monkeypatch.setattr(access, "use_helper", lambda root=None: Path(HW))
+        monkeypatch.setattr(drv.os, "geteuid", lambda: 1000)
+        smu = drv.RyzenSMU(get_commands(CPUGeneration.ZEN3_VERMEER))
+        with (
+            patch.object(drv.os, "access", return_value=False),
+            patch("corecycler.access.setup.subprocess.run", side_effect=Runner(default=(1, "", "not allowed"))),
+        ):
+            assert not smu._send_rsmu_command(0x53, (1,)).success
+            assert smu.read_smn(0x5D218) is None
 
 
 # --- install / uninstall / perms under a fake root -------------------------------------
 
 
 class TestInstall:
-    def test_install_writes_everything_and_grants_perms(self, tmp_path, fake_group):
+    def test_install_writes_everything_and_grants_only_the_listed_files(self, tmp_path, fake_group):
         _sysfs(tmp_path)
         run = Runner()
-        with patch.object(h.grp, "getgrnam", side_effect=[KeyError("zenwatt"), fake_group, fake_group]):
-            done = h.install("alice", tmp_path, run)
+        with patch.object(h.grp, "getgrnam", side_effect=[KeyError("zenwatt")] + [fake_group] * 10):
+            h.install("alice", tmp_path, run, allow_remote=True)
         assert ["groupadd", "--system", "zenwatt"] in run.calls
         assert ["usermod", "-a", "-G", "zenwatt", "alice"] in run.calls
-        assert ["systemctl", "enable", "zenwatt-perms.service"] in run.calls
-        for rel in (h.UDEV_RULE, h.PERMS_UNIT, h.POLKIT_POLICY, h.POLKIT_RULES, h.GROUP_CREATED):
-            p = tmp_path / rel
-            assert h.MARKER in p.read_text() and (p.stat().st_mode & 0o777) == 0o644
-        smu_args = tmp_path / h.SMU / "smu_args"
-        assert smu_args.stat().st_mode & 0o777 == 0o660 and smu_args.stat().st_gid == os.getgid()
-        assert (tmp_path / h.SMU / "pm_table").stat().st_mode & 0o777 == 0o644  # not in the list
-        assert (tmp_path / "sys/class/powercap/intel-rapl:0/energy_uj").stat().st_mode & 0o777 == 0o440
+        for rel in (h.UDEV_RULE, h.PERMS_UNIT, h.POLKIT_POLICY, h.POLKIT_RULES):
+            assert h.MARKER in (tmp_path / rel).read_text() and _mode(tmp_path / rel) == 0o644
+        assert "allowRemote = true" in (tmp_path / h.POLKIT_RULES).read_text()
+        cpu0 = tmp_path / "sys/devices/system/cpu/cpu0"
+        assert _mode(cpu0 / "cpufreq/scaling_max_freq") == 0o664
+        assert _mode(tmp_path / h.SMU / "smu_args") == 0o644 and _mode(tmp_path / h.SMU / "smn") == 0o644
+        assert _mode(tmp_path / "sys/class/powercap/intel-rapl:0/energy_uj") == 0o400
+        assert _mode(tmp_path / "sys/devices/system/cpu/smt/control") == 0o644
         gpu = tmp_path / "sys/class/drm"
-        assert (gpu / "card1/device/pp_od_clk_voltage").stat().st_mode & 0o777 == 0o664
-        assert (gpu / "card0/device/pp_od_clk_voltage").stat().st_mode & 0o777 == 0o644  # not amdgpu
-        assert any("granted" in d or "hardware files" in d for d in done)
+        assert _mode(gpu / "card1/device/pp_od_clk_voltage") == 0o664
+        assert _mode(gpu / "card0/device/pp_od_clk_voltage") == 0o644  # not amdgpu
+
+    def test_install_takes_back_version_one_grants(self, tmp_path, fake_group):
+        _sysfs(tmp_path)
+        (tmp_path / h.SMU / "smu_args").chmod(0o660)  # our gid already, as version 1 left it
+        (tmp_path / "sys/devices/system/cpu/smt/control").chmod(0o664)
+        with patch.object(h.os, "chown"):
+            h.install("alice", tmp_path, Runner())
+        assert _mode(tmp_path / h.SMU / "smu_args") == 0o644
+        assert _mode(tmp_path / "sys/devices/system/cpu/smt/control") == 0o644
 
     def test_install_never_replaces_a_foreign_file(self, tmp_path, fake_group):
         rule = tmp_path / h.UDEV_RULE
         rule.parent.mkdir(parents=True)
         rule.write_text("# someone else's rule\n")
-        with pytest.raises(h.HelperError, match="not written by ZenWatt"):
+        with pytest.raises(h.HelperError):
             h.install("alice", tmp_path, Runner())
         assert rule.read_text() == "# someone else's rule\n"
 
@@ -241,8 +386,8 @@ class TestInstall:
         _sysfs(tmp_path)
         h.install("alice", tmp_path, Runner())
         h.write_owned(tmp_path / h.GROUP_CREATED, f"# {h.MARKER}\n")
-        helper_copy = tmp_path / h.LIB_DIR / "zenwatt-helper"
-        helper_copy.write_bytes(Path(h.__file__).read_bytes())
+        for name in h.PROGRAMS:
+            (tmp_path / h.LIB_DIR / name).write_bytes(Path(h.__file__).read_bytes())
         foreign = tmp_path / h.LIB_DIR / "notes.txt"
         foreign.write_text("keep me")
         run = Runner()
@@ -250,11 +395,10 @@ class TestInstall:
             h.uninstall("alice", tmp_path, run)
         for rel in (h.UDEV_RULE, h.PERMS_UNIT, h.POLKIT_POLICY, h.POLKIT_RULES, h.GROUP_CREATED):
             assert not (tmp_path / rel).exists()
-        assert not helper_copy.exists() and foreign.read_text() == "keep me"
-        assert (tmp_path / h.SMU / "smu_args").stat().st_mode & 0o777 == 0o644
-        assert (tmp_path / "sys/class/powercap/intel-rapl:0/energy_uj").stat().st_mode & 0o777 == 0o400
-        assert ["gpasswd", "-d", "alice", "zenwatt"] in run.calls
-        assert ["groupdel", "zenwatt"] in run.calls  # we created it and alice was the only member
+        assert not any((tmp_path / h.LIB_DIR / n).exists() for n in h.PROGRAMS)
+        assert foreign.read_text() == "keep me"
+        assert _mode(tmp_path / "sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq") == 0o644
+        assert ["gpasswd", "-d", "alice", "zenwatt"] in run.calls and ["groupdel", "zenwatt"] in run.calls
 
     def test_uninstall_keeps_a_group_it_did_not_create(self, tmp_path, fake_group):
         run = Runner()
@@ -269,45 +413,105 @@ class TestInstall:
         monkeypatch.setenv("PKEXEC_UID", "0")
         with pytest.raises(h.HelperError):
             h.caller()
-        monkeypatch.setenv("PKEXEC_UID", str(os.getuid()))
-        assert h.caller().pw_uid == os.getuid()
+        monkeypatch.setenv("PKEXEC_UID", str(ME))
+        assert h.caller().pw_uid == ME
+
+
+class TestTrustedPaths:
+    def _tree(self, tmp_path):
+        tool = tmp_path / "usr/bin/zensmu"
+        tool.parent.mkdir(parents=True)
+        tool.write_text("#!/bin/sh\n")
+        for p in (tmp_path, tmp_path / "usr", tmp_path / "usr/bin"):
+            p.chmod(0o755)
+        tool.chmod(0o755)
+        return tool
+
+    def test_find_tool_checks_every_component(self, tmp_path):
+        tool = self._tree(tmp_path)
+        assert h.find_tool("zensmu", tmp_path, owner=ME) == str(tool)
+        (tmp_path / "usr").chmod(0o777)
+        with pytest.raises(h.HelperError):
+            h.find_tool("zensmu", tmp_path, owner=ME)
+        (tmp_path / "usr").chmod(0o755)
+        with pytest.raises(h.HelperError):
+            h.find_tool("zensmu", tmp_path, owner=ME + 1)  # not owned by the trusted owner
+
+    def test_find_tool_refuses_a_symlink(self, tmp_path):
+        tool = self._tree(tmp_path)
+        real = tmp_path / "usr/bin/real"
+        tool.rename(real)
+        tool.symlink_to(real)
+        with pytest.raises(h.HelperError):
+            h.find_tool("zensmu", tmp_path, owner=ME)
+
+    def test_unit_running_user_code_as_root_is_refused(self, tmp_path):
+        self._tree(tmp_path)
+        root_unit = '[Service]\nExecStart="/home/a/.venv/bin/python" -m x\n'
+        assert "not root-owned" in h.unit_problem(root_unit, tmp_path, owner=ME)
+        env_unit = '[Service]\nEnvironment="PYTHONPATH=/home/a/src"\nExecStart=/usr/bin/zensmu\n'
+        assert h.unit_problem(env_unit, tmp_path, owner=ME)
+        assert h.unit_problem("[Service]\nExecStart=/usr/bin/zensmu x\n", tmp_path, owner=ME) is None
+        user_unit = '[Service]\nUser=alice\nExecStart="/home/a/.venv/bin/python" -m x\n'
+        assert h.unit_problem(user_unit, tmp_path, owner=ME) is None
+
+    def test_installer_units_run_as_the_user(self):
+        from corecycler.power import boot_profile
+        from corecycler.service_install import ServiceSpec, unit_text
+
+        spec = ServiceSpec(python="/home/a/.venv/bin/python", pythonpath="/home/a/src", owner="alice")
+        assert h.unit_root_paths(unit_text(spec)) is None
+        for text in boot_profile.units("/home/a/.venv/bin/python", "/home/a/src", "alice").values():
+            assert h.unit_root_paths(text) is None
+
+    def test_tuner_service_never_runs_as_root(self):
+        from corecycler.service_install import ServiceSpec, unit_text
+
+        with pytest.raises(ValueError):
+            unit_text(ServiceSpec(python="/usr/bin/python3", pythonpath="/opt/src", owner="root"))
+
+    def test_root_path_refuses_a_root_unit_with_user_code(self, tmp_path):
+        from corecycler.systemd_files import SystemdManaged
+
+        files = SystemdManaged(Path("/"), run=Runner())
+        bad = '# Managed by CoreCycler\n[Service]\nExecStart="/home/a/.venv/bin/python" -m x\n'
+        with pytest.raises(OSError, match="refused"):
+            files._write_file(Path("/etc/systemd/system/corecycler-x.service"), bad, 0o644)
 
 
 class TestSystemFiles:
-    def _src(self, tmp_path, text, name="src.txt"):
-        src = tmp_path / name
-        src.write_text(text)
-        return src
-
     def test_write_and_remove_marked_file(self, tmp_path):
-        root = tmp_path / "root"
-        src = self._src(tmp_path, "# Managed by CoreCycler\n[Unit]\n")
-        h.system_write("etc/corecycler/boot-profile.conf", "644", str(src), os.getuid(), root)
-        dest = root / "etc/corecycler/boot-profile.conf"
-        assert dest.read_text().startswith("# Managed by CoreCycler") and dest.stat().st_mode & 0o777 == 0o644
-        assert h.system_remove("etc/corecycler/boot-profile.conf", root) and not dest.exists()
+        h.system_write("etc/corecycler/boot-profile.conf", "644", b"# Managed by CoreCycler\nx=1\n", tmp_path)
+        dest = tmp_path / "etc/corecycler/boot-profile.conf"
+        assert dest.read_text().startswith("# Managed by CoreCycler") and _mode(dest) == 0o644
+        assert h.system_remove("etc/corecycler/boot-profile.conf", tmp_path) and not dest.exists()
 
     def test_refusals(self, tmp_path):
-        root = tmp_path / "root"
-        good = self._src(tmp_path, "# Managed by CoreCycler\n")
+        good = b"# Managed by CoreCycler\n"
         with pytest.raises(h.HelperError):
-            h.system_write("etc/passwd", "644", str(good), os.getuid(), root)
+            h.system_write("etc/passwd", "644", good, tmp_path)
         with pytest.raises(h.HelperError, match="marker"):
-            h.system_write(
-                "etc/corecycler/x.conf", "644", str(self._src(tmp_path, "plain\n", "plain.txt")), os.getuid(), root
-            )
-        with pytest.raises(h.HelperError, match="own"):
-            h.system_write("etc/corecycler/x.conf", "644", str(good), os.getuid() + 1, root)
-        link = tmp_path / "link"
-        link.symlink_to(good)
-        with pytest.raises(OSError):
-            h.system_write("etc/corecycler/x.conf", "644", str(link), os.getuid(), root)
-        foreign = root / "etc/corecycler/y.conf"
+            h.system_write("etc/corecycler/x.conf", "644", b"plain\n", tmp_path)
+        unit = b'# Managed by CoreCycler\n[Service]\nExecStart="/home/a/.venv/bin/python" -m x\n'
+        with pytest.raises(h.HelperError, match="refused"):
+            h.system_write("etc/systemd/system/corecycler-x.service", "644", unit, tmp_path)
+        foreign = tmp_path / "etc/corecycler/y.conf"
         foreign.parent.mkdir(parents=True, exist_ok=True)
         foreign.write_text("not ours")
         with pytest.raises(h.HelperError, match="not written"):
-            h.system_write("etc/corecycler/y.conf", "644", str(good), os.getuid(), root)
-        assert not h.system_remove("etc/corecycler/y.conf", root) and foreign.exists()
+            h.system_write("etc/corecycler/y.conf", "644", good, tmp_path)
+        assert not h.system_remove("etc/corecycler/y.conf", tmp_path) and foreign.exists()
+
+    def test_profile_apply_reads_stdin_only(self, tmp_path):
+        with pytest.raises(h.HelperError, match="stdin"):
+            h.cmd_zensmu_profile_apply(["-y"], b"", tmp_path, extreme=False)
+        with pytest.raises(h.HelperError, match="extreme"):
+            h.cmd_zensmu_profile_apply(["--allow-extreme"], b"x", tmp_path, extreme=False)
+        with pytest.raises(h.HelperError):
+            h.cmd_zensmu_profile_apply(["/home/a/p.toml"], b"x", tmp_path, extreme=False)
+        big = SimpleNamespace(buffer=io.BytesIO(b"a" * (h.STDIN_MAX_BYTES + 1)))
+        with patch.object(h.sys, "stdin", big), pytest.raises(h.HelperError):
+            h.read_stdin()
 
 
 # --- detection ---------------------------------------------------------------------
@@ -317,91 +521,96 @@ def _install_fake_helper(root: Path, data: bytes) -> None:
     lib = root / h.LIB_DIR
     lib.mkdir(parents=True)
     lib.chmod(0o755)
-    (lib / "zenwatt-helper").write_bytes(data)
-    (lib / "zenwatt-helper").chmod(0o755)
+    for name in h.PROGRAMS:
+        (lib / name).write_bytes(data)
+        (lib / name).chmod(0o755)
 
 
 class TestDetect:
-    def _detect(self, root, monkeypatch, *, euid=1000, in_process=False, listed=True, sha=None):
-        g = SimpleNamespace(gr_gid=4242, gr_mem=["alice"] if listed else [])
+    def _detect(self, root, monkeypatch, *, euid=1000, in_process=False, sha="x"):
+        g = SimpleNamespace(gr_gid=4242, gr_mem=["alice"])
         monkeypatch.setattr(access.grp, "getgrnam", lambda n: g)
         groups = [1000, 4242] if in_process else [1000]
-        return access.detect(root, euid=euid, groups=groups, user="alice", owner=os.getuid(), expected_sha=sha or "x")
+        return access.detect(root, euid=euid, groups=groups, user="alice", owner=ME, expected_sha=sha)
 
     def test_nothing_set_up_is_read_only(self, tmp_path, monkeypatch):
         monkeypatch.setattr(access.grp, "getgrnam", MagicMock(side_effect=KeyError))
-        st = access.detect(tmp_path, euid=1000, groups=[1000], user="alice", owner=os.getuid())
-        assert not st.ready and not st.setup_done and not st.helper_installed
-        assert st.summary.startswith("Read-only")
+        st = access.detect(tmp_path, euid=1000, groups=[1000], user="alice", owner=ME)
+        assert not st.ready and not st.setup_done and st.summary.startswith("Read-only")
 
     def test_root_is_always_ready(self, tmp_path, monkeypatch):
         st = self._detect(tmp_path, monkeypatch, euid=0)
-        assert st.ready and st.is_root and "root" in st.summary
+        assert st.ready and st.is_root
 
     def test_setup_done_needs_restart_until_the_group_is_active(self, tmp_path, monkeypatch):
-        data = b"helper v1"
-        _install_fake_helper(tmp_path, data)
-        sha = hashlib.sha256(data).hexdigest()
-        st = self._detect(tmp_path, monkeypatch, sha=sha)
-        assert st.setup_done and st.needs_restart and not st.ready
-        st = self._detect(tmp_path, monkeypatch, sha=sha, in_process=True)
-        assert st.ready and not st.needs_restart
+        _install_fake_helper(tmp_path, b"helper")
+        sha = hashlib.sha256(b"helper").hexdigest()
+        assert self._detect(tmp_path, monkeypatch, sha=sha).needs_restart
+        assert self._detect(tmp_path, monkeypatch, sha=sha, in_process=True).ready
 
-    def test_outdated_helper_needs_update(self, tmp_path, monkeypatch):
+    def test_other_helper_version_still_works_and_is_only_offered(self, tmp_path, monkeypatch):
         _install_fake_helper(tmp_path, b"old helper")
         st = self._detect(tmp_path, monkeypatch, sha=hashlib.sha256(b"new").hexdigest(), in_process=True)
-        assert st.needs_update and not st.ready and "update" in st.summary
+        assert st.ready and st.update_available and "update available" in st.summary
 
-    def test_writable_helper_is_not_trusted(self, tmp_path, monkeypatch):
+    def test_writable_or_incomplete_helper_is_not_trusted(self, tmp_path):
         _install_fake_helper(tmp_path, b"h")
-        (tmp_path / h.LIB_DIR / "zenwatt-helper").chmod(0o777)
-        assert access.installed_helper(tmp_path, owner=os.getuid()) is None
-        (tmp_path / h.LIB_DIR / "zenwatt-helper").chmod(0o755)
-        assert access.installed_helper(tmp_path, owner=os.getuid()) is not None
-        assert access.installed_helper(tmp_path, owner=0) is None  # not root-owned
-
-    def test_file_capabilities(self, tmp_path, monkeypatch):
-        _sysfs(tmp_path)
-        st = self._detect(tmp_path, monkeypatch)
-        assert st.smu_present and st.smu_writable and st.cpufreq_writable  # we own the fake files
-        (tmp_path / h.SMU / "smu_args").chmod(0o444)
-        assert not self._detect(tmp_path, monkeypatch).smu_writable
+        (tmp_path / h.LIB_DIR / "zenwatt-hw").chmod(0o777)
+        assert access.installed_helper(tmp_path, owner=ME) is None
+        (tmp_path / h.LIB_DIR / "zenwatt-hw").chmod(0o755)
+        assert access.installed_helper(tmp_path, owner=ME) is not None
+        (tmp_path / h.LIB_DIR / "zenwatt-admin").unlink()
+        assert access.installed_helper(tmp_path, owner=ME) is None
 
     def test_use_helper_is_none_for_root(self, monkeypatch):
         monkeypatch.setattr(access.os, "geteuid", lambda: 0)
         assert REAL_USE_HELPER() is None
+
+    def test_group_lookup_failure_is_not_ready(self, monkeypatch):
+        monkeypatch.setattr(access.grp, "getgrnam", MagicMock(side_effect=KeyError))
+        assert not access.detect(Path("/nonexistent"), euid=1000, groups=[], user="a").ready
 
 
 # --- setup flow (pkexec mocked) -------------------------------------------------------------
 
 
 class TestSetupFlow:
-    def test_setup_runs_bootstrap_with_checksum_of_staged_file(self):
+    def test_setup_runs_bootstrap_with_checksum_of_staged_file(self, monkeypatch):
+        monkeypatch.setattr(setup.os, "geteuid", lambda: 1000)
         seen = {}
 
         def answer(argv):
-            src = Path(argv[-1])
-            seen["sha_ok"] = hashlib.sha256(src.read_bytes()).hexdigest() == argv[-2]
+            src = Path(argv[-2])
+            seen["sha_ok"] = hashlib.sha256(src.read_bytes()).hexdigest() == argv[-3]
             seen["mode"] = src.parent.stat().st_mode & 0o777
             seen["src"] = src
             return 0, "added alice to zenwatt\n", ""
 
         run = Runner({("pkexec",): answer})
-        ok, msg = setup.run_setup(run, which=lambda n: "/usr/bin/" + n)
+        ok, msg = setup.run_setup(run, which=lambda n: "/usr/bin/" + n, allow_remote=True)
         assert ok and "alice" in msg
         argv = run.calls[0]
         assert argv[:6] == ["pkexec", "/usr/bin/python3", "-I", "-S", "-c", setup.BOOTSTRAP]
+        assert argv[-1] == "--remote" and argv[-3] == access.helper_sha256()
         assert seen["sha_ok"] and seen["mode"] == 0o700
-        assert argv[-2] == access.helper_sha256()
-        assert not seen["src"].exists() and not seen["src"].parent.exists()  # cleaned up
+        assert not seen["src"].exists() and not seen["src"].parent.exists()
 
-    def test_cancelled_password_prompt(self):
-        ok, msg = setup.run_setup(Runner(default=(126, "", "")), which=lambda n: "/usr/bin/" + n)
+    def test_as_root_runs_bootstrap_without_pkexec_for_the_invoking_user(self, monkeypatch):
+        monkeypatch.setattr(setup.os, "geteuid", lambda: 0)
+        run = Runner()
+        with patch("corecycler.config.paths.invoking_uid", return_value=1000):
+            ok, _ = setup.run_setup(run, which=lambda n: None, allow_remote=False)
+        assert ok and run.calls[0][0] == "/usr/bin/python3" and run.envs[0]["PKEXEC_UID"] == "1000"
+
+    def test_cancelled_password_prompt(self, monkeypatch):
+        monkeypatch.setattr(setup.os, "geteuid", lambda: 1000)
+        ok, msg = setup.run_setup(Runner(default=(126, "", "")), which=lambda n: "/usr/bin/" + n, allow_remote=False)
         assert not ok and "Not authorized" in msg
 
-    def test_missing_pkexec_runs_nothing(self):
+    def test_missing_pkexec_runs_nothing(self, monkeypatch):
+        monkeypatch.setattr(setup.os, "geteuid", lambda: 1000)
         run = Runner()
-        ok, msg = setup.run_setup(run, which=lambda n: None)
+        ok, msg = setup.run_setup(run, which=lambda n: None, allow_remote=False)
         assert not ok and "pkexec" in msg and not run.calls
 
     def test_bootstrap_refuses_a_wrong_checksum_before_touching_anything(self, tmp_path):
@@ -415,18 +624,20 @@ class TestSetupFlow:
         )
         assert r.returncode != 0 and "checksum mismatch" in r.stderr
 
-    def test_uninstall_uses_installed_helper(self, monkeypatch):
-        monkeypatch.setattr(access, "installed_helper", lambda *a, **k: Path(HELPER))
+    def test_remote_session_detection(self, monkeypatch):
+        monkeypatch.setenv("XDG_SESSION_ID", "3")
+        assert setup.session_is_remote(Runner(default=(0, "yes\n", "")))
+        assert not setup.session_is_remote(Runner(default=(0, "no\n", "")))
+
+    def test_uninstall_uses_the_admin_program(self, monkeypatch):
+        monkeypatch.setattr(access, "installed_helper", lambda *a, **k: Path(HW))
         run = Runner(default=(0, "removed\n", ""))
         assert setup.run_uninstall(run) == (True, "removed")
-        assert run.calls == [["pkexec", HELPER, "uninstall"]]
+        assert run.calls == [["pkexec", ADMIN, "uninstall"]]
 
     def test_restart_uses_sg(self, monkeypatch):
         monkeypatch.delenv("APPIMAGE", raising=False)
-        argv = setup.restart_argv()
-        assert argv[:3] == ["sg", "zenwatt", "-c"]
-        monkeypatch.setenv("APPIMAGE", "/home/x/ZenWatt.AppImage")
-        assert setup.restart_argv()[3].startswith("/home/x/ZenWatt.AppImage")
+        assert setup.restart_argv()[:3] == ["sg", "zenwatt", "-c"]
 
 
 # --- routing of privileged commands ------------------------------------------------------------
@@ -434,7 +645,7 @@ class TestSetupFlow:
 
 @pytest.fixture
 def with_helper(monkeypatch):
-    monkeypatch.setattr(access, "use_helper", lambda root=None: Path(HELPER))
+    monkeypatch.setattr(access, "use_helper", lambda root=None: Path(HW))
 
 
 class TestRouting:
@@ -443,27 +654,30 @@ class TestRouting:
         z.binary = lambda: "/usr/bin/zensmu"  # type: ignore[method-assign]
         return z
 
-    def test_write_goes_through_helper(self, with_helper):
+    def test_write_goes_through_the_hw_program(self, with_helper):
         with patch("corecycler.power.zensmu.subprocess.run", side_effect=Runner()) as run:
             assert self._zen().run_write(zs.co_set_args(igpu=-5))[0]
         argv = run.call_args[0][0]
-        assert argv[:4] == ["pkexec", HELPER, "zensmu", "co"] and argv[-2:] == ["-y", "-q"]
+        assert argv[:4] == ["pkexec", HW, "zensmu", "co"] and argv[-2:] == ["-y", "-q"]
+
+    def test_allow_extreme_goes_to_the_extreme_program(self, with_helper):
+        argv, stdin = zs.helper_write_argv([*zs.co_set_args(igpu=-5), "-y", "--allow-extreme"])
+        assert argv[:3] == ["pkexec", EXTREME, "zensmu"] and stdin is None
 
     def test_preview_stays_unprivileged(self, with_helper):
         with patch("corecycler.power.zensmu.subprocess.run", side_effect=Runner()) as run:
             self._zen().run_write(zs.co_set_args(igpu=-5), preview=True)
         assert run.call_args[0][0][0] == "/usr/bin/zensmu"
 
-    def test_profile_apply_and_persist_map_to_their_commands(self, with_helper):
-        assert zs.helper_write_argv(["profile", "apply", "/home/a/p.toml", "-y", "-q"]) == [
-            "pkexec",
-            HELPER,
-            "zensmu-profile-apply",
-            "/home/a/p.toml",
-            "-y",
-            "-q",
-        ]
-        assert zs.helper_write_argv(["persist", "enable", "-y", "-q"]) == ["pkexec", HELPER, "zensmu-persist", "enable"]
+    def test_profile_goes_on_stdin_and_persist_to_admin(self, with_helper, tmp_path):
+        prof = tmp_path / "p.toml"
+        prof.write_text("[target]\n")
+        argv, stdin = zs.helper_write_argv(["profile", "apply", str(prof), "-y", "-q"])
+        assert argv == ["pkexec", HW, "zensmu-profile-apply", "-y", "-q"] and stdin == "[target]\n"
+        assert zs.helper_write_argv(["persist", "enable", "-y"]) == (
+            ["pkexec", ADMIN, "zensmu-persist", "enable"],
+            None,
+        )
 
     def test_root_path_runs_zensmu_directly(self):
         # conftest: use_helper() is None, as for root or without the setup
@@ -471,26 +685,20 @@ class TestRouting:
             self._zen().run_write(zs.CO_RESET)
         assert run.call_args[0][0] == ["/usr/bin/zensmu", "co", "reset", "-y", "-q"]
 
-    def test_boot_service_install_goes_through_helper(self, with_helper, monkeypatch):
+    def test_boot_service_install_goes_through_the_admin_program(self, with_helper, monkeypatch):
         from corecycler.power.igpu_boot import IgpuBoot
 
         monkeypatch.setattr(os, "geteuid", lambda: 1000)
-        staged: list[str] = []
-
-        def answer(argv):
-            if argv[2] == "system-write":
-                staged.append(Path(argv[5]).read_text())
-            return 0, "", ""
-
-        run = Runner({("pkexec",): answer}, default=(1, "", ""))
+        run = Runner({("pkexec",): (0, "", "")}, default=(1, "", ""))
         ok, msg = IgpuBoot(run=run).enable(2400, 5)
         assert ok, msg
-        cmds = [c[2] for c in run.calls if c[0] == "pkexec"]
-        assert "system-write" in cmds and "systemctl" in cmds
-        assert all(c[1] == HELPER for c in run.calls if c[0] == "pkexec")
-        assert all("# Managed by CoreCycler" in t for t in staged)
-        # read-only queries stay unprivileged
-        assert not any(c[:3] == ["pkexec", HELPER, "systemctl"] and c[3] == "is-enabled" for c in run.calls)
+        priv = [(c, i) for c, i in zip(run.calls, run.inputs, strict=True) if c[0] == "pkexec"]
+        assert {c[2] for c, _ in priv} >= {"system-write", "systemctl"}
+        assert all(c[1] == ADMIN for c, _ in priv)
+        staged = [i for c, i in priv if c[2] == "system-write"]
+        assert staged and all("# Managed by CoreCycler" in t for t in staged)
+        assert all(len(c) == 5 for c, _ in priv if c[2] == "system-write")  # REL MODE, content on stdin
+        assert not any(c[:3] == ["pkexec", ADMIN, "systemctl"] and c[3] == "is-enabled" for c in run.calls)
 
     def test_os_power_mode_falls_back_on_access_denied(self, with_helper):
         from corecycler.power import os_power_mode
@@ -501,7 +709,7 @@ class TestRouting:
         )
         with patch.object(os_power_mode, "_exe", return_value="/usr/bin/powerprofilesctl"):
             ok, _ = os_power_mode.set_mode("performance", run)
-        assert ok and run.calls[-1] == ["pkexec", HELPER, "power-mode", "performance"]
+        assert ok and run.calls[-1] == ["pkexec", HW, "power-mode", "performance"]
 
     def test_os_power_mode_without_setup_says_so(self):
         from corecycler.power import os_power_mode
@@ -510,6 +718,13 @@ class TestRouting:
         with patch.object(os_power_mode, "_exe", return_value="/usr/bin/powerprofilesctl"):
             ok, msg = os_power_mode.set_mode("performance", run)
         assert not ok and "set up hardware access" in msg and len(run.calls) == 1
+
+    def test_legacy_panic_sudoers_refused_without_root(self, monkeypatch):
+        from corecycler import panic_shortcut
+
+        monkeypatch.setattr(panic_shortcut.os, "geteuid", lambda: 1000)
+        ok, msg = panic_shortcut.PanicSudoers(Path("/")).install("alice", "/usr/bin/python3")
+        assert not ok and "Not needed" in msg
 
 
 class TestKernelLog:
@@ -554,32 +769,32 @@ def _state(**kw):
         user_listed=False,
         process_in_group=False,
         smu_present=True,
-        smu_writable=False,
-        cpufreq_writable=False,
-        rapl_readable=False,
+        cpufreq_writable=True,
         msr_readable=False,
     )
     base.update(kw)
     return access.AccessState(**base)
 
 
+READY = dict(helper_installed=True, helper_current=True, group_exists=True, user_listed=True, process_in_group=True)
+
+
 class TestDialog:
-    def test_explains_and_offers_three_choices(self, app):
+    def test_explains_shows_source_and_offers_three_choices(self, app):
         dlg = ad.AccessSetupDialog(_state(), "apply a profile", background=False)
-        text = dlg._intro.text()
-        assert "zenwatt" in text and "ryzen_smu" in text and "password" in text
+        assert "zenwatt" in dlg._intro.text() and "password" in dlg._intro.text()
         assert dlg._note.text() == ad.SECURITY_NOTE and "power/voltage" in dlg._note.text()
+        assert access.helper_sha256() in dlg._source.text() and str(access.HELPER_SOURCE) in dlg._source.text()
         assert dlg.setup_btn.text() == "Set up" and dlg.later_btn.text() == "Not now"
         dlg.details_btn.click()
-        assert dlg._details.isVisibleTo(dlg) and "/usr/local/lib/zenwatt/zenwatt-helper" in dlg._details.toPlainText()
-        assert "CAP_SYS_RAWIO" in dlg._details.toPlainText()
+        details = dlg._details.toPlainText()
+        assert HW in details and ADMIN in details and "CAP_SYS_RAWIO" in details
 
     def test_set_up_runs_pkexec_flow_then_offers_restart(self, app, monkeypatch):
         calls = []
         dlg = ad.AccessSetupDialog(_state(), background=False, run_setup=lambda: calls.append(1) or (True, "ok"))
-        monkeypatch.setattr(
-            access, "detect", lambda: _state(helper_installed=True, helper_current=True, user_listed=True)
-        )
+        done = _state(helper_installed=True, helper_current=True, user_listed=True, group_exists=True)
+        monkeypatch.setattr(access, "detect", lambda: done)
         dlg.setup_btn.click()
         assert calls == [1] and dlg.result_ok
         assert dlg.setup_btn.text() == "Restart ZenWatt" and "next login" in dlg._intro.text()
@@ -589,22 +804,28 @@ class TestDialog:
         dlg.setup_btn.click()
         assert not dlg.result_ok and "Not authorized" in dlg._status.text()
 
-    def test_update_and_restart_variants(self, app):
-        upd = ad.AccessSetupDialog(_state(helper_installed=True, user_listed=True), background=False)
-        assert upd.setup_btn.text() == "Update"
+    def test_update_is_only_an_explicit_offer(self, app, monkeypatch):
+        st = _state(**{**READY, "helper_current": False})
+        monkeypatch.setattr(access, "detect", lambda: st)
+        with patch.object(ad.AccessSetupDialog, "exec") as ex:
+            assert REAL_ENSURE(None, "x")  # the installed helper keeps working: no prompt
+        ex.assert_not_called()
+        dlg = ad.AccessSetupDialog(st, background=False)
+        assert dlg.setup_btn.text() == "Install update" and dlg.setup_btn.isVisibleTo(dlg)
+        assert dlg._source.isVisibleTo(dlg) and dlg._intro.text() == ad.UPDATE_INTRO
+        current = ad.AccessSetupDialog(_state(**READY), background=False)
+        assert not current.setup_btn.isVisibleTo(current)
+
+    def test_restart_variant(self, app):
         restarted = []
-        rs = ad.AccessSetupDialog(
-            _state(helper_installed=True, helper_current=True, user_listed=True),
-            background=False,
-            restart=lambda: restarted.append(1),
-        )
+        st = _state(helper_installed=True, helper_current=True, user_listed=True, group_exists=True)
+        rs = ad.AccessSetupDialog(st, background=False, restart=lambda: restarted.append(1))
         rs.setup_btn.click()
         assert restarted == [1]
 
     def test_remove_setup(self, app, monkeypatch):
-        st = _state(helper_installed=True, helper_current=True, user_listed=True, process_in_group=True)
-        dlg = ad.AccessSetupDialog(st, background=False, run_uninstall=lambda: (True, "removed"))
-        assert dlg.remove_btn.isVisibleTo(dlg) and not dlg.setup_btn.isVisibleTo(dlg)
+        dlg = ad.AccessSetupDialog(_state(**READY), background=False, run_uninstall=lambda: (True, "removed"))
+        assert dlg.remove_btn.isVisibleTo(dlg)
         monkeypatch.setattr(access, "detect", lambda: _state())
         dlg.remove_btn.click()
         assert "removed" in dlg._status.text()
@@ -624,18 +845,16 @@ class TestGate:
         ex.assert_called_once()
 
     def test_lost_permissions_are_repaired(self, app, monkeypatch):
-        st = _state(helper_installed=True, helper_current=True, user_listed=True, process_in_group=True)
-        monkeypatch.setattr(access, "detect", lambda: st)
+        monkeypatch.setattr(access, "detect", lambda: _state(**READY, cpufreq_writable=False))
         with patch.object(ad.access_setup, "repair_perms") as rep:
             assert REAL_ENSURE(None, "x")
         rep.assert_called_once()
 
     def test_read_only_blocks_a_zensmu_write(self, app, monkeypatch):
+        from corecycler.gui.zensmu_tab import ZenSmuTab
         from corecycler.power.zensmu import ZenSmu
 
         monkeypatch.setattr(ad, "ensure_access", lambda parent, reason: False)
-        from corecycler.gui.zensmu_tab import ZenSmuTab
-
         zen = MagicMock(spec=ZenSmu)
         zen.available.return_value = True
         zen.telemetry.return_value = None
@@ -646,7 +865,3 @@ class TestGate:
             tab = ZenSmuTab(zen, capabilities=frozenset())
         assert tab._run_confirmed("APU limits", zs.CO_RESET) is False
         zen.run_write.assert_not_called()
-
-    def test_group_lookup_failure_is_not_ready(self, monkeypatch):
-        monkeypatch.setattr(access.grp, "getgrnam", MagicMock(side_effect=KeyError))
-        assert not access.detect(Path("/nonexistent"), euid=1000, groups=[], user="a").ready

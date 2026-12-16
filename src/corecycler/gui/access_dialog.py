@@ -14,7 +14,7 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -43,24 +43,34 @@ INTRO = (
     "ZenWatt is in read-only mode. Monitoring, sensors and live values work; changing power, "
     "voltage and clock settings needs hardware access.\n\n"
     "A one-time setup, confirmed with your administrator password, will:\n"
-    "  • create the group “zenwatt” and add you ({user}) to it\n"
-    "  • let that group write the CPU tuning files (ryzen_smu), the CPU clock limit and core "
-    "switches (cpufreq), the AMD GPU clock files, and read the CPU energy counter (RAPL)\n"
-    "  • install a small root helper in /usr/local/lib/zenwatt that the group may run without a "
-    "password, only for zensmu writes and the OS power mode\n\n"
-    "After that ZenWatt runs as a normal app, with no password at startup. Installing boot "
-    "services still asks for the administrator password each time."
+    "  \u2022 create the group \u201czenwatt\u201d and add you ({user}) to it\n"
+    "  \u2022 let that group write the CPU clock limit and core switches (cpufreq) and the AMD GPU "
+    "clock files\n"
+    "  \u2022 install small root helper programs in /usr/local/lib/zenwatt. The group may run the "
+    "hardware one without a password: it only sends Curve Optimizer and power-limit commands from a "
+    "fixed list, with range checks, and zensmu writes within its safe limits\n\n"
+    "After that ZenWatt runs as a normal app, with no password at startup. Settings beyond the safe "
+    "limits and boot services ask for the administrator password every time."
 )
 UPDATE_INTRO = (
-    "The hardware access helper installed on this computer is from another ZenWatt version. "
-    "Update it to keep changing settings. This asks for your administrator password once."
+    "This ZenWatt carries a different version of the hardware access helper than the one installed. "
+    "The installed one keeps working. Install this version only if you trust where this copy of "
+    "ZenWatt came from (a packaged install is the trusted source)."
 )
 RESTART_INTRO = (
     "Hardware access is set up, but this login session started before you joined the group "
-    "“zenwatt”. Restart ZenWatt to use it now (or log out and back in)."
+    "\u201czenwatt\u201d. Restart ZenWatt to use it now (or log out and back in)."
 )
 DONE_INTRO = "Hardware access is set up. ZenWatt can change hardware settings without a password."
 RELOGIN_NOTE = "Group membership takes effect at your next login. ZenWatt can restart itself now to use it right away."
+REMOTE_NOTE = (
+    "This is a remote desktop session: the setup lets group zenwatt use the hardware helper from remote sessions too."
+)
+
+
+def source_text() -> str:
+    path, sha = access_setup.source_description()
+    return f"Helper to install: {path}\nSHA-256: {sha}"
 
 
 def details_text(state: access.AccessState) -> str:
@@ -72,20 +82,22 @@ def details_text(state: access.AccessState) -> str:
     return (
         "Files that group zenwatt gets (owner stays root):\n"
         f"{files}\n{gpu}\n\n"
-        "Installed:\n"
-        f"  /{helper.LIB_DIR}/zenwatt-helper (root-owned copy; the app's own folder is never run as root)\n"
-        f"  /{helper.UDEV_RULE} (re-applies the permissions when ryzen_smu, the GPU or RAPL appear)\n"
-        f"  /{helper.PERMS_UNIT} (applies them at boot)\n"
-        f"  /{helper.POLKIT_POLICY} and /{helper.POLKIT_RULES}\n"
-        "    (group zenwatt runs the helper's zensmu and power-mode commands without a password,\n"
-        "     and may switch power-profiles-daemon modes; everything else asks for the admin)\n\n"
-        "Not covered: MSR registers (/dev/cpu/*/msr) need the CAP_SYS_RAWIO capability, not file\n"
-        "permissions, so clock-stretch and per-core MSR power stay root-only. DIMM details from\n"
-        "dmidecode stay root-only. Hardware errors are read from the kernel journal.\n\n"
-        "The CPU energy counter is root-only by default because its fine-grained readings can leak\n"
-        "information about other programs (a power side channel); the group can read it after setup.\n\n"
+        "Installed (root-owned copies; the app's own folder is never run as root):\n"
+        f"  {helper.HW_PATH}: SMU commands from a fixed list with range checks, the SMU core-fuse\n"
+        "    read, zensmu writes within its safe limits, OS power mode. Group zenwatt, no password.\n"
+        f"  {helper.EXTREME_PATH}: zensmu writes beyond the safe limits. Administrator password.\n"
+        f"  {helper.ADMIN_PATH}: boot services, the zensmu boot profile, setup and undo.\n"
+        "    Administrator password every time.\n"
+        f"  /{helper.UDEV_RULE} and /{helper.PERMS_UNIT} (re-apply the file permissions)\n"
+        f"  /{helper.POLKIT_POLICY} and /{helper.POLKIT_RULES}\n\n"
+        "Not covered: the raw SMU mailbox stays root-only (only the helper's list reaches it).\n"
+        "MSR registers need the CAP_SYS_RAWIO capability, so clock-stretch and per-core MSR power\n"
+        "stay root-only, as do the RAPL energy counter (a power side channel) and dmidecode.\n"
+        "Hardware errors are read from the kernel journal.\n\n"
         "Undo: open this dialog from the status bar and choose Remove setup.\n\n"
-        "What works now:\n  " + "\n  ".join([state.summary, *state.capability_lines()])
+        + source_text()
+        + "\n\nWhat works now:\n  "
+        + "\n  ".join([state.summary, *state.capability_lines()])
     )
 
 
@@ -127,6 +139,13 @@ class AccessSetupDialog(QDialog):
         self._note.setWordWrap(True)
         self._note.setVisible(not state.ready and not state.needs_restart)
         lay.addWidget(self._note)
+        offer = self._offers_install(state)
+        self._source = QLabel(source_text())
+        self._source.setWordWrap(True)
+        self._source.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._source.setStyleSheet("font: 10px monospace;")
+        self._source.setVisible(offer)
+        lay.addWidget(self._source)
         self._status = QLabel("")
         self._status.setWordWrap(True)
         lay.addWidget(self._status)
@@ -154,29 +173,44 @@ class AccessSetupDialog(QDialog):
         self.setup_btn = QPushButton(self._primary_label())
         self.setup_btn.setDefault(True)
         self.setup_btn.clicked.connect(self._primary)
-        self.setup_btn.setVisible(not state.is_root and not state.ready)
+        self.setup_btn.setVisible(offer or state.needs_restart)
         row.addWidget(self.setup_btn)
         lay.addLayout(row)
         if state.ready:
             self.later_btn.setText("Close")
             self.later_btn.setToolTip("")
 
+    @staticmethod
+    def _offers_install(s: access.AccessState) -> bool:
+        """Set up when nothing is installed; an update only as an offer (never pushed)."""
+        if s.needs_restart:
+            return False
+        if s.is_root:
+            return not s.setup_done
+        return not s.ready or s.update_available
+
     def _intro_text(self) -> str:
         s = self._state
         if s.is_root:
-            return "ZenWatt is running as root, so it has full hardware access and needs no setup."
+            if s.setup_done:
+                return "ZenWatt is running as root, so it has full hardware access."
+            return (
+                "ZenWatt is running as root, so it has full hardware access now. The boot and "
+                "crash-resume services run as your user in group zenwatt: set up hardware access "
+                "to use them."
+            )
+        if s.ready and s.update_available:
+            return UPDATE_INTRO
         if s.ready:
             return DONE_INTRO
-        if s.needs_update:
-            return UPDATE_INTRO
         if s.needs_restart:
             return RESTART_INTRO
         return INTRO.format(user=access.current_user() or "you")
 
     def _primary_label(self) -> str:
         s = self._state
-        if s.needs_update:
-            return "Update"
+        if s.ready and s.update_available:
+            return "Install update"
         if s.needs_restart:
             return "Restart ZenWatt"
         return "Set up"
@@ -277,7 +311,7 @@ def ensure_access(parent: QWidget | None, reason: str) -> bool:
     """
     state = access.detect()
     if state.ready:
-        if not state.is_root and state.smu_present and not state.smu_writable:
+        if not state.is_root and not state.cpufreq_writable:
             access_setup.repair_perms()
         return True
     AccessSetupDialog(state, reason, parent).exec()

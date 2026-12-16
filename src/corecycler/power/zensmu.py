@@ -157,13 +157,17 @@ class ZenSmu:
         argv = [exe, *args, "-y", "--dry-run" if preview else "-q"]
         if allow_extreme:
             argv.append("--allow-extreme")
+        stdin = None
         if not preview:  # a dry run needs no root; a real write as a normal user goes through the helper
-            argv = helper_write_argv(argv[1:]) or argv
+            routed = helper_write_argv(argv[1:])
+            if routed is not None:
+                argv, stdin = routed
         if self.dry_run:
             log.info("dry run: %s", " ".join(argv))
             return True, "dry run: nothing changed"
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+            kw = {"input": stdin} if stdin is not None else {}
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, **kw)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"zensmu failed: {exc}"
         msg = (proc.stderr or proc.stdout or "").strip()
@@ -308,23 +312,32 @@ class ZenSmu:
         return True, f"Saved {dest}", dest
 
 
-def helper_write_argv(args: list[str]) -> list[str] | None:
-    """``zensmu <args>`` as the root helper command, or None when not needed.
+def helper_write_argv(args: list[str]) -> tuple[list[str], str | None] | None:
+    """``zensmu <args>`` as a root helper command and its stdin, or None when
+    not needed (root, or the hardware access setup is not done: then zensmu
+    runs directly and refuses a write by itself, as before).
 
-    None when running as root or when the hardware access setup is not done
-    (then zensmu runs directly and refuses a write by itself, as before).
+    ``--allow-extreme`` goes to zenwatt-extreme (admin password), the zensmu
+    boot service to zenwatt-admin, everything else to zenwatt-hw. A profile
+    is read here, as the user, and handed over on stdin: root never opens a
+    path the user names.
     """
     from corecycler import access
     from corecycler.access.setup import helper_argv
 
     if access.use_helper() is None:
         return None
-    flags = [a for a in args if a in ("-y", "-q", "--allow-extreme")]
+    role = "extreme" if "--allow-extreme" in args else "hw"
     if args[:2] == ["profile", "apply"] and len(args) > 2:
-        return helper_argv("zensmu-profile-apply", args[2], *flags)
+        flags = [a for a in args[3:] if a in ("-y", "-q", "--allow-extreme")]
+        try:
+            text = Path(args[2]).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = ""  # the helper refuses an empty profile with a clear message
+        return helper_argv(role, "zensmu-profile-apply", *flags), text
     if args[:1] == ["persist"] and len(args) > 1:
-        return helper_argv("zensmu-persist", args[1])
-    return helper_argv("zensmu", *args)
+        return helper_argv("admin", "zensmu-persist", args[1]), None
+    return helper_argv(role, "zensmu", *args), None
 
 
 # --- parsing helpers ----------------------------------------------------

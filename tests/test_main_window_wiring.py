@@ -700,9 +700,7 @@ def test_read_only_status_offers_the_access_setup(window, monkeypatch):
         user_listed=False,
         process_in_group=False,
         smu_present=True,
-        smu_writable=False,
         cpufreq_writable=False,
-        rapl_readable=False,
         msr_readable=False,
     )
     monkeypatch.setattr(acc, "detect", lambda: acc.AccessState(is_root=False, **base))

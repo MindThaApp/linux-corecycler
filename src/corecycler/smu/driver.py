@@ -338,6 +338,39 @@ class RyzenSMU:
             return None
         return groups
 
+    # ------------------------------------------------------------------
+    # Normal user: the mailbox and smn stay root-only, so every SMU command
+    # this driver sends goes through the root helper's allowlist instead.
+    # ------------------------------------------------------------------
+
+    def _via_helper(self) -> bool:
+        if self.sysfs != SYSFS_BASE or os.geteuid() == 0:
+            return False
+        if os.access(self.sysfs / "smu_args", os.W_OK):
+            return False  # an older grant still in place: write directly
+        from corecycler import access
+
+        return access.use_helper() is not None
+
+    def _helper_smu(self, mailbox: str, cmd: int, args: tuple[int, ...]) -> SMUResponse:
+        """One SMU command through ``zenwatt-hw smu``; fails closed like a direct send."""
+        from corecycler.access.setup import run_helper
+
+        fail = SMUResponse(success=False, args=(0,) * 6, raw=b"")
+        if any(not 0 <= a <= 0xFFFFFFFF for a in args):
+            return fail
+        code, out, err = run_helper(["smu", mailbox, f"{cmd:#x}", *(str(a) for a in args)])
+        if code != 0:
+            log.debug("helper SMU command %s %#x failed: %s", mailbox, cmd, err.strip())
+            return fail
+        try:
+            nums = [int(x) for x in out.split()]
+            status, resp = nums[0], tuple(nums[1:7])
+            raw = struct.pack("<6I", *resp)
+        except (ValueError, IndexError, struct.error):
+            return fail
+        return SMUResponse(success=(status == 1), args=resp, raw=raw)
+
     def check_smn_readable(self) -> tuple[bool, str]:
         """Whether the SMN node can be driven at all. Returns (ok, message).
 
@@ -348,6 +381,8 @@ class RyzenSMU:
         path = self.sysfs / "smn"
         if not path.exists():
             return False, f"sysfs file not found: {path}"
+        if self._via_helper():
+            return True, "OK (through the hardware access helper)"
         if not os.access(path, os.W_OK):
             return False, (
                 f"no write permission on {path} — an SMN read is a write of the "
@@ -365,6 +400,17 @@ class RyzenSMU:
         decay into the previous read's value: it returns None.
         """
         path = self.sysfs / "smn"
+        if self._via_helper():
+            from corecycler.access.setup import run_helper
+
+            code, out, err = run_helper(["smn-read", f"{address:#x}"])
+            if code != 0:
+                log.debug("SMN read of %#010x through the helper failed: %s", address, err.strip())
+                return None
+            try:
+                return int(out.strip()) & 0xFFFFFFFF
+            except ValueError:
+                return None
         with self._smu_lock:
             try:
                 path.write_bytes(struct.pack("<I", address))
@@ -464,6 +510,8 @@ class RyzenSMU:
             p = self.sysfs / name
             if not p.exists():
                 return False, f"sysfs file not found: {p}"
+            if self._via_helper():
+                continue
             if not os.access(p, os.W_OK):
                 return False, f"No write permission on {p} — run as root or fix udev rules"
         return True, "OK"
@@ -650,6 +698,9 @@ class RyzenSMU:
 
     def _send_command(self, cmd: int, args: tuple[int, ...] = (0, 0, 0, 0, 0, 0)) -> SMUResponse:
         """Send an SMU command and read the response."""
+        if self._via_helper():
+            full = tuple(args) + (0,) * (6 - len(args))
+            return self._helper_smu(self.commands.mailbox, cmd, full[:6])
         with self._smu_lock:
             args_path = self.sysfs / "smu_args"
             cmd_path = self._get_cmd_path()
@@ -683,6 +734,9 @@ class RyzenSMU:
 
         PBO limit commands use RSMU even on Zen 3 (which defaults to MP1 for CO).
         """
+        if self._via_helper():
+            full = tuple(args) + (0,) * (6 - len(args))
+            return self._helper_smu("rsmu", cmd, full[:6])
         with self._smu_lock:
             args_path = self.sysfs / "smu_args"
             cmd_path = self.sysfs / "rsmu_cmd"
