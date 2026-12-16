@@ -90,7 +90,7 @@ non-zero shadow values every N minutes, for example to restore them after S3 sle
 resets CO without a reboot. A re-apply never runs across a reboot, and a rejected re-apply
 is logged as a warning.
 
-## ZenSMU tab
+## Power & Clocks tab
 
 Live APU power (STAPM, Fast PPT, Slow PPT as "now / limit" watts, plus Tctl) and every
 setting of the separately installed [ZenSMU](https://github.com/brauliobo/zensmu) CLI
@@ -98,25 +98,14 @@ setting of the separately installed [ZenSMU](https://github.com/brauliobo/zensmu
 notice and its controls are disabled. Sections follow what `zensmu info` reports for the CPU;
 unsupported ones stay greyed out with a note.
 
-- **APU power (DPTC)**: STAPM, STAPM time, Slow, Slow time, Fast, APU Slow, SoC TDC/EDC,
-  APU and dGPU skin temperature, and power mode. Fields start from the live values and only
-  the ones you change are sent.
-- **PBO**: active and fused limits, scalar, Fmax and core ranking, plus PPT/TDC/EDC/Tctl,
-  scalar and Fmax controls and "Reset to factory".
-- **Curve Optimizer**: all-core, per-core and iGPU offsets, and reset. Where zensmu cannot
-  read the offsets back, the tab says so instead of showing values. The iGPU control carries a
-  warning: an iGPU undervolt can freeze the GPU and end the desktop session.
-- **iGPU clock**: shows and sets the iGPU maximum clock through the amdgpu overdrive files
-  (needs root; resets on reboot; idle down-clocking still works). "Reset to automatic" restores
-  the default. Disabled when no supported iGPU is found. "Apply at startup" (asks first) writes
-  `/etc/corecycler/igpu-clock.conf` and systemd units so the cap is applied at boot and after
-  sleep; "Keep applied" adds a timer that re-checks every N minutes and only writes when
-  something has reset the clock (0 turns it off). Unticking removes the files ZenWatt wrote.
+- **Profiles**: every power, PBO and clock setting lives in a profile (see
+  [Profiles](#profiles-power--clocks-tab)): apply it now, try editor values without saving, or
+  use it at boot. "Use at boot" writes `/etc/zensmu/active.toml` and ZenWatt's systemd units so
+  the profile, its CPU clock limit and its iGPU startup cap apply at boot and after sleep; the
+  iGPU re-check timer puts the cap back every N minutes when something reset it (0 turns it off).
+- **Curve Optimizer**: where zensmu cannot read the offsets back, the tab says so instead of
+  showing values. Offsets come from tuning results chosen in a profile.
 - **Curve Shaper**: Zen 5 only, per tier and temperature band, plus reset.
-- **Profiles**: list, validate, diff and apply profiles in
-  `~/.config/corecycler/zensmu-profiles`; "Save current" captures live state, and "Save
-  tuned CO to profile" merges the per-core offsets ZenWatt wrote this session. Saving never
-  overwrites a file: a name that exists gets a number added.
 - **Persistence**: shows the boot-profile status; save, enable, disable, enforce on/off.
   These apply at every boot, and zensmu's boot-loop crash guard blocks auto-apply after a
   crash during boot until it is cleared.
@@ -125,7 +114,7 @@ unsupported ones stay greyed out with a note.
 Every change first runs zensmu's own `--dry-run` and shows its planned operations in the
 confirmation dialog; the real command runs only after you confirm. "Allow extreme values"
 passes `--allow-extreme`. Writes need the privileges zensmu itself needs. Limits are volatile
-and reset on reboot unless saved under Persistence. The Auto-Tuner logs the reported limits
+and reset on reboot unless they are in the profile used at boot. The Auto-Tuner logs the reported limits
 when a session starts.
 
 ## Auto-Tuner
@@ -501,12 +490,13 @@ reduce that core's CO (make it less negative). **Computation errors** are the mo
 CO-tuning failure. **Idle instability** is caught by the idle test phase and is a failure
 mode sustained-load tests miss entirely.
 
-## Workload profiles (ZenSMU tab)
+## Profiles (Power & Clocks tab)
 
-The top of the ZenSMU tab holds workload profiles: a named bundle of a tuned CPU result, an iGPU result, a CPU Fmax, an iGPU clock cap (or automatic), power limits and mode.
+The top of the Power & Clocks tab holds the one list of profiles. A profile is a named set of settings: STAPM, Slow and Fast PPT, Fmax, the iGPU clock cap (or automatic), the OS power mode, and in folded sections the other power limits (APU Slow PPT, SoC TDC/EDC, firmware mode), time constants and temperatures (STAPM and Slow PPT time, skin temperatures, Tjmax), PBO (PPT, TDC, EDC, scalar), cores and the tuned CPU and iGPU results. Every setting can be **Not set**, which leaves it on the chip as it is. The grey "now" label beside each setting shows what the chip runs right now.
 
 - **Tuning results** lists every tested setup the tuner saved (named "CPU @ <clock> MHz (<date>)") plus iGPU results and a built-in "Stock" for each. Rename and Hide only change a label in `~/.local/share/corecycler/profiles/results.json`; the tested data is never touched.
-- **Profiles** live in `~/.local/share/corecycler/profiles/workloads.json`. Six editable presets are created on first run (they start on Stock results until you pick tuned ones). Names are unique, and saving a profile never replaces a different one.
+- **Profiles** live in `~/.config/corecycler/zensmu-profiles/`: each is a ZenSMU TOML plus a `<name>.zenwatt.json` beside it for what ZenSMU cannot hold (CPU clock limit, iGPU clock, OS power mode, chosen results, cores). Six editable presets are created on first run (they start on Stock results until you pick tuned ones). Names are unique, and saving a profile never replaces a different one. Profiles from older versions (`~/.local/share/corecycler/profiles/workloads.json`) are copied in once on the first start; the old file is left as it was.
+- **Apply** sends the selected profile now; **Try now** sends the editor values without saving them; **Save**, **New**, **Duplicate**, **Rename**, **Delete** (to the Trash), **Export** and **Import** manage the files. **Use at boot** applies the selected profile at every boot and after sleep; **Stop at boot** turns that off.
 - A profile is **Proven** when its Fmax and iGPU cap stay within the clocks its chosen results were proven at (Stock is always fine; an automatic iGPU clock counts as the card maximum). Otherwise it is **Unproven**; hover the badge for the reasons.
 - **Apply** shows the planned steps and asks first. Lowering clocks applies power limits and clocks first and the core offsets last. Raising clocks applies the offsets first, then the clocks and limits, so deep offsets never meet a higher clock. If any step fails, the app rolls back. Unproven profiles need an extra "Apply anyway" confirmation, and nothing can be applied while a tuning session is running.
 - **Auto-switch** (off by default) applies a profile when a listed program starts or stops. Rules match a process name or command line (case-insensitive substring or `*` glob; separate alternatives with `|`). A change must hold for two checks (about 6 seconds) before it is applied. It never switches while tuning and never applies an Unproven profile.
