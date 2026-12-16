@@ -838,14 +838,6 @@ def isolated_boot_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(boot_profile, "ROOT", tmp_path / "boot-root")
 
 
-@pytest.fixture(autouse=True)
-def isolated_zensmu_remembered(tmp_path, monkeypatch):
-    """Values the ZenSMU tab remembers for this boot go to a per-test file."""
-    from corecycler.gui import zensmu_tab
-
-    monkeypatch.setattr(zensmu_tab, "_remembered_path", lambda: tmp_path / "zensmu-set.json")
-
-
 @pytest.fixture(autouse=True, scope="session")
 def _qt_gui_app():
     """Create the QApplication before any test can create a bare QCoreApplication.

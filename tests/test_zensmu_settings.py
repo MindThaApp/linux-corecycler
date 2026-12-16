@@ -282,7 +282,7 @@ def test_tab_without_zensmu_everything_disabled(app, monkeypatch):
     with patch("corecycler.power.zensmu.shutil.which", return_value=None):
         tab = ZenSmuTab()
     assert tab._missing.isVisibleTo(tab)
-    assert not any(tab._groups[k].isEnabled() for k in ("apu", "pbo", "co", "shaper", "profiles", "persist", "undo"))
+    assert not any(tab._groups[k].isEnabled() for k in ("co", "shaper", "profiles", "persist", "undo"))
 
 
 def test_tab_section_gating_on_this_cpu(app):
@@ -299,7 +299,7 @@ def test_tab_section_gating_on_this_cpu(app):
     )
     tab, _ = _tab(app, caps)
     g = tab._groups
-    assert all(g[k].isEnabled() for k in ("apu", "pbo", "co", "profiles", "persist", "undo"))
+    assert all(g[k].isEnabled() for k in ("co", "profiles", "persist", "undo"))
     assert not g["shaper"].isEnabled()
     assert "not supported" in g["shaper"].title()
     assert "unknown (read-back unsupported)" in tab._co_note.text()
@@ -308,10 +308,8 @@ def test_tab_section_gating_on_this_cpu(app):
 
 def test_tab_partial_caps(app):
     tab, _ = _tab(app, frozenset({"pbo_limits", "curve_shaper", "curve_optimizer_read"}))
-    assert not tab._groups["apu"].isEnabled()
     assert not tab._groups["co"].isEnabled()
     assert tab._groups["shaper"].isEnabled()
-    assert tab._pbo["ppt"].isEnabled() and not tab._pbo["scalar"].isEnabled() and not tab._pbo["fmax"].isEnabled()
     assert tab._co_note.isHidden()
 
 
@@ -319,35 +317,12 @@ def _yes():
     return patch("corecycler.gui.zensmu_tab.QMessageBox.question", return_value=qt.QMessageBox.StandardButton.Yes)
 
 
-def test_tab_apu_sends_only_changed_after_preview_and_confirm(app):
-    tab, zen = _tab(app, frozenset({"apu_dptc"}))
-    zen.run_write.return_value = (True, "plan")
-    from corecycler.power.zensmu import PowerReading
-
-    tab._on_sample(PowerReading(stapm_limit_w=50, slow_limit_w=60, fast_limit_w=70))
-    tab._apu["slow"].setValue(80)
-    with _yes() as q:
-        tab._apply_apu()
-    assert q.called and "plan" in q.call_args.args[2]
-    first, second = zen.run_write.call_args_list
-    assert first.args[0] == ["apu", "set", "--slow", "80"] and first.kwargs["preview"] is True
-    assert second.args[0] == ["apu", "set", "--slow", "80"] and "preview" not in second.kwargs
-
-
-def test_tab_declined_confirm_never_writes(app):
-    tab, zen = _tab(app, frozenset({"apu_dptc"}))
-    zen.run_write.return_value = (True, "plan")
-    tab._apu["fast"].setValue(90)
-    with patch("corecycler.gui.zensmu_tab.QMessageBox.question", return_value=qt.QMessageBox.StandardButton.No):
-        tab._apply_apu()
-    assert zen.run_write.call_count == 1 and zen.run_write.call_args.kwargs["preview"] is True
-
-
-def test_tab_nothing_changed_runs_nothing(app):
-    tab, zen = _tab(app, frozenset({"apu_dptc", "pbo_limits"}))
-    tab._apply_apu()
-    tab._apply_pbo()
-    zen.run_write.assert_not_called()
+def test_tab_has_no_live_apu_pbo_igpu_groups(app):
+    tab, _ = _tab(app, frozenset({"apu_dptc", "pbo_limits"}))
+    for key in ("apu", "pbo", "igpu_clock", "advanced"):
+        assert key not in tab._groups
+    for name in ("_apply_apu", "_apply_pbo", "_reset_pbo", "_apply_igpu_clock", "_reset_igpu_clock"):
+        assert not hasattr(tab, name), name
 
 
 def test_zensmu_co_group_has_no_per_core_write_action(app):

@@ -48,16 +48,6 @@ def _config_tab():
 # --- one range per knob ---------------------------------------------------------
 
 
-def test_zensmu_tab_uses_shared_ranges(qapp):
-    tab = _zensmu_tab()
-    for key in ("stapm", "slow", "fast"):
-        assert tab._apu[key].maximum() == lr.WATTS_MAX
-        assert tab._apu[key].minimum() == lr.WATTS_MIN - 1  # the "unchanged" slot
-    assert tab._pbo["fmax"].maximum() == lr.FMAX_MAX_MHZ
-    assert tab._pbo["fmax"].minimum() == lr.FMAX_MIN_MHZ - 1
-    assert (tab._igpu_clk.minimum(), tab._igpu_clk.maximum()) == (lr.IGPU_MIN_MHZ, lr.IGPU_MAX_MHZ)
-
-
 def test_profile_editor_uses_shared_ranges(qapp):
     from corecycler.gui.profiles_panel import ProfilesPanel
 
@@ -82,25 +72,6 @@ def test_tuner_session_spins_use_shared_ranges(qapp):
     assert tab._session_fmax_spin.value() == lr.FMAX_MIN_MHZ
     tab._session_fmax_spin.stepBy(-1)
     assert tab._session_fmax_spin.value() == 0
-
-
-# --- ZenSMU advanced group --------------------------------------------------------
-
-
-def test_advanced_group_collapsed_by_default(qapp):
-    tab = _zensmu_tab()
-    adv = tab._groups["advanced"]
-    assert adv.title() == "Live on the chip (applies now)"
-    assert "override" in adv.toolTip()
-    for key in ("apu", "pbo", "igpu_clock"):
-        assert adv.isAncestorOf(tab._groups[key])
-    assert not adv.isAncestorOf(tab._groups["live"])
-    assert tab._adv_body.isHidden()
-    assert not tab._groups["live"].isHidden()
-    tab._adv_toggle.setChecked(True)
-    assert not tab._adv_body.isHidden()
-    # The startup cap line stays inside the iGPU clock group; it is set by the boot profile.
-    assert tab._groups["igpu_clock"].isAncestorOf(tab._igpu_enforced_lbl)
 
 
 def test_boot_profiles_group_renamed(qapp):
