@@ -288,6 +288,8 @@ def _check_name(name: str) -> str | None:
         return "Enter a name"
     if "/" in name or "\x00" in name or "\n" in name or name.startswith("."):
         return "A name cannot contain '/' or a line break, or start with '.'"
+    if name.startswith("@"):
+        return "A name cannot start with '@' (reserved for built-in profiles)"
     if len(name) > 120:
         return "The name is too long"
     return None
@@ -340,6 +342,9 @@ def rename(toml: Path, new_name: str, boot_source: Path | str | None = None) -> 
 def duplicate(toml: Path) -> tuple[bool, str, Path | None]:
     """Copy the TOML and its sidecar to a unique "name (2)"."""
     dest = unique_path(toml.parent, toml.stem)
+    err = _check_name(dest.stem)
+    if err:
+        return False, f"Could not duplicate: {err}", None
     pairs = [(sidecar_path(toml), sidecar_path(dest))] if sidecar_path(toml).exists() else []
     pairs.append((toml, dest))  # TOML last: it is what makes the profile visible
     try:

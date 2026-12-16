@@ -363,8 +363,8 @@ def _check_name(name: str) -> str | None:
 
 
 def _safe_name(name: str) -> str:
-    """A file name for an old profile name ('/' and a leading '.' are not allowed)."""
-    clean = " ".join(name.replace("/", "-").replace("\x00", "").split()).lstrip(".").strip()
+    """A file name for an old profile name ('/', a leading '.' and a leading '@' are not allowed)."""
+    clean = " ".join(name.replace("/", "-").replace("\x00", "").split()).lstrip(".@").strip()
     return clean[:120] or "profile"
 
 
