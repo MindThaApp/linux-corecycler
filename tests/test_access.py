@@ -340,6 +340,27 @@ class TestSmu:
         with pytest.raises(h.HelperError):
             h.cmd_smn_read(["0x5D000"], tmp_path)
 
+    def test_zensmu_runs_hold_the_smu_lock(self, tmp_path, monkeypatch):
+        (tmp_path / "run").mkdir()
+        held = []
+
+        def fake_exec(argv):
+            fd = os.open(tmp_path / h.SMU_LOCK, os.O_WRONLY)
+            try:
+                h.fcntl.flock(fd, h.fcntl.LOCK_EX | h.fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(fd)
+            return 0
+
+        monkeypatch.setattr(h, "_exec", fake_exec)
+        monkeypatch.setattr(h, "find_tool", lambda name, root: "/usr/bin/zensmu")
+        assert h.dispatch("hw", "zensmu", [*zs.CO_RESET, "-y"], tmp_path) == 0
+        assert h.cmd_zensmu_profile_apply(["-y"], b"[target]\n", tmp_path, extreme=False) == 0
+        assert held == [True, True]
+
     def test_driver_routes_through_helper(self, monkeypatch):
         from corecycler.smu import driver as drv
         from corecycler.smu.commands import CPUGeneration, get_commands

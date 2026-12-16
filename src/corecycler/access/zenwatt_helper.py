@@ -1155,9 +1155,14 @@ def parse_number(text: str) -> int:
 
 @contextlib.contextmanager
 def _smu_locked(root: Path):
-    with open(root / SMU_LOCK, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    """One SMU mailbox user at a time across helper calls (smu, smn-read and
+    every zensmu run)."""
+    fd = os.open(root / SMU_LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
+    finally:
+        os.close(fd)
 
 
 def smu_send(root: Path, mailbox: str, cmd: int, args: list[int]) -> tuple[int, tuple[int, ...]]:
@@ -1290,6 +1295,13 @@ def _exec(argv: list[str]) -> int:
     return r.returncode
 
 
+def _exec_smu(argv: list[str], root: Path) -> int:
+    """Run zensmu holding the SMU lock, so its mailbox use never interleaves
+    with another helper call."""
+    with _smu_locked(root):
+        return _exec(argv)
+
+
 def cmd_zensmu_profile_apply(flags: list[str], data: bytes, root: Path, extreme: bool) -> int:
     allowed = BARE_FLAGS | ({EXTREME_FLAG} if extreme else set())
     if any(f not in allowed for f in flags):
@@ -1300,16 +1312,17 @@ def cmd_zensmu_profile_apply(flags: list[str], data: bytes, root: Path, extreme:
     with tempfile.TemporaryDirectory(prefix="zenwatt-") as tmp:  # root-only 0700
         prof = Path(tmp) / "profile.toml"
         prof.write_bytes(data)
-        return _exec([exe, "profile", "apply", str(prof), *flags])
+        return _exec_smu([exe, "profile", "apply", str(prof), *flags], root)
 
 
 def cmd_zensmu_capture(root: Path) -> int:
     exe = find_tool("zensmu", root)
     with tempfile.TemporaryDirectory(prefix="zenwatt-") as tmp:
         out = Path(tmp) / "capture.toml"
-        r = subprocess.run(
-            [exe, "profile", "save", str(out), "-y", "-q"], capture_output=True, text=True, timeout=RUN_TIMEOUT_S
-        )
+        with _smu_locked(root):  # reads the SMU through the mailbox
+            r = subprocess.run(
+                [exe, "profile", "save", str(out), "-y", "-q"], capture_output=True, text=True, timeout=RUN_TIMEOUT_S
+            )
         if r.returncode != 0:
             sys.stderr.write(r.stderr or r.stdout or "")
             return r.returncode
@@ -1323,7 +1336,7 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
         print(f"set {apply_perms(root)} files")
         return 0
     if cmd == "zensmu" and hw:
-        return _exec([find_tool("zensmu", root), *validate_zensmu_args(rest, extreme=role == "extreme")])
+        return _exec_smu([find_tool("zensmu", root), *validate_zensmu_args(rest, extreme=role == "extreme")], root)
     if cmd == "zensmu-profile-apply" and hw:
         return cmd_zensmu_profile_apply(rest, read_stdin(), root, role == "extreme")
     if role == "hw":
@@ -1343,7 +1356,7 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
             print("\n".join(uninstall(caller().pw_name, root)))
             return 0
         if cmd == "zensmu-persist" and len(rest) == 1 and rest[0] in PERSIST_ACTIONS:
-            return _exec([find_tool("zensmu", root), "persist", rest[0], "-y"])
+            return _exec_smu([find_tool("zensmu", root), "persist", rest[0], "-y"], root)
         if cmd == "system-install" and rest:
             print("\n".join(system_install(rest[0], rest[1:], root, caller().pw_name)))
             return 0
