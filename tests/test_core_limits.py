@@ -371,3 +371,153 @@ def test_fill_with_no_result_data_changes_nothing_and_says_so(results):
 def test_fill_with_every_core_passed_changes_nothing():
     out, msg = core_limits.fill_from_results([_result({str(c): -5 for c in range(16)})], "r1", NOW)
     assert out == {} and "nothing filled" in msg
+
+
+# --- the editor ----------------------------------------------------------------------
+
+ROW = {
+    "id": 1,
+    "session_id": 1,
+    "created_at": "2026-03-01T10:00:00",
+    "snapshot_json": json.dumps({"offsets": {"0": -20, "2": -10}, "fmax_mhz": 4000.0, "recipe": {}}),
+}
+QUESTION = "corecycler.gui.profiles_panel.QMessageBox.question"
+
+
+@pytest.fixture
+def panel(tmp_path, sysfs):
+    from PySide6.QtWidgets import QApplication
+
+    from corecycler.gui.profiles_panel import ProfilesPanel
+
+    QApplication.instance() or QApplication([])
+    zen, ig = MagicMock(), MagicMock()
+    zen.pbo_get.return_value = MagicMock(fmax_mhz=4800.0)
+    zen.telemetry.return_value = None
+    zen.run_write.return_value = (True, "ok")
+    ig.read.return_value = MagicMock(range_max=2900, od_max=2900)
+    ig.set_max.return_value = (True, "ok")
+    ig.reset.return_value = (True, "ok")
+    cap = FreqCapper(sysfs, tmp_path / "state" / "caps.json")
+    p = ProfilesPanel(
+        zen,
+        ig,
+        base=tmp_path,
+        snapshot_rows=lambda: [ROW],
+        is_tuning=lambda: False,
+        async_io=False,
+        directory=tmp_path / "profiles",
+        capper=lambda: cap,
+        cpu_sysfs=sysfs,
+    )
+    return p
+
+
+def _row(panel, core):
+    return panel._core_spins[core]
+
+
+def _select(panel, name):
+    for i in range(panel._list.count()):
+        if panel._list.item(i).data(0x0100) == name:
+            panel._list.setCurrentRow(i)
+            return
+    raise AssertionError(name)
+
+
+def test_every_core_row_is_prefilled_with_its_current_limit(panel, sysfs):
+    assert sorted(panel._core_spins) == [0, 1, 2, 3]
+    assert {_row(panel, c).value() for c in range(4)} == {5187}
+    assert panel._now["core2"].text() == "now 5187 MHz"
+    assert panel._sections["core_limits"].toggle.text() == "Per-core limits"
+
+
+def test_a_core_limit_in_the_profile_shows_instead_of_the_current_one(panel, tmp_path):
+    path = store.create(tmp_path / "profiles", wl.WorkloadProfile("Mine", core_max_mhz={1: 4000}))
+    panel.reload("Mine")
+    assert path.exists()
+    assert _row(panel, 1).value() == 4000 and _row(panel, 0).value() == 5187
+    assert panel._now["core1"].text() == "now 5187 MHz"
+
+
+def test_save_stores_only_the_changed_cores(panel, tmp_path):
+    _select(panel, "Quiet")
+    _row(panel, 2).setValue(4300)
+    _row(panel, 3).setValue(5000)
+    panel._save()
+    prof = store.find("Quiet", tmp_path / "profiles").profile
+    assert prof.core_max_mhz == {2: 4300, 3: 5000}
+    panel.reload("Quiet")
+    _row(panel, 3).setValue(4100)
+    panel._save()
+    assert store.find("Quiet", tmp_path / "profiles").profile.core_max_mhz == {2: 4300, 3: 4100}
+
+
+def test_an_unrelated_save_does_not_add_limits(panel, tmp_path):
+    _select(panel, "Quiet")
+    panel._save()
+    side = zenwatt_profile.sidecar_path(store.find("Quiet", tmp_path / "profiles").path)
+    assert "core_max_mhz" not in json.loads(side.read_text())
+
+
+def test_clear_limits_removes_the_stored_ones(panel, tmp_path):
+    store.create(tmp_path / "profiles", wl.WorkloadProfile("Mine", core_max_mhz={1: 4000}))
+    panel.reload("Mine")
+    panel._clear_core_limits()
+    assert _row(panel, 1).value() == 5187
+    panel._save()
+    assert store.find("Mine", tmp_path / "profiles").profile.core_max_mhz is None
+
+
+def test_try_now_writes_the_limit_to_both_threads_without_saving(panel, tmp_path, sysfs):
+    _select(panel, "Quiet")
+    _row(panel, 1).setValue(3500)
+    with patch(QUESTION, return_value=QMessageBox_YES()):
+        panel._try_now()
+    # Quiet's own Fmax holds every core at 3800; core 1 goes lower still
+    assert khz(sysfs, 1) == 3_500_000 and khz(sysfs, 5) == 3_500_000 and khz(sysfs, 0) == 3_800_000
+    assert panel._now["core1"].text() == "now 3500 MHz"
+    assert store.find("Quiet", tmp_path / "profiles").profile.core_max_mhz is None
+
+
+def test_apply_uses_the_saved_limit(panel, tmp_path, sysfs):
+    store.create(tmp_path / "profiles", wl.WorkloadProfile("Mine", core_max_mhz={2: 4100}))
+    panel.reload("Mine")
+    with patch(QUESTION, return_value=QMessageBox_YES()):
+        panel._apply()
+    assert khz(sysfs, 2) == 4_100_000 and khz(sysfs, 6) == 4_100_000
+
+
+def test_fill_from_results_lowers_the_weak_cores(panel):
+    panel._cpu.setCurrentIndex(max(panel._cpu.findData(next(r.id for r in panel._results if not r.stock)), 0))
+    panel._fill_core_from_results()
+    # the snapshot proved cores 0 and 2 at 4000 MHz; 1 and 3 are weak
+    assert [_row(panel, c).value() for c in range(4)] == [5187, 4000, 5187, 4000]
+    assert panel._core_edits == {1: 4000, 3: 4000}
+
+
+def test_fill_from_results_without_data_does_nothing_and_says_so(tmp_path, sysfs):
+    from PySide6.QtWidgets import QApplication
+
+    from corecycler.gui.profiles_panel import ProfilesPanel
+
+    QApplication.instance() or QApplication([])
+    p = ProfilesPanel(
+        MagicMock(),
+        MagicMock(),
+        base=tmp_path,
+        snapshot_rows=lambda: [],
+        is_tuning=lambda: False,
+        async_io=False,
+        directory=tmp_path / "profiles",
+        cpu_sysfs=sysfs,
+    )
+    p._fill_core_from_results()
+    assert not p._core_edits and "nothing filled" in p._status.text()
+    assert {_row(p, c).value() for c in range(4)} == {5187}
+
+
+def QMessageBox_YES():  # noqa: N802
+    from PySide6.QtWidgets import QMessageBox
+
+    return QMessageBox.StandardButton.Yes
