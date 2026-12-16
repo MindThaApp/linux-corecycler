@@ -10,6 +10,7 @@ Without the setup the app runs read-only. Running as root keeps working.
 
 from __future__ import annotations
 
+import contextlib
 import grp
 import hashlib
 import os
@@ -167,11 +168,9 @@ def detect(
         group_exists, listed, in_group = False, False, False
     cpufreq = sorted(root.glob("sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq"))
     msr_ok = False
-    try:
+    with contextlib.suppress(OSError):  # unreadable MSR: msr_ok stays False
         os.close(os.open(root / "dev/cpu/0/msr", os.O_RDONLY))
         msr_ok = True
-    except OSError:
-        pass
     return AccessState(
         is_root=euid == 0,
         helper_installed=inst is not None,

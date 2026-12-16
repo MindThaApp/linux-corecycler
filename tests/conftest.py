@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 # Never open real windows or abort for want of a display.
+import builtins
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
@@ -15,6 +19,13 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Tests must never reach the desktop session bus (notifications, trash, power profiles).
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+# Tests never see the owner's real home: settings, profiles, results and history stay untouched.
+os.environ["HOME"] = tempfile.mkdtemp(prefix="zw-test-home-")
+os.environ.pop("XDG_CONFIG_HOME", None)
+os.environ.pop("XDG_DATA_HOME", None)
+os.environ.pop("XDG_CACHE_HOME", None)
+os.environ.pop("XDG_STATE_HOME", None)
+
 
 # add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -877,3 +888,43 @@ def _hardware_access_assumed(monkeypatch):
     except Exception:  # Qt not available: no GUI gate to stub
         return
     monkeypatch.setattr(ad, "ensure_access", lambda parent, reason: True)
+
+# Tests must never reach real hardware. On a machine where hardware access is
+# set up, the system's privileged tools work without a password, so starting
+# one of them (or writing under /sys or /dev) is refused here; code under test
+# sees a missing tool or a permission error. Fakes in test folders still run.
+_REAL_TOOLS = frozenset({
+    "pkexec", "sudo", "zensmu", "zenwatt-hw", "zenwatt-admin", "zenwatt-extreme", "ryzenadj",
+    "powerprofilesctl", "systemctl", "cpupower", "modprobe", "rmmod", "notify-send", "gio",
+})
+_SYSTEM_DIRS = ("/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/snap/")
+_real_popen_init = subprocess.Popen.__init__
+_real_open = builtins.open
+
+
+def _is_real_tool(argv) -> bool:
+    first = argv if isinstance(argv, str | bytes | os.PathLike) else (argv[0] if argv else "")
+    first = os.fsdecode(first).split()[0] if isinstance(argv, str | bytes) else os.fsdecode(first)
+    if os.path.basename(first) not in _REAL_TOOLS:
+        return False
+    if os.sep not in first:
+        first = shutil.which(first) or ""
+    return first.startswith(_SYSTEM_DIRS)
+
+
+def _guarded_popen_init(self, args, *a, **kw):
+    if _is_real_tool(args):
+        raise FileNotFoundError(f"tests may not run the real {args!r}")
+    return _real_popen_init(self, args, *a, **kw)
+
+
+def _guarded_open(file, mode="r", *a, **kw):
+    if isinstance(file, str | bytes | os.PathLike) and any(c in str(mode) for c in "wax+"):
+        path = os.path.realpath(os.fsdecode(file))
+        if path.startswith(("/sys/", "/proc/sys/", "/dev/cpu/", "/dev/mem", "/dev/port", "/dev/nvme", "/dev/sd")):
+            raise PermissionError(f"tests may not write {path}")
+    return _real_open(file, mode, *a, **kw)
+
+
+subprocess.Popen.__init__ = _guarded_popen_init
+builtins.open = _guarded_open

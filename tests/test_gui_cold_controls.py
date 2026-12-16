@@ -93,6 +93,7 @@ class TestSMUColdTab:
             patch.object(QMessageBox, "information", return_value=None),
             patch.object(QFileDialog, "getSaveFileName", return_value=("", "")),
             patch.object(QFileDialog, "getOpenFileName", return_value=("", "")),
+            patch("corecycler.gui.smu_tab.QMenu"),  # a real popup menu would wait for a click
         ):
             for btn in tab.findChildren(QPushButton):
                 btn.click()
