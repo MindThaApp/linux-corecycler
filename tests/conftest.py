@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+# Never open real windows or abort for want of a display.
+import os
 import struct
 import sys
 from pathlib import Path
@@ -9,9 +11,6 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
-# Never open real windows or abort for want of a display.
-import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
