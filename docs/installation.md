@@ -42,7 +42,7 @@ services.corecycler = {
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `enable` | bool | `false` | Enable CoreCycler |
+| `enable` | bool | `false` | Enable ZenWatt |
 | `unfreeBackends` | bool | `false` | Include mprime and y-cruncher (unfree). When false, stress-ng and stressapptest are bundled |
 | `ryzenSmu` | bool | `true` | Load [ryzen_smu](https://github.com/amkillam/ryzen_smu) for CO read/write via SMU (Zen 1-5) |
 | `zenpower` | bool | `false` | Load [zenpower5](https://github.com/mattkeenan/zenpower5) instead of k10temp -- temps, SVI2 voltage (Zen 1-4), RAPL power. Blacklists k10temp |
@@ -265,10 +265,10 @@ hard crashes. It is unfree; `packages.full` includes it, or install separately:
 packaged as `pkgs.y-cruncher` (bundled in `packages.full`) and as the AUR `y-cruncher`;
 everywhere else download the tarball from
 [numberworld.org](http://www.numberworld.org/y-cruncher/) and extract it anywhere --
-CoreCycler finds it (see [Where CoreCycler looks for a
-backend](#where-corecycler-looks-for-a-backend)).
+ZenWatt finds it (see [Where ZenWatt looks for a
+backend](#where-zenwatt-looks-for-a-backend)).
 
-## Where CoreCycler looks for a backend
+## Where ZenWatt looks for a backend
 
 `corecycler doctor` prints every external tool, where it resolved from, and any
 candidate it found but has not been told to use.
@@ -291,7 +291,7 @@ Ubuntu, Linux Mint, Fedora and Arch all ship `Defaults secure_path=...` in
 `sudo corecycler`; a desktop launcher never sees a shell PATH at all. mprime and
 y-cruncher are extracted tarballs, so this is their normal state.
 
-CoreCycler therefore also looks for an extracted mprime or y-cruncher in the invoking
+ZenWatt therefore also looks for an extracted mprime or y-cruncher in the invoking
 user's `~`, `~/Downloads`, `/opt`, `/usr/local`, `/usr/local/lib` and `/usr/lib`, and
 offers what it finds. It never runs a binary found that way until you pick it: it runs
 as root, and silently executing something found in `$HOME` is exactly what `secure_path`

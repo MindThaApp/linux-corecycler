@@ -4,7 +4,7 @@
 
 ## Quick start
 
-1. Launch CoreCycler (`corecycler` or `python src/corecycler/main.py`). Full monitoring
+1. Launch ZenWatt (`corecycler` or `python src/corecycler/main.py`). Full monitoring
    (clock stretch, per-core power, Curve Optimizer) needs access to the MSR and SMU
    devices: grant it to your user once ([Device access](installation.md#device-access))
    or launch with `sudo`. Without either it runs with reduced telemetry and a status-bar
@@ -12,7 +12,7 @@
 2. The CPU topology (cores, CCDs, SMT, X3D) is detected automatically.
 3. In the Configuration tab, select a backend -- use stress-ng if mprime is not
    installed. A backend that is not on PATH (mprime and y-cruncher are extracted
-   tarballs, and `sudo` drops your shell's PATH) is not a dead end: CoreCycler offers
+   tarballs, and `sudo` drops your shell's PATH) is not a dead end: ZenWatt offers
    any copy it finds and remembers the one you pick. `corecycler doctor` shows every
    tool and where it resolved from.
 4. The default preset is **Standard** (10 min/core, 1 cycle); adjust or pick another.
@@ -111,11 +111,11 @@ unsupported ones stay greyed out with a note.
   the default. Disabled when no supported iGPU is found. "Apply at startup" (asks first) writes
   `/etc/corecycler/igpu-clock.conf` and systemd units so the cap is applied at boot and after
   sleep; "Keep applied" adds a timer that re-checks every N minutes and only writes when
-  something has reset the clock (0 turns it off). Unticking removes the files CoreCycler wrote.
+  something has reset the clock (0 turns it off). Unticking removes the files ZenWatt wrote.
 - **Curve Shaper**: Zen 5 only, per tier and temperature band, plus reset.
 - **Profiles**: list, validate, diff and apply profiles in
   `~/.config/corecycler/zensmu-profiles`; "Save current" captures live state, and "Save
-  tuned CO to profile" merges the per-core offsets CoreCycler wrote this session. Saving never
+  tuned CO to profile" merges the per-core offsets ZenWatt wrote this session. Saving never
   overwrites a file: a name that exists gets a number added.
 - **Persistence**: shows the boot-profile status; save, enable, disable, enforce on/off.
   These apply at every boot, and zensmu's boot-loop crash guard blocks auto-apply after a

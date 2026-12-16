@@ -1,6 +1,6 @@
 ---
 name: Hardware Compatibility Report
-about: Report how CoreCycler works (or doesn't) on your specific hardware
+about: Report how ZenWatt works (or doesn't) on your specific hardware
 labels: hardware
 ---
 
@@ -82,7 +82,7 @@ cat /sys/kernel/ryzen_smu_drv/version 2>/dev/null
 </details>
 
 <details>
-<summary>CoreCycler SMU log (if Curve Optimizer misbehaves)</summary>
+<summary>ZenWatt SMU log (if Curve Optimizer misbehaves)</summary>
 
 The driver says exactly why it refused, including what the core-disable fuse
 reported. Paste that rather than reading SMU registers by hand -- the fuse

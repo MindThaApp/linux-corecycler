@@ -16,7 +16,7 @@ labels: bug
 - **BIOS version**:
 - **Kernel**: (output of `uname -r`)
 - **ryzen_smu version**: (if applicable — `cat /sys/kernel/ryzen_smu_drv/version`)
-- **CoreCycler version**: (git commit, or the flake input revision)
+- **ZenWatt version**: (git commit, or the flake input revision)
 - **Install method**: (NixOS module / nix run / pip / from source)
 
 ## Description

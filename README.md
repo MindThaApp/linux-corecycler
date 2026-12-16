@@ -1,6 +1,10 @@
 <!-- markdownlint-disable MD013 -->
 
-# CoreCycler
+# ZenWatt
+
+ZenWatt grew out of a fork of linux-corecycler by Daaboulex.
+
+Not affiliated with or endorsed by AMD. Ryzen is a trademark of Advanced Micro Devices, Inc.
 
 <!-- BEGIN generated:badges -->
 [![CI](https://github.com/Daaboulex/linux-corecycler/actions/workflows/ci.yml/badge.svg)](https://github.com/Daaboulex/linux-corecycler/actions/workflows/ci.yml)
@@ -40,7 +44,7 @@ This fork of [Daaboulex/linux-corecycler](https://github.com/Daaboulex/linux-cor
 
 AMD Precision Boost Overdrive Curve Optimizer (CO) adjusts the voltage-frequency curve per core: a negative offset lowers voltage at a given frequency so the core boosts higher within its limits. Each core is different -- one may hold -30 while another is unstable past -10 -- so finding the right value needs **per-core** testing.
 
-All-core tests (Prime95 all threads, Cinebench) cannot find this: under all-core load every core runs at lower clocks and voltages than it would alone, so a core that passes all-core can still crash when it boosts to its single-threaded peak. CoreCycler tests one core at a time at full boost, cycling through every core, and adds idle and variable-load tests because CO instability often shows up on C-state wake and load transitions, not under sustained load.
+All-core tests (Prime95 all threads, Cinebench) cannot find this: under all-core load every core runs at lower clocks and voltages than it would alone, so a core that passes all-core can still crash when it boosts to its single-threaded peak. ZenWatt tests one core at a time at full boost, cycling through every core, and adds idle and variable-load tests because CO instability often shows up on C-state wake and load transitions, not under sustained load.
 
 Design principles:
 

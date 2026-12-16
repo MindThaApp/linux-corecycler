@@ -1,5 +1,5 @@
 [Desktop Entry]
-Name=CoreCycler
+Name=ZenWatt
 Comment=Per-core CPU stability tester and PBO Curve Optimizer tuner
 Exec=corecycler
 Icon=corecycler

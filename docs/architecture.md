@@ -2,7 +2,7 @@
 
 # Architecture
 
-CoreCycler is a PySide6 (Qt6) desktop app. Stress tests run in a `QThread` worker; every
+ZenWatt is a PySide6 (Qt6) desktop app. Stress tests run in a `QThread` worker; every
 stress process is launched inside a kernel cgroup cpuset covering the CPUs of the core
 under test (`systemd-run --scope -p AllowedCPUs=0,16`, payload lifetime bound via
 `setpriv --pdeathsig`), a boundary the backend cannot widen with `sched_setaffinity`. One
