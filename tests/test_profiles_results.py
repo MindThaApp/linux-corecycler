@@ -90,3 +90,15 @@ def test_add_gpu_result_never_replaces(tmp_path):
     assert {r.proven_igpu_mhz for r in gpu} == {2400, 2500}
     assert (tmp_path / "results.json").exists()
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_user_saved_result_is_listed_and_never_replaces_one(tmp_path):
+    from corecycler.profiles import results as res
+
+    a = res.add_user_cpu_result("Mine", {0: -50, 1: -45}, 4450, "partly tested", base=tmp_path)
+    b = res.add_user_cpu_result("Mine 2", {0: -40}, 4450, "x", base=tmp_path)
+    assert a != b
+    got = res.find_result(res.list_results(rows=[], base=tmp_path), a)
+    assert got.name == "Mine" and got.offsets == {"0": -50, "1": -45}
+    assert got.proven_fmax_mhz == 4450 and got.tests == "partly tested"
+    assert got.history[0].startswith("Saved by you")

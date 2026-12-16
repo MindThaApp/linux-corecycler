@@ -173,7 +173,10 @@ def refresh_snapshots(rows: Iterable[dict], base: Path | None = None) -> dict:
 
 def _cpu_result(key: str, d: dict, data: dict) -> TuningResult:
     rid = f"cpu-snap-{key}"
-    history = [f"Created {d.get('created') or 'undated'} by session {d.get('session_id')}"]
+    if d.get("source") == "user":
+        history = [f"Saved by you {d.get('created') or ''}".rstrip()]
+    else:
+        history = [f"Created {d.get('created') or 'undated'} by session {d.get('session_id')}"]
     custom = data["names"].get(rid)
     if custom:
         history.append(f"Renamed to {custom}")
@@ -222,6 +225,31 @@ def list_results(db=None, base: Path | None = None, rows: Iterable[dict] | None 
     )
     gpu = [r for r in (_gpu_result(d, data) for d in data["gpu"] if isinstance(d, dict)) if r]
     return [stock_result("cpu"), *cpu, stock_result("gpu"), *gpu]
+
+
+def add_user_cpu_result(
+    name: str, offsets: dict[int, int], fmax_mhz: float | None, tests: str, base: Path | None = None
+) -> str:
+    """Keep a CPU result the user saved themselves; returns its id. Never replaces one."""
+    data = load_store(base)
+    created = time.strftime("%Y-%m-%d %H:%M")
+    n = 1
+    while f"user-{n}" in data["snapshots"]:
+        n += 1
+    key = f"user-{n}"
+    data["snapshots"][key] = {
+        "id": key,
+        "session_id": None,
+        "created": created,
+        "offsets": {str(k): int(v) for k, v in offsets.items()},
+        "fmax_mhz": float(fmax_mhz) if fmax_mhz else None,
+        "power": {},
+        "tests": tests,
+        "source": "user",
+    }
+    data["names"][f"cpu-snap-{key}"] = name
+    save_store(data, base)
+    return f"cpu-snap-{key}"
 
 
 def find_result(results: Iterable[TuningResult], rid: str) -> TuningResult | None:
