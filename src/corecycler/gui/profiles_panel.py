@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import dataclasses
 import logging
 import threading
 from dataclasses import replace
@@ -52,7 +51,7 @@ from corecycler.gui.zensmu_tab import (
     _remember,
     _StockRow,
 )
-from corecycler.power import cpu_online, os_power_mode, zenwatt_profile
+from corecycler.power import cpu_online, fmax_floor, os_power_mode, zenwatt_profile
 from corecycler.power.igpu_clock import IgpuClock
 from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ
 from corecycler.power.zensmu import APU_MODES, ZenSmu
@@ -244,7 +243,10 @@ class ProfilesPanel(QGroupBox):
         self._poll_busy = False
         self._switcher: AutoSwitcher | None = None
         self._call.connect(lambda fn: fn())
+        self._dirty: set[str] = set()  # profile fields the user edited since the profile was loaded
+        self._loading = False
         self._build()
+        self._track_edits()
         self._timer = QTimer(self)
         self._timer.setInterval(int(poll_seconds * 1000))
         self._timer.timeout.connect(self._poll_switch)
@@ -422,6 +424,7 @@ class ProfilesPanel(QGroupBox):
             tip = tip + _EXTRA_TIP.get(key, "") + " Not set leaves the chip's value alone."
             sp.setToolTip(tip)
             sp.setAccessibleDescription(tip)
+            sp.setProperty("base_tip", tip)
             self._spins[key] = sp
             if key in ("stapm", "slow", "fast"):
                 inner = limit_hint.with_hint(sp, key)  # red above this board's known ceiling
@@ -687,6 +690,14 @@ class ProfilesPanel(QGroupBox):
     # --- editor ----------------------------------------------------------------
 
     def _load_editor(self) -> None:
+        self._loading = True
+        try:
+            self._fill_editor()
+        finally:
+            self._loading = False
+        self._dirty.clear()
+
+    def _fill_editor(self) -> None:
         e = self._entry()
         self._loaded = None
         if e is None:
@@ -710,7 +721,13 @@ class ProfilesPanel(QGroupBox):
         self._cpu.setItemText(0, FILE_CO if has_co else NOT_SET)
         self._gpu.setItemText(0, FILE_CO if p.co_igpu is not None else NOT_SET)
         for key, attr, _section, _cap in _FIELDS:
-            self._spins[key].set_opt(getattr(p, attr))
+            sp = self._spins[key]
+            v = getattr(p, attr)
+            sp.set_opt(v)
+            tip = sp.property("base_tip") or ""
+            if v is not None and sp.opt() != v:
+                tip += f" The file holds {v:g}; saving keeps it until you change this box."
+            sp.setToolTip(tip)
         self._flat.setChecked(p.flat_power)
         self._flat_changed(p.flat_power)
         self._igpu_auto.setChecked(p.igpu_set and p.igpu_max_mhz is None)
@@ -719,20 +736,47 @@ class ProfilesPanel(QGroupBox):
         self._mode.setCurrentIndex(max(self._mode.findData(p.mode), 0))
         self._cores.setCurrentIndex(max(self._cores.findData(p.cores), 0))
         self._os_mode.setCurrentIndex(max(self._os_mode.findData(p.os_power_mode), 0))
-        # What the boxes show right after loading: a box still showing it is
-        # untouched and saves the file's own value (out of range, decimals, ...).
-        self._loaded = (p, self._raw_editor())
+        # The loaded profile: a field the user does not edit keeps its file value
+        # (out of range, decimals, unknown modes ...).
+        self._loaded = p
+
+    def _track_edits(self) -> None:
+        """Any user change of a box marks its field edited, even back to the shown value."""
+
+        def mark(*attrs: str):
+            return lambda *_a: None if self._loading else self._dirty.update(attrs)
+
+        for key, attr, _section, _cap in _FIELDS:
+            self._spins[key].valueChanged.connect(mark(attr))
+        self._flat.toggled.connect(mark("flat_power", "slow_w", "fast_w"))
+        self._igpu_auto.toggled.connect(mark("igpu_set", "igpu_max_mhz"))
+        self._igpu_mhz.valueChanged.connect(mark("igpu_set", "igpu_max_mhz"))
+        for combo, attr in (
+            (self._mode, "mode"),
+            (self._cores, "cores"),
+            (self._os_mode, "os_power_mode"),
+            (self._cpu, "cpu_result"),
+            (self._gpu, "gpu_result"),
+        ):
+            combo.currentIndexChanged.connect(mark(attr))
 
     def _from_editor(self) -> wl.WorkloadProfile:
-        """The editor's profile; a field the user did not touch keeps the loaded value."""
-        prof = self._raw_editor()
+        """The editor's profile: edited fields from the boxes, every other field
+        exactly as loaded from the file."""
+        raw = self._raw_editor()
         loaded = getattr(self, "_loaded", None)
         if self._editing is None or loaded is None:
-            return prof
-        orig, shown = loaded
-        for f in dataclasses.fields(prof):
-            if f.name != "name" and getattr(prof, f.name) == getattr(shown, f.name):
-                setattr(prof, f.name, copy.deepcopy(getattr(orig, f.name)))
+            raw.clock_limit_mhz = fmax_floor.stored_split(raw.fmax_mhz)[1]
+            return raw
+        prof = copy.deepcopy(loaded)
+        prof.name = raw.name
+        dirty = set(self._dirty)
+        if raw.flat_power and "stapm_w" in dirty:
+            dirty |= {"slow_w", "fast_w"}
+        for attr in dirty:
+            setattr(prof, attr, getattr(raw, attr))
+        if "fmax_mhz" in dirty:
+            prof.clock_limit_mhz = fmax_floor.stored_split(prof.fmax_mhz)[1]
         return prof
 
     def _raw_editor(self) -> wl.WorkloadProfile:

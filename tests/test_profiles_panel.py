@@ -466,3 +466,32 @@ def test_rules_naming_a_missing_profile_show_it_and_keep_it(panel, tmp_path):
     applied = []
     sw._apply = lambda name: applied.append(name) or True
     assert not sw._proven("Gone") and not sw._proven("Broken")
+
+
+def test_a_clamped_box_says_so_and_any_edit_counts(panel, tmp_path):
+    import tomllib
+
+    path = tmp_path / "profiles" / "big.toml"
+    path.write_text("schema = 1\n\n[pbo]\nedc_a = 9000\nfmax_mhz = 4800\n")
+    panel.reload()
+    _select(panel, "big")
+    edc = panel._spins["edc"]
+    shown = edc.value()
+    assert shown < 9000 and "9000" in edc.toolTip()
+    panel._save()  # untouched: the file value stays
+    assert tomllib.loads(path.read_text())["pbo"]["edc_a"] == 9000
+    edc.setValue(shown - 1)
+    edc.setValue(shown)  # set back on purpose to the shown value
+    panel._save()
+    assert tomllib.loads(path.read_text())["pbo"]["edc_a"] == shown
+    _select(panel, "big")
+    assert "9000" not in panel._spins["edc"].toolTip()
+
+
+def test_an_edited_fmax_brings_its_clock_limit_along(panel, tmp_path, monkeypatch):
+    from corecycler.power import fmax_floor
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: None)
+    _select(panel, "Quiet")
+    panel._fmax.setValue(3300)
+    assert panel._from_editor().clock_limit_mhz == 3300
