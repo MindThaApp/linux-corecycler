@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
 from corecycler.gui.zensmu_tab import ZenSmuTab
-from corecycler.power import cpu_online
+from corecycler.power import cpu_online, os_power_mode
 from corecycler.power.igpu_clock import IgpuClock
 from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
 from corecycler.power.zensmu import APU_MODES, ZenSmu
@@ -170,6 +170,12 @@ class ProfilesPanel(QGroupBox):
         self._flat.toggled.connect(lambda on: (self._slow.setEnabled(not on), self._fast.setEnabled(not on)))
         self._mode = QComboBox()
         self._mode.addItems(["Not set by this profile", *APU_MODES])
+        self._os_mode = QComboBox()
+        self._os_mode.addItem(os_power_mode.NOT_SET, None)
+        for m in os_power_mode.MODES:
+            self._os_mode.addItem(os_power_mode.LABELS[m], m)
+        self._os_mode.setToolTip(os_power_mode.TIP)
+        self._os_mode.setAccessibleDescription(os_power_mode.TIP)
         self._cores = QComboBox()
         for mode in cpu_online.MODES:
             self._cores.addItem(cpu_online.MODE_LABELS[mode], mode)
@@ -194,6 +200,7 @@ class ProfilesPanel(QGroupBox):
             ("Fast PPT", limit_hint.with_hint(self._fast, "fast")),
             ("", self._flat),
             ("Mode", self._mode),
+            ("OS power mode", self._os_mode),
             ("Cores", self._cores),
         ):
             form.addRow(label, w)
@@ -362,6 +369,7 @@ class ProfilesPanel(QGroupBox):
         self._fast.setEnabled(not p.flat_power)
         self._mode.setCurrentIndex(max(self._mode.findText(p.mode or "Not set by this profile"), 0))
         self._cores.setCurrentIndex(max(self._cores.findData(p.cores), 0))
+        self._os_mode.setCurrentIndex(max(self._os_mode.findData(p.os_power_mode), 0))
 
     def _from_editor(self) -> wl.WorkloadProfile:
         mode = self._mode.currentText()
@@ -377,6 +385,7 @@ class ProfilesPanel(QGroupBox):
             mode=None if mode == "Not set by this profile" else mode,
             flat_power=self._flat.isChecked(),
             cores=self._cores.currentData() or "all",
+            os_power_mode=self._os_mode.currentData(),
         )
 
     def _save(self) -> None:

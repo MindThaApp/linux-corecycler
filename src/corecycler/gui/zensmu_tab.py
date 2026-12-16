@@ -39,7 +39,7 @@ from corecycler.config.settings import load_settings
 from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
-from corecycler.power import fmax_floor, stock_values, zenwatt_profile
+from corecycler.power import fmax_floor, os_power_mode, stock_values, zenwatt_profile
 from corecycler.power.boot_profile import BootProfile, BootProfileStatus, summary_text
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
@@ -185,8 +185,10 @@ def _boot_cap_warning(boot: BootStatus) -> str:
 def _extras_text(extras: zenwatt_profile.Extras) -> str:
     cpu = extras.cpu_clock_limit_mhz
     igpu = extras.igpu_max_mhz
-    return (f"CPU clock limit {cpu} MHz" if cpu else "no CPU clock limit") + (
-        f", iGPU max clock {igpu} MHz" if igpu else ", iGPU clock automatic"
+    return (
+        (f"CPU clock limit {cpu} MHz" if cpu else "no CPU clock limit")
+        + (f", iGPU max clock {igpu} MHz" if igpu else ", iGPU clock automatic")
+        + (f", OS power mode {os_power_mode.LABELS[extras.os_power_mode]}" if extras.os_power_mode else "")
     )
 
 
@@ -549,6 +551,26 @@ class ZenSmuTab(QWidget):
             lab = QLabel("N/A")
             self._lbl[key] = lab
             form.addRow(title, lab)
+        self._os_mode = QComboBox()
+        for m in os_power_mode.MODES:
+            self._os_mode.addItem(os_power_mode.LABELS[m], m)
+        self._os_mode.setCurrentIndex(-1)
+        self._os_mode.setToolTip(os_power_mode.TIP)
+        self._os_mode.setAccessibleDescription(os_power_mode.TIP)
+        self._os_mode.setEnabled(os_power_mode.available())
+        self._os_mode.activated.connect(self._apply_os_mode)
+        form.addRow("OS power mode", self._os_mode)
+
+    def _apply_os_mode(self, _index: int = 0) -> None:
+        mode = self._os_mode.currentData()
+        if mode is not None:
+            self._say(os_power_mode.set_mode(mode)[1])
+            self._show_os_mode(os_power_mode.get())
+
+    def _show_os_mode(self, mode: str | None) -> None:
+        if mode is None or self._os_mode.view().isVisible():
+            return
+        self._os_mode.setCurrentIndex(max(self._os_mode.findData(mode), 0))
 
     def _build_apu(self) -> None:
         box, v = self._group("APU power (DPTC)")
@@ -1080,6 +1102,7 @@ class ZenSmuTab(QWidget):
                 "profiles": self._zen.profile_list(self._profile_dir),
                 "igpu_clock": self._igpu_clock.read(),
                 "igpu_boot": self._igpu_boot.status(),
+                "os_power_mode": os_power_mode.get(),
                 "boot_profile": self._boot_profile.status(),
             }
             with contextlib.suppress(RuntimeError):
@@ -1116,6 +1139,7 @@ class ZenSmuTab(QWidget):
         self._slow_polling = False
         self._show_igpu_boot(data.get("igpu_boot"))
         self._show_igpu_clock(data.get("igpu_clock"), heal=True)
+        self._show_os_mode(data.get("os_power_mode"))
         pbo: PboInfo | None = data.get("pbo")
         self._pbo_view.setText(_describe_pbo(pbo, data.get("fmax_limit")))
         if pbo is not None:

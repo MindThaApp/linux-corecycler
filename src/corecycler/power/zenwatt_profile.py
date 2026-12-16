@@ -6,7 +6,9 @@ sidecar ``<name>.zenwatt.json`` holds only what ZenSMU cannot:
 
 * ``cpu_clock_limit_mhz``: the Linux clock limit (scaling_max_freq) that holds
   an Fmax below the firmware floor, or null for none;
-* ``igpu_max_mhz``: the amdgpu iGPU maximum clock, or null for automatic.
+* ``igpu_max_mhz``: the amdgpu iGPU maximum clock, or null for automatic;
+* ``os_power_mode``: Linux's power-profiles-daemon mode (power-saver, balanced
+  or performance), or null / absent for "not set by this profile".
 
 A profile without a sidecar is a plain ZenSMU profile and applies exactly as
 before. Every file action here (save, rename, duplicate, delete, export,
@@ -30,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config.paths import fix_sudo_ownership, mkdir_for_user, user_home
+from corecycler.power import os_power_mode
 from corecycler.power.zensmu import SIDECAR_SUFFIX, unique_path
 
 if TYPE_CHECKING:
@@ -56,6 +59,7 @@ class Extras:
 
     cpu_clock_limit_mhz: int | None = None
     igpu_max_mhz: int | None = None
+    os_power_mode: str | None = None
 
 
 def sidecar_path(toml: Path) -> Path:
@@ -81,7 +85,10 @@ def parse_sidecar(text: str) -> Extras:
         raise ValueError("not a JSON object")
     if data.get("schema") != SCHEMA:
         raise ValueError(f"unsupported schema {data.get('schema')!r}")
-    return Extras(_mhz(data, "cpu_clock_limit_mhz"), _mhz(data, "igpu_max_mhz"))
+    mode = data.get("os_power_mode")
+    if mode is not None and mode not in os_power_mode.MODES:
+        raise ValueError(f"os_power_mode must be one of {', '.join(os_power_mode.MODES)}, or null")
+    return Extras(_mhz(data, "cpu_clock_limit_mhz"), _mhz(data, "igpu_max_mhz"), mode)
 
 
 def sidecar_text(extras: Extras) -> str:
@@ -91,6 +98,7 @@ def sidecar_text(extras: Extras) -> str:
                 "schema": SCHEMA,
                 "cpu_clock_limit_mhz": extras.cpu_clock_limit_mhz,
                 "igpu_max_mhz": extras.igpu_max_mhz,
+                "os_power_mode": extras.os_power_mode,
             },
             indent=2,
         )
@@ -118,7 +126,7 @@ def capture_extras(capper, igpu_clock) -> Extras:
     limit = fmax_floor.limit_mhz(capper)
     st = igpu_clock.read() if igpu_clock is not None else None
     igpu = st.od_max if st is not None and st.level == "manual" else None
-    return Extras(limit, igpu)
+    return Extras(limit, igpu, os_power_mode.get())
 
 
 def files(toml: Path) -> list[Path]:
@@ -182,7 +190,7 @@ def apply_now(
 ) -> Steps:
     """Apply every part of a profile, in order: the ZenSMU TOML (its own
     preview and confirm in ``apply_toml``), then the CPU clock limit, then the
-    iGPU clock. Stops at the first failure and says what went through.
+    iGPU clock, then the OS power mode when the profile has one. Stops at the first failure and says what went through.
 
     A failed clock limit leaves the CPUs uncapped (FreqCapper undoes itself)
     and a failed iGPU write resets it to automatic (IgpuClock); the ZenSMU
@@ -195,7 +203,7 @@ def apply_now(
     res = Steps()
     if err:
         res.failed = ("ZenWatt settings file", err)
-        res.skipped = ["ZenSMU profile", "CPU clock limit", "iGPU clock"]
+        res.skipped = ["ZenSMU profile", "CPU clock limit", "iGPU clock", "OS power mode"]
         return res
 
     def toml_step() -> tuple[bool, str]:
@@ -229,13 +237,15 @@ def apply_now(
 
     limit = extras.cpu_clock_limit_mhz
     igpu = extras.igpu_max_mhz
-    return run_steps(
-        [
-            ("ZenSMU profile", toml_step),
-            (f"CPU clock limit {limit} MHz" if limit else "CPU clock limit off", clock_step),
-            (f"iGPU clock {igpu} MHz" if igpu else "iGPU clock automatic", igpu_step),
-        ]
-    )
+    steps = [
+        ("ZenSMU profile", toml_step),
+        (f"CPU clock limit {limit} MHz" if limit else "CPU clock limit off", clock_step),
+        (f"iGPU clock {igpu} MHz" if igpu else "iGPU clock automatic", igpu_step),
+    ]
+    mode = extras.os_power_mode
+    if mode is not None:  # not set: leave the OS mode alone, no step
+        steps.append((f"OS power mode {os_power_mode.LABELS[mode]}", lambda: os_power_mode.set_mode(mode)))
+    return run_steps(steps)
 
 
 # --- use at boot ----------------------------------------------------------------
