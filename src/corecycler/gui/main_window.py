@@ -253,8 +253,6 @@ class MainWindow(QMainWindow):
         self._memory_tab.memory_stress_done.connect(self._on_memory_stress_done)
         self._tabs.addTab(self._memory_tab, "Memory")
 
-        smu_for_zen = self._smu_tab.smu if hasattr(self._smu_tab, "smu") else None
-        shadow = smu_for_zen.shadow_offsets if smu_for_zen is not None else None
         self._clock_guard = ClockGuard(
             self,
             db_fn=lambda: self._history_db,
@@ -262,13 +260,11 @@ class MainWindow(QMainWindow):
             tuner_fn=lambda: self._tuner_tab,
             results_fn=lambda: tuning_results.list_results(self._history_db),
         )
-        self._zensmu_tab = ZenSmuTab(
-            shadow_provider=shadow, is_tuning=self._tuning_active, clock_guard=self._clock_guard
-        )
+        self._zensmu_tab = ZenSmuTab(is_tuning=self._tuning_active, clock_guard=self._clock_guard)
         self._tabs.addTab(self._zensmu_tab, "Power && Clocks")
         self._tabs.setTabToolTip(
             self._tabs.indexOf(self._zensmu_tab),
-            "Power limits, PBO, boost clock, iGPU clock and boot profiles (via ZenSMU)",
+            "Profiles with power limits, PBO, boost and iGPU clocks, applied now or at boot (via ZenSMU)",
         )
 
         self._arrange_tabs()

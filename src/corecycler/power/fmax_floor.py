@@ -18,13 +18,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.power import board_limits
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from corecycler.engine.freq_cap import FreqCapper
 
 log = logging.getLogger(__name__)
@@ -150,6 +149,26 @@ def limit_mhz(capper: FreqCapper | None = None) -> int | None:
     """The Linux clock limit in force for a low Fmax, or None."""
     khz = (capper or _capper()).ceiling_khz()
     return khz // 1000 if khz else None
+
+
+def at_hardware_max(base: Path = Path("/sys/devices/system/cpu")) -> bool | None:
+    """True when every CPU's ``scaling_max_freq`` is at its hardware maximum
+    (no Linux clock limit of any kind), False when one is lower, None when unreadable."""
+    seen = False
+    try:
+        dirs = sorted(base.glob("cpu[0-9]*/cpufreq"))
+    except OSError:
+        return None
+    for d in dirs:
+        try:
+            cur = int((d / "scaling_max_freq").read_text().strip())
+            top = int((d / "cpuinfo_max_freq").read_text().strip())
+        except (OSError, ValueError):
+            continue
+        seen = True
+        if cur < top:
+            return False
+    return True if seen else None
 
 
 def lift(capper: FreqCapper | None = None) -> bool:

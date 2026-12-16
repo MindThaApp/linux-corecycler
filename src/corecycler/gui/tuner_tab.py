@@ -1129,9 +1129,11 @@ class TunerTab(QWidget):
             return
         self._filling_session_limits = True
         try:
-            self._session_fmax_spin.setValue(int(prof.fmax_mhz))
+            if prof.fmax_mhz is not None:
+                self._session_fmax_spin.setValue(int(prof.fmax_mhz))
             for spin, watts in zip(self._session_power_spins, prof.limits(), strict=True):
-                spin.setValue(int(watts))
+                if watts is not None:  # not set by the profile: keep the box
+                    spin.setValue(int(watts))
         finally:
             self._filling_session_limits = False
 

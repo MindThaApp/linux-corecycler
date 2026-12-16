@@ -55,7 +55,8 @@ class HintRow(QWidget):
         return None if cap is None else f"max {cap} W"
 
     def update_hint(self, *_args) -> None:
-        text = self.text()
+        # A box showing "Not set" (a profile field left alone) has no value to judge.
+        text = None if getattr(self.spin, "unset", False) else self.text()
         if text is None:
             self.frame.setStyleSheet("")
             self.hint.hide()
@@ -138,8 +139,9 @@ class IgpuCapHintRow(HintRow):
     different value back (the corecycler-igpu-clock-check timer)."""
 
     TIP = (
-        "The iGPU startup cap is set in ZenSMU > Live on the chip > iGPU clock > Startup cap. systemd applies "
-        "it at boot, after sleep and on its check timer, which sets any other iGPU max clock back to it."
+        "The iGPU startup cap comes from the profile used at boot (Power & Clocks > Profiles > Use at boot). "
+        "systemd applies it at boot, after sleep and on its check timer, which sets any other iGPU max clock "
+        "back to it."
     )
 
     def __init__(self, spin: QAbstractSpinBox) -> None:
