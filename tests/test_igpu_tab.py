@@ -279,3 +279,31 @@ def test_unticking_brings_values_back_inside_minus_15():
 def test_caution_text_names_no_single_machine():
     assert "this PC" not in it.CAUTION_TEXT
     assert "this machine" not in it._IGPU_WARNING
+
+
+class TestInstallGpuTool:
+    def test_button_shows_only_without_a_tool(self, monkeypatch):
+        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {})
+        tab, _, _ = _tab()
+        tab._refresh_install_btn()
+        assert not tab.install_btn.isHidden()
+        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {"vkmark": object()})
+        tab._refresh_install_btn()
+        assert tab.install_btn.isHidden()
+
+    def test_install_asks_then_runs_apt_for_vkmark(self, monkeypatch):
+        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {})
+        monkeypatch.setattr(it.shutil, "which", lambda n: "/usr/bin/apt-get" if n == "apt-get" else None)
+        calls = []
+        tab, _, _ = _tab()
+        tab._install_run = lambda argv: (calls.append(argv), (True, ""))[1]
+        tab._install_gpu_tool(wait=True)
+        assert calls and calls[0][-1] == "vkmark" and "install" in calls[0]
+
+    def test_install_declined_runs_nothing(self, monkeypatch):
+        monkeypatch.setattr(it.gl, "find_tools", lambda **_: {})
+        calls = []
+        tab, _, _ = _tab(answers=False)
+        tab._install_run = lambda argv: (calls.append(argv), (True, ""))[1]
+        tab._install_gpu_tool(wait=True)
+        assert calls == []

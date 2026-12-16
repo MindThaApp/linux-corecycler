@@ -9,6 +9,10 @@ status shown is read from it once a second.
 from __future__ import annotations
 
 import logging
+import os
+import shutil
+import subprocess
+import threading
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, QTimer, Signal
@@ -172,7 +176,7 @@ class IgpuTab(QWidget):
             ("Soak per value", self.soak_spin),
             ("Confirm", self.confirm_spin),
             ("Temperature limit", self.temp_spin),
-            ("Load", self.load_combo),
+            ("Load", self._load_row()),
             ("llama-bench model", self.model_edit),
         ):
             form.addRow(label, w)
@@ -581,6 +585,63 @@ class IgpuTab(QWidget):
     def _append(self, line: str) -> None:
         self.log_view.appendPlainText(line)
 
+    # --- GPU load tool install ---------------------------------------------------
+
+    install_done = Signal(bool, str)
+
+    def _load_row(self) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.load_combo, 1)
+        self.install_btn = QPushButton("Install vkmark")
+        self.install_btn.setToolTip(
+            "No GPU load tool is installed. Installs vkmark from your distribution's packages (asks first)."
+        )
+        self.install_btn.clicked.connect(lambda: self._install_gpu_tool())
+        lay.addWidget(self.install_btn)
+        self._install_run = _run_install
+        self.install_done.connect(self._on_install_done)
+        self._refresh_install_btn()
+        return w
+
+    def _refresh_install_btn(self) -> None:
+        tools = gl.find_tools()
+        self.install_btn.setVisible(not any(k in tools for k in (gl.VKMARK, gl.GLMARK2)))
+
+    def _install_gpu_tool(self, wait: bool = False) -> None:
+        apt = shutil.which("apt-get")
+        if not apt:
+            QMessageBox.information(
+                self, "Install vkmark", "Install vkmark (or glmark2) with your distribution's package manager."
+            )
+            return
+        argv = [apt, "install", "-y", "vkmark"]
+        if os.geteuid() != 0:
+            argv = ["pkexec", *argv]
+        if not self._ask("Install vkmark", "Download and install vkmark from your distribution's packages?"):
+            return
+        self.install_btn.setEnabled(False)
+        self.install_btn.setText("Installing…")
+
+        def work() -> None:
+            ok, msg = self._install_run(argv)
+            self.install_done.emit(ok, msg)
+
+        if wait:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
+    def _on_install_done(self, ok: bool, msg: str) -> None:
+        self.install_btn.setEnabled(True)
+        self.install_btn.setText("Install vkmark")
+        self._refresh_install_btn()
+        if ok:
+            self._append("vkmark installed.")
+        else:
+            QMessageBox.warning(self, "Install vkmark", f"Install failed:\n\n{msg}")
+
     def _ask_box(self, title: str, text: str) -> bool:
         reply = QMessageBox.question(
             self,
@@ -590,6 +651,16 @@ class IgpuTab(QWidget):
             QMessageBox.StandardButton.No,
         )
         return reply == QMessageBox.StandardButton.Yes
+
+
+def _run_install(argv: list[str]) -> tuple[bool, str]:
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=600, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    tail = "\n".join((proc.stderr or proc.stdout or "").strip().splitlines()[-6:])
+    return proc.returncode == 0, tail
 
 
 def _service_wanted() -> bool:
