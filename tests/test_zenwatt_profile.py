@@ -418,6 +418,21 @@ def test_tab_use_at_boot_sets_every_part(tab, tmp_path):
     assert tab._boot_profile.status() == BootProfileStatus("daily", str(toml), 3550, 2600)
 
 
+@pytest.mark.parametrize("extras", [None, Extras(None, None, None, igpu_set=False)])
+def test_tab_use_at_boot_says_the_igpu_startup_cap_stays(tab, tmp_path, extras):
+    from PySide6.QtWidgets import QMessageBox
+
+    toml = _profile(tmp_path / "profiles", "plain")
+    if extras is not None:
+        zenwatt_profile.sidecar_path(toml).write_text('{"schema": 1, "cpu_clock_limit_mhz": null}')
+    _select(tab, toml)
+    with patch(YES, return_value=QMessageBox.StandardButton.No) as ask:
+        tab._use_at_boot()
+    text = ask.call_args.args[2]
+    assert "iGPU startup cap" in text and "off" not in text.split("Writes")[0]
+    assert "igpu-clock.conf" not in text
+
+
 def test_tab_apply_sets_the_clock_limit_and_igpu(tab, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 

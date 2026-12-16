@@ -995,14 +995,15 @@ class ZenSmuTab(QWidget):
         if extras is None:
             text += (
                 "Warning: this profile has no ZenWatt settings file, so it sets no CPU clock limit and "
-                "turns the iGPU startup cap off.\n\n"
+                "leaves the iGPU startup cap as it is.\n\n"
             )
         else:
             text += f"From its ZenWatt settings: {_extras_text(extras)}, kept at boot and after sleep.\n\n"
         if self._boot_prof.name and self._boot_prof.name != path.stem:
             text += f"Replaces the boot profile {self._boot_prof.name}.\n\n"
+        igpu_conf = " /etc/corecycler/igpu-clock.conf," if extras is not None and extras.igpu_set else ""
         text += (
-            "Writes /etc/zensmu/active.toml, /etc/corecycler/boot-profile.conf, /etc/corecycler/igpu-clock.conf "
+            f"Writes /etc/zensmu/active.toml, /etc/corecycler/boot-profile.conf,{igpu_conf} "
             "and ZenWatt systemd services.\n\n" + _BOOT_NOTE + "\n\nPlanned operations:\n" + plan
         )
         new_fmax = profile_fmax(path)
