@@ -55,8 +55,8 @@ from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode,
 from corecycler.power.igpu_clock import IgpuClock
 from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ
 from corecycler.power.zensmu import APU_MODES, ZenSmu
+from corecycler.profiles import builtin, store
 from corecycler.profiles import results as res
-from corecycler.profiles import store
 from corecycler.profiles import workload as wl
 from corecycler.profiles.autoswitch import POLL_SECONDS, AutoSwitcher
 
@@ -240,6 +240,9 @@ class ProfilesPanel(QGroupBox):
         self._async = async_io
         self._results: list[res.TuningResult] = []
         self._entries: list[store.Entry] = []
+        self._fused: dict | None = None  # the chip's factory values, once read
+        self._builtin = builtin.entry(builtin.stock_profile(None), self._dir)
+        self._tips: dict[str, str] = {}  # button tooltips, restored when Stock is not selected
         self._card_max: int | None = None
         self._editing: Path | None = None
         self._file_co: tuple = (None, None, None)
@@ -367,7 +370,11 @@ class ProfilesPanel(QGroupBox):
             'as it is. The grey "now" labels show what the chip runs right now.'
         )
         ev = QVBoxLayout(self._editor_box)
-        self._build_editor(ev)
+        self._fields = QWidget()  # everything the user can edit; disabled for the built-in Stock
+        fl = QVBoxLayout(self._fields)
+        fl.setContentsMargins(0, 0, 0, 0)
+        self._build_editor(fl)
+        ev.addWidget(self._fields)
         row = QHBoxLayout()
         self._save_btn = _btn(
             "Save",
@@ -673,6 +680,11 @@ class ProfilesPanel(QGroupBox):
         """Stock and Max hints from the chip's factory values and the iGPU range."""
         for row in self._stock_rows.values():
             row.refresh(fused=fused)
+        if fused is not None and fused != self._fused:
+            self._fused = fused
+            self._builtin = builtin.entry(builtin.stock_profile(fused), self._dir)
+            if self._is_stock():
+                self._load_editor()
         if igpu_max is not None:
             self._igpu_stock.refresh(max_v=igpu_max)
 
@@ -756,6 +768,15 @@ class ProfilesPanel(QGroupBox):
         boot = self._boot_source()
         self._list.blockSignals(True)
         self._list.clear()
+        stock = self._builtin
+        at_boot = " (at boot)" if zenwatt_profile.same_file(boot, stock.path) else ""
+        it = QListWidgetItem(f"[Proven] {builtin.label(e.name for e in self._entries)}{at_boot}")
+        it.setToolTip("Factory settings, built in and read-only. Stock settings need no proof.")
+        it.setForeground(Qt.GlobalColor.darkGreen)
+        it.setData(Qt.ItemDataRole.UserRole, builtin.STOCK_ID)
+        self._list.addItem(it)
+        if keep == builtin.STOCK_ID:
+            self._list.setCurrentItem(it)
         for e in self._entries:
             at_boot = " (at boot)" if zenwatt_profile.same_file(boot, e.path) else ""
             if e.profile is None:
@@ -773,7 +794,7 @@ class ProfilesPanel(QGroupBox):
                 self._list.setCurrentItem(it)
         self._list.blockSignals(False)
         if self._list.currentItem() is None and self._list.count():
-            self._list.setCurrentRow(0)
+            self._list.setCurrentRow(1 if self._list.count() > 1 else 0)  # the first user profile, if any
         self._load_editor()
 
     def _current_name(self) -> str | None:
@@ -782,6 +803,8 @@ class ProfilesPanel(QGroupBox):
 
     def _entry(self, name: str | None = None) -> store.Entry | None:
         name = name if name is not None else self._current_name()
+        if name == builtin.STOCK_ID:
+            return self._builtin
         return next((e for e in self._entries if e.name == name), None)
 
     def selected_path(self) -> Path | None:
@@ -790,6 +813,12 @@ class ProfilesPanel(QGroupBox):
         if e is None:
             self._say("No profile selected")
             return None
+        if e.name == builtin.STOCK_ID:  # Use at boot and Export need files; made beside the folder
+            try:
+                return builtin.materialize(e.profile, self._dir, self._results, self._target())
+            except (OSError, ValueError) as err:
+                self._say(f"Stock could not be prepared: {err}")
+                return None
         return e.path
 
     def select_path(self, path: str | Path | None) -> None:
@@ -834,6 +863,19 @@ class ProfilesPanel(QGroupBox):
         finally:
             self._loading = False
         self._dirty.clear()
+        self._sync_read_only()
+
+    def _is_stock(self) -> bool:
+        return self._current_name() == builtin.STOCK_ID
+
+    def _sync_read_only(self) -> None:
+        """The built-in Stock cannot be edited, saved, renamed or deleted."""
+        stock = self._is_stock()
+        self._fields.setEnabled(not stock)
+        for key, btn in (("save", self._save_btn), ("rename", self._rename_btn), ("delete", self._delete_btn)):
+            self._tips.setdefault(key, btn.toolTip())
+            btn.setEnabled(not stock)
+            btn.setToolTip(builtin.READ_ONLY_TIP if stock else self._tips[key])
 
     def _fill_editor(self) -> None:
         e = self._entry()
@@ -848,10 +890,13 @@ class ProfilesPanel(QGroupBox):
             self._say(f"{e.name} cannot be read: {e.error}")
             return
         p = e.profile
-        self._editing = e.path
+        stock = e.name == builtin.STOCK_ID
+        self._editing = None if stock else e.path
         self._show_core_limits(p.core_max_mhz, p.fmax_mhz)
         if p.core_max_error:
             self._say(p.core_max_error)
+        if stock and (note := builtin.unknown_note(p)):
+            self._say(note)
         self._name.setText(p.name)
         for combo, rid in ((self._cpu, p.cpu_result), (self._gpu, p.gpu_result)):
             i = combo.findData(rid)
@@ -959,6 +1004,9 @@ class ProfilesPanel(QGroupBox):
         return store.target_from(self._dir, codename if isinstance(codename, str) else "")
 
     def _save(self) -> None:
+        if self._is_stock():
+            self._say(builtin.READ_ONLY_TIP)
+            return
         prof = self._from_editor()
         if self._editing is not None and _has_comments(self._editing):
             ask = QMessageBox.question(
@@ -1005,6 +1053,9 @@ class ProfilesPanel(QGroupBox):
     # --- profile files -----------------------------------------------------------
 
     def _duplicate(self) -> None:
+        if self._is_stock():
+            self._duplicate_stock()
+            return
         path = self.selected_path()
         if path is None:
             return
@@ -1013,7 +1064,22 @@ class ProfilesPanel(QGroupBox):
         if ok and new is not None:
             self.reload(new.stem)
 
+    def _duplicate_stock(self) -> None:
+        """A normal profile with Stock's values, under "Stock copy", "Stock copy (2)" ... (never overwrites)."""
+        prof = copy.deepcopy(self._builtin.profile)
+        prof.name = f"{builtin.STOCK_NAME} copy"
+        try:
+            path = store.create(self._dir, prof, self._results, self._target())
+        except (OSError, ValueError) as e:
+            self._say(f"Could not duplicate: {e}")
+            return
+        self._say(f"Duplicated as {path.name}")
+        self.reload(path.stem)
+
     def _rename(self) -> None:
+        if self._is_stock():
+            self._say(builtin.READ_ONLY_TIP)
+            return
         path = self.selected_path()
         if path is None:
             return
@@ -1029,6 +1095,9 @@ class ProfilesPanel(QGroupBox):
             self.reload(new.stem)
 
     def _delete(self) -> None:
+        if self._is_stock():
+            self._say(builtin.READ_ONLY_TIP)
+            return
         path = self.selected_path()
         if path is None:
             return
@@ -1086,6 +1155,9 @@ class ProfilesPanel(QGroupBox):
 
     def _try_now(self) -> None:
         """Apply the editor values as they are, saved or not; nothing is written to the profile file."""
+        if self._is_stock():  # the editor is read-only: these are Stock's own values
+            self._apply_profile(copy.deepcopy(self._builtin.profile), "try these values")
+            return
         prof = self._from_editor()
         prof.name = prof.name or "These values"
         self._apply_profile(prof, "try these values")
@@ -1201,8 +1273,10 @@ class ProfilesPanel(QGroupBox):
 
     # --- auto-switch -------------------------------------------------------------
 
-    def _names(self) -> list[str]:
-        return [e.name for e in self._entries if e.profile is not None]
+    def _choices(self) -> list[tuple[str, str]]:
+        """(stored value, shown text) for each readable profile; Stock is stored as its internal id."""
+        user = [(e.name, e.name) for e in self._entries if e.profile is not None]
+        return [(builtin.STOCK_ID, builtin.label(n for n, _ in user)), *user]
 
     def _fill_auto(self) -> None:
         auto = store.load_autoswitch(self._dir)
@@ -1230,8 +1304,8 @@ class ProfilesPanel(QGroupBox):
     def _fill_names(self, combo: QComboBox, current: str | None) -> None:
         """Profile names as choices; a name that is missing or unreadable is
         shown as "name (missing)" and kept as it is."""
-        for name in self._names():
-            combo.addItem(name, name)
+        for name, text in self._choices():
+            combo.addItem(text, name)
         if current is None:
             combo.setCurrentIndex(0)
             return
@@ -1304,6 +1378,8 @@ class ProfilesPanel(QGroupBox):
         auto = store.load_autoswitch(self._dir)
 
         def find(name: str) -> wl.WorkloadProfile | None:
+            if name == builtin.STOCK_ID:
+                return copy.deepcopy(self._builtin.profile)
             e = store.find(name, self._dir)
             return e.profile if e else None
 
