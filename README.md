@@ -136,5 +136,11 @@ This module declares options under `services.corecycler`; see the
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
+## Credits
+
+The Hardware tab's sensor engine, dashboard, history, alerts and floating widget come from
+[CoreX](https://github.com/Edewin/corex) by Edewin (version 2.3.1, MIT License), vendored under
+`src/corecycler/vendor/corex/` with its licence file. See *About the sensor engine* in the tab's menu.
+
 <!-- BEGIN generated:footer -->
 <!-- END generated:footer -->

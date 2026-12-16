@@ -36,6 +36,7 @@ from corecycler.engine.topology import CPUTopology, detect_topology
 from corecycler.gui.clock_raise_dialog import ClockGuard
 from corecycler.gui.config_tab import ConfigTab
 from corecycler.gui.history_tab import HistoryTab
+from corecycler.gui.hw_monitor_tab import HardwareMonitorTab
 from corecycler.gui.igpu_tab import IgpuTab
 from corecycler.gui.memory_tab import MemoryTab
 from corecycler.gui.monitor_tab import MonitorTab
@@ -223,6 +224,9 @@ class MainWindow(QMainWindow):
 
         self._monitor_tab = MonitorTab(topology=self._topology)
         self._tabs.addTab(self._monitor_tab, "Monitor")
+
+        self._hw_monitor_tab = HardwareMonitorTab(topology=self._topology)
+        self._tabs.addTab(self._hw_monitor_tab, "Hardware")
 
         self._smu_tab = SMUTab(self._topology)
         self._tabs.addTab(self._smu_tab, "Curve Optimizer")
@@ -1052,6 +1056,7 @@ class MainWindow(QMainWindow):
         save_settings(current)
 
         self._monitor_tab.stop_monitoring()
+        self._hw_monitor_tab.shutdown()
         if self._msr:
             self._msr.close()
         if self._history_db:
