@@ -431,7 +431,7 @@ class WidgetEditor(QDialog):
         self.image_opacity, self.image_label = self._slider("image_opacity")
         form.addRow("Image opacity", self._with_label(self.image_opacity, self.image_label))
 
-        self.show_title = QCheckBox("Show the CoreCycler title")
+        self.show_title = QCheckBox("Show the ZenWatt title")
         self.show_title.toggled.connect(lambda on: self._set("title", on))
         self.snap = QCheckBox(f"Snap to a {GRID} px grid")
         self.snap.toggled.connect(lambda on: self._set("snap", on))

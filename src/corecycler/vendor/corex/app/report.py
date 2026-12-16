@@ -36,7 +36,7 @@ def _uptime() -> str:
 
 def build(snap: Snapshot) -> str:
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(snap.timestamp or time.time()))
-    lines = [f"CoreCycler monitor report (CoreX {__version__} engine) · {stamp}",
+    lines = [f"ZenWatt monitor report (CoreX {__version__} engine) · {stamp}",
              f"System: {_os_name()} · Linux {os.uname().release}"]
     up = _uptime()
     if up:

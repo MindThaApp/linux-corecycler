@@ -72,7 +72,7 @@ def notify(title: str, body: str, tray=None) -> bool:
             else:
                 iface = QDBusInterface("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                                        "org.freedesktop.Notifications", bus)
-                args = ("Notify", "CoreCycler", 0, "dialog-warning", title, body, [], {}, 8000)
+                args = ("Notify", "ZenWatt", 0, "dialog-warning", title, body, [], {}, 8000)
             if iface.isValid():
                 reply = iface.call(*args)
                 if not reply.errorName():
