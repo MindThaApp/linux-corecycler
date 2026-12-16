@@ -1,4 +1,4 @@
-"""The ZenWatt profile used at boot and after sleep (root only).
+"""The ZenWatt profile used at boot and after sleep.
 
 "Use at boot" sets three things from one profile
 (corecycler.power.zenwatt_profile.set_boot):
@@ -12,7 +12,8 @@
     copy of its ZenWatt settings (so the boot never reads a home-folder file);
   - ``corecycler-cpu-clock.service`` and ``corecycler-cpu-clock-resume.service``:
     run ``python -m corecycler.power.boot_profile apply`` as the app's user
-    record, which holds CPU_CLOCK_MAX_MHZ through FreqCapper: the same record,
+    (``User=``, group zenwatt from the hardware access setup; never as root),
+    which holds the record, which holds CPU_CLOCK_MAX_MHZ through FreqCapper: the same record,
     lock and guards as the app (unreadable or unwritable cpufreq is refused,
     the limit is never below a CPU's minimum, and a limit the driver does not
     honour is lifted again, leaving the CPUs uncapped).
@@ -56,11 +57,15 @@ def _word(text: str) -> str:
 
 
 def _unit(desc: str, after: str, arg: str, wanted: str, python: str, pythonpath: str, owner: str) -> str:
-    env = {"CORECYCLER_USER": owner, "PYTHONPATH": pythonpath, "PYTHONUNBUFFERED": "1"}
+    # Runs as the app's user in group zenwatt (cpufreq write access from the
+    # hardware access setup), never as root: the app's Python and source are
+    # user-writable.
+    env = {"PYTHONPATH": pythonpath, "PYTHONUNBUFFERED": "1"}
     env_lines = "".join(f'Environment="{k}={_word(v)}"\n' for k, v in env.items())
     return (
-        f"{MARKER}\n[Unit]\nDescription={desc}\nAfter={after}\nBefore=corecycler-tuner.service\n\n"
-        f"[Service]\nType=oneshot\n{env_lines}"
+        f"{MARKER}\n[Unit]\nDescription={desc}\nAfter={after} zenwatt-perms.service\n"
+        "Wants=zenwatt-perms.service\nBefore=corecycler-tuner.service\n\n"
+        f"[Service]\nType=oneshot\nUser={owner}\nSupplementaryGroups=zenwatt\n{env_lines}"
         f'ExecStart="{_word(python)}" -m corecycler.power.boot_profile {arg}\n\n'
         f"[Install]\nWantedBy={wanted}\n"
     )

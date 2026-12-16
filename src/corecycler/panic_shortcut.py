@@ -5,6 +5,11 @@ Writes ``/etc/sudoers.d/corecycler-panic`` letting ONE user run exactly
 nothing else. The file carries the CoreCycler marker; a file without it is
 never overwritten or removed. ``visudo -cf`` checks the new file before it is
 moved into place, so a broken rule can never lock sudo.
+
+Legacy, for the root launcher only. The rule runs the app's own (user-writable)
+Python as root without a password. With the hardware access setup the panic
+command works as the desktop user, so a shortcut can run it without sudo;
+the install is refused when the app does not run as root.
 """
 
 from __future__ import annotations
@@ -100,6 +105,11 @@ class PanicSudoers:
         return self._ours(self.path)
 
     def install(self, user: str, python: str | None = None) -> tuple[bool, str]:
+        if self._root == Path("/") and os.geteuid() != 0:
+            return False, (
+                "Not needed without sudo: with hardware access set up, a shortcut can run "
+                "'corecycler panic' as you. (This legacy sudo rule needs ZenWatt running as root.)"
+            )
         python = os.path.abspath(python or sys.executable)
         try:
             text = sudoers_text(user, python)

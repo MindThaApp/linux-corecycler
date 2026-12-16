@@ -54,7 +54,8 @@ class SystemdManaged:
     def _helper(self, *args: str) -> tuple[bool, str]:
         from corecycler.access.setup import PKEXEC_TIMEOUT_S, run_helper
 
-        code, out, err = run_helper(list(args), self._run, timeout=PKEXEC_TIMEOUT_S)
+        *cmd, stdin = args if args and args[0] == "system-write" else (*args, None)
+        code, out, err = run_helper(list(cmd), self._run, timeout=PKEXEC_TIMEOUT_S, role="admin", stdin=stdin)
         return code == 0, (err or out).strip() or ("" if code == 0 else f"exit {code}")
 
     def _systemctl(self, *args: str) -> tuple[bool, str]:
@@ -80,6 +81,12 @@ class SystemdManaged:
         if self._via_helper():
             self._write_via_helper(path, text, mode)
             return
+        if self._root == Path("/") and path.suffix in (".service", ".timer"):
+            from corecycler.access.zenwatt_helper import unit_problem
+
+            problem = unit_problem(text)
+            if problem:
+                raise OSError(f"{path} refused: {problem}")
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.tmp")
         try:
@@ -91,14 +98,8 @@ class SystemdManaged:
             tmp.unlink(missing_ok=True)
 
     def _write_via_helper(self, path: Path, text: str, mode: int) -> None:
-        import tempfile
-
         rel = str(path.relative_to(self._root))
-        with tempfile.TemporaryDirectory(prefix="corecycler-unit-") as tmp:
-            src = Path(tmp) / "content"
-            with open(src, "x") as f:
-                f.write(text)
-            ok, err = self._helper("system-write", rel, f"{mode:o}", str(src))
+        ok, err = self._helper("system-write", rel, f"{mode:o}", text)
         if not ok:
             raise OSError(f"could not install /{rel}: {err}")
 

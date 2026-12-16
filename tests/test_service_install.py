@@ -57,7 +57,7 @@ class TestUnitText:
         assert "RestartPreventExitStatus=3 4 5 6 7 130" in text
         assert "SuccessExitStatus=3 4" in text
         assert "WantedBy=multi-user.target" in text
-        assert 'Environment="CORECYCLER_USER=alice"' in text
+        assert "User=alice\nSupplementaryGroups=zenwatt\n" in text and "CORECYCLER_USER" not in text
         assert 'Environment="PYTHONPATH=/home/alice/code/corecycler/src"' in text
         assert 'Environment="CORECYCLER_Y_CRUNCHER_BIN=/home/alice/apps/y-cruncher/y-cruncher"' in text
         assert (

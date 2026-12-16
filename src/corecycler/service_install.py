@@ -56,8 +56,9 @@ def unit_text(spec: ServiceSpec) -> str:
             raise ValueError(f"not an absolute path: {path!r}")
     if not 0 <= spec.co_reapply_minutes <= 1440:
         raise ValueError("re-apply minutes must be 0-1440")
+    if spec.owner == "root":
+        raise ValueError("the tuner service runs as the app's user, not root")
     env = {
-        "CORECYCLER_USER": spec.owner,
         "PYTHONPATH": spec.pythonpath,
         "PYTHONUNBUFFERED": "1",
         "QT_QPA_PLATFORM": "offscreen",
@@ -71,12 +72,17 @@ def unit_text(spec: ServiceSpec) -> str:
         f"{MARKER}\n"
         "[Unit]\n"
         "Description=ZenWatt Auto-Tuner (continue tuning after a crash)\n"
-        "After=systemd-modules-load.service\n"
+        "After=systemd-modules-load.service zenwatt-perms.service\n"
+        "Wants=zenwatt-perms.service\n"
         "StartLimitIntervalSec=900\n"
         "StartLimitBurst=4\n"
         "\n"
         "[Service]\n"
         "Type=simple\n"
+        # The app's user in group zenwatt: the same hardware access as the GUI
+        # (group files and the allowlisted helper), never root.
+        f"User={spec.owner}\n"
+        "SupplementaryGroups=zenwatt\n"
         f"{env_lines}"
         f'ExecStart="{_value(spec.python)}" -m corecycler.main {" ".join(args)}\n'
         "Restart=on-failure\n"
