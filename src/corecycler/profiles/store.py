@@ -298,7 +298,7 @@ def to_files(
             floor = fmax_floor.floor_mhz()
             if floor is None:
                 pbo["fmax_mhz"] = prof.fmax_mhz
-                side["cpu_clock_limit_mhz"] = prof.fmax_mhz
+                side["cpu_clock_limit_mhz"] = round(prof.fmax_mhz)  # the boot path takes whole MHz
             else:
                 pbo["fmax_mhz"], side["cpu_clock_limit_mhz"] = fmax_floor.split(round(prof.fmax_mhz), floor)
     for key, table in (("apu", apu), ("pbo", pbo)):

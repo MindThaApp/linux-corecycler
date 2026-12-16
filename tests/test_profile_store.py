@@ -599,3 +599,11 @@ def test_create_writes_the_toml_first_and_cleans_up_only_its_own_file(tmp_path, 
         store.create(tmp_path, wl.WorkloadProfile("a"), RESULTS, TARGET)
     assert made == ["a.toml", "a.zenwatt.json"]
     assert not (tmp_path / "a.toml").exists() and stray.read_text() == "someone else's"
+
+
+def test_a_decimal_fmax_with_an_unknown_floor_still_stores_a_clock_limit(tmp_path, monkeypatch):
+    from corecycler.power import fmax_floor
+
+    monkeypatch.setattr(fmax_floor, "floor_mhz", lambda path=None: None)
+    path = store.create(tmp_path, wl.WorkloadProfile("d", fmax_mhz=3400.4), RESULTS, TARGET)
+    assert zenwatt_profile.load_sidecar(path)[0].cpu_clock_limit_mhz == 3400
