@@ -802,7 +802,16 @@ class TestSetupFlow:
 
     def test_restart_uses_sg(self, monkeypatch):
         monkeypatch.delenv("APPIMAGE", raising=False)
+        monkeypatch.setattr(setup.shutil, "which", lambda name: "/usr/bin/sg")
         assert setup.restart_argv()[:3] == ["sg", "zenwatt", "-c"]
+
+    def test_restart_without_sg_relaunches_plainly(self, monkeypatch):
+        monkeypatch.delenv("APPIMAGE", raising=False)
+        monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+        assert setup.restart_argv() == list(setup.sys.orig_argv)
+
+    def test_launcher_skips_sg_when_missing(self):
+        assert "command -v sg >/dev/null" in setup.LAUNCHER_TEMPLATE
 
 
 # --- routing of privileged commands ------------------------------------------------------------
@@ -979,12 +988,22 @@ class TestDialog:
         current = ad.AccessSetupDialog(_state(**READY), background=False)
         assert not current.setup_btn.isVisibleTo(current)
 
-    def test_restart_variant(self, app):
+    def test_restart_variant(self, app, monkeypatch):
+        monkeypatch.setattr(ad.access_setup, "can_switch_group", lambda: True)
         restarted = []
         st = _state(helper_installed=True, helper_current=True, user_listed=True, group_exists=True)
         rs = ad.AccessSetupDialog(st, background=False, restart=lambda: restarted.append(1))
         rs.setup_btn.click()
         assert restarted == [1]
+
+    def test_relogin_variant_without_sg(self, app, monkeypatch):
+        monkeypatch.setattr(ad.access_setup, "can_switch_group", lambda: False)
+        restarted = []
+        st = _state(helper_installed=True, helper_current=True, user_listed=True, group_exists=True)
+        rs = ad.AccessSetupDialog(st, background=False, restart=lambda: restarted.append(1))
+        assert rs._intro.text() == ad.RELOGIN_INTRO and rs.setup_btn.text() == "OK"
+        rs.setup_btn.click()
+        assert restarted == []
 
     def test_remove_setup(self, app, monkeypatch):
         dlg = ad.AccessSetupDialog(_state(**READY), background=False, run_uninstall=lambda: (True, "removed"))

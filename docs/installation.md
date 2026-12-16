@@ -251,7 +251,7 @@ A launcher without sudo (`corecycler access launcher APP_DIR PYTHON` prints one)
 #!/bin/bash
 APP="$HOME/code/linux-corecycler/builds/stable"
 PY="$HOME/code/linux-corecycler/.venv/bin/python"
-if [ -z "${ZENWATT_SG:-}" ] && ! id -nG | tr ' ' '\n' | grep -qx zenwatt \
+if [ -z "${ZENWATT_SG:-}" ] && command -v sg >/dev/null && ! id -nG | tr ' ' '\n' | grep -qx zenwatt \
    && getent group zenwatt | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
   export ZENWATT_SG=1
   exec sg zenwatt -c "$(printf '%q ' "$0" "$@")"

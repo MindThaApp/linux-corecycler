@@ -61,6 +61,10 @@ RESTART_INTRO = (
     "Hardware access is set up, but this login session started before you joined the group "
     "\u201czenwatt\u201d. Restart ZenWatt to use it now (or log out and back in)."
 )
+RELOGIN_INTRO = (
+    "Hardware access is set up, but this login session started before you joined the group "
+    "\u201czenwatt\u201d. Log out and back in (or restart the PC) to use it."
+)
 DONE_INTRO = "Hardware access is set up. ZenWatt can change hardware settings without a password."
 RELOGIN_NOTE = "Group membership takes effect at your next login. ZenWatt can restart itself now to use it right away."
 
@@ -201,7 +205,7 @@ class AccessSetupDialog(QDialog):
         if s.ready:
             return DONE_INTRO
         if s.needs_restart:
-            return RESTART_INTRO
+            return RESTART_INTRO if access_setup.can_switch_group() else RELOGIN_INTRO
         return INTRO.format(user=access.current_user() or "you")
 
     def _primary_label(self) -> str:
@@ -209,7 +213,7 @@ class AccessSetupDialog(QDialog):
         if s.ready and s.update_available:
             return "Install update"
         if s.needs_restart:
-            return "Restart ZenWatt"
+            return "Restart ZenWatt" if access_setup.can_switch_group() else "OK"
         return "Set up"
 
     def _toggle_details(self) -> None:
@@ -219,7 +223,10 @@ class AccessSetupDialog(QDialog):
 
     def _primary(self) -> None:
         if self._state.needs_restart:
-            self._restart()
+            if access_setup.can_switch_group():
+                self._restart()
+            else:
+                self.accept()
             return
         self._status.setText("Waiting for the administrator password…")
         self._run(self._run_setup, self._setup_done)

@@ -198,10 +198,17 @@ def repair_perms(run: Run | None = None) -> bool:
     return code == 0
 
 
+def can_switch_group() -> bool:
+    """True when ``sg`` exists, so a restart can pick up the new group without a new login."""
+    return shutil.which("sg") is not None
+
+
 def restart_argv() -> list[str]:
-    """Relaunch this app with group zenwatt active, without a new login (sg)."""
+    """Relaunch this app with group zenwatt active (sg); a plain relaunch when sg is missing."""
     appimage = os.environ.get("APPIMAGE")
     cmd = [appimage, *sys.argv[1:]] if appimage else list(sys.orig_argv)
+    if not can_switch_group():
+        return cmd
     return ["sg", access.GROUP, "-c", shlex.join(cmd)]
 
 
@@ -212,8 +219,9 @@ LAUNCHER_TEMPLATE = """\
 # without it the app opens read-only. No password is asked at startup.
 APP={app}
 PY={python}
-# The setup added you to group zenwatt but this login predates it: use sg once.
-if [ -z "${{ZENWATT_SG:-}}" ] && ! id -nG | tr ' ' '\\n' | grep -qx zenwatt \\
+# The setup added you to group zenwatt but this login predates it: use sg once
+# (some distros ship no sg; then the group applies from the next login).
+if [ -z "${{ZENWATT_SG:-}}" ] && command -v sg >/dev/null && ! id -nG | tr ' ' '\\n' | grep -qx zenwatt \\
    && getent group zenwatt | cut -d: -f4 | tr ',' '\\n' | grep -qx "$(id -un)"; then
   export ZENWATT_SG=1
   exec sg zenwatt -c "$(printf '%q ' "$0" "$@")"
