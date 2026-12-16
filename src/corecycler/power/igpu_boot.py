@@ -229,3 +229,30 @@ class IgpuBoot(SystemdManaged):
         if problems:
             return False, "Startup apply removed, but systemctl reported: " + "; ".join(p for p in problems if p)
         return True, "iGPU clock startup apply turned off"
+
+
+def enforced_text(boot: BootStatus | None, live_mhz: int | None = None) -> tuple[str, bool]:
+    """(line for the UI, True when the live cap differs and will be put back).
+
+    The startup cap is enforced by systemd, not by the app: at boot, after
+    sleep and, with a check interval, by the check timer whenever the live
+    cap differs from MAX_MHZ in the config.
+    """
+    if boot is None or not boot.enabled or boot.mhz is None:
+        return "Off: an iGPU clock set here lasts until reboot.", False
+    when = "at boot and after sleep"
+    if boot.check_minutes:
+        when = f"at boot, after sleep and every {boot.check_minutes} min"
+    if live_mhz is not None and live_mhz != boot.mhz:
+        back = f"within {boot.check_minutes} min" if boot.check_minutes else "at the next boot or sleep"
+        return f"Enforced {when}: {boot.mhz} MHz. The live {live_mhz} MHz will be set back {back}.", True
+    return f"Enforced {when}: {boot.mhz} MHz (any other iGPU max clock is set back).", False
+
+
+def enforced_hint(boot: BootStatus | None, value: int) -> str | None:
+    """Short red hint beside another iGPU clock box whose value the startup
+    cap would undo, else None."""
+    if boot is None or not boot.enabled or boot.mhz is None or not value or value == boot.mhz:
+        return None
+    every = f"every {boot.check_minutes} min" if boot.check_minutes else "at boot"
+    return f"startup cap {boot.mhz} MHz re-applied {every}"

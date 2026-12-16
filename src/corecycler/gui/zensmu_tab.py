@@ -39,7 +39,7 @@ from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
 from corecycler.power import fmax_floor
-from corecycler.power.igpu_boot import BootStatus, IgpuBoot
+from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
 from corecycler.power.zensmu import (
@@ -67,8 +67,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _RESET_NOTE = "Limits reset on reboot unless saved under Persistence."
-_ADVANCED_TITLE = "Advanced: set now (until reboot)"
-_ADVANCED_TIP = "Changes hardware immediately. Workload profiles apply the same settings and override these."
+_ADVANCED_TITLE = "Live on the chip (applies now)"
+_ADVANCED_TIP = (
+    "Changes hardware immediately; resets on reboot unless saved under Persistence (the iGPU startup cap "
+    "is kept). Workload profiles apply the same settings and override these."
+)
 log = logging.getLogger(__name__)
 
 _BOOT_NOTE = (
@@ -550,6 +553,18 @@ class ZenSmuTab(QWidget):
         )
         row.addStretch()
         v.addLayout(row)
+        # The one place the persistent iGPU cap is set: its own titled box.
+        boot_box = QGroupBox("Startup cap (kept across reboots)")
+        boot_box.setToolTip(
+            "Written to /etc/corecycler/igpu-clock.conf and applied by systemd at boot, after sleep and, "
+            "with Keep applied, by the corecycler-igpu-clock-check timer, which puts this value back "
+            "whenever the live iGPU clock differs from it."
+        )
+        self._igpu_boot_box = boot_box
+        bv = QVBoxLayout(boot_box)
+        self._igpu_enforced_lbl = QLabel("")
+        self._igpu_enforced_lbl.setWordWrap(True)
+        bv.addWidget(self._igpu_enforced_lbl)
         brow = QHBoxLayout()
         self._igpu_boot_chk = QCheckBox("Apply at startup")
         self._igpu_boot_chk.setToolTip(
@@ -570,7 +585,8 @@ class ZenSmuTab(QWidget):
         )
         brow.addWidget(self._igpu_keep)
         brow.addStretch()
-        v.addLayout(brow)
+        bv.addLayout(brow)
+        v.addWidget(boot_box)
         self._igpu_clk_ready = False
         self._show_igpu_clock(self._igpu_clock.read())
 
@@ -581,6 +597,7 @@ class ZenSmuTab(QWidget):
             w.setEnabled(ok)
         if st is None:
             self._igpu_clk_lbl.setText("iGPU max clock: not available (no supported iGPU)")
+            self._show_igpu_enforced(None)
             return
         note = ""
         want = self._boot.mhz
@@ -600,10 +617,16 @@ class ZenSmuTab(QWidget):
             self._igpu_clk.setValue(st.od_max)
         now = f"{st.current_mhz} MHz" if st.current_mhz is not None else "unknown"
         mode = "auto" if st.level == "auto" else st.level
-        boot = f" | at startup: {want} MHz" if self._boot.enabled and want is not None else ""
         self._igpu_clk_lbl.setText(
-            f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode}){boot}{note}"
+            f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode}){note}"
         )
+        self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
+
+    def _show_igpu_enforced(self, live_mhz: int | None) -> None:
+        text, conflict = enforced_text(self._boot, live_mhz)
+        self._igpu_enforced_lbl.setText(text)
+        self._igpu_enforced_lbl.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;" if conflict else "")
+        limit_hint.set_igpu_boot(self._boot)
 
     def _show_igpu_boot(self, boot: BootStatus | None) -> None:
         if boot is None:
@@ -668,7 +691,12 @@ class ZenSmuTab(QWidget):
             if mhz == self._boot.mhz and keep == self._boot.check_minutes:
                 self._drift_off = False
             else:
-                ask = f"Also update the startup value to {mhz} MHz (check every {keep} min)?"
+                ask = (
+                    f"The startup cap of {self._boot.mhz} MHz is enforced by systemd and will set "
+                    f"{mhz} MHz back"
+                    + (f" within {self._boot.check_minutes} min" if self._boot.check_minutes else " at the next boot")
+                    + f".\n\nUpdate the startup cap to {mhz} MHz (check every {keep} min)?"
+                )
                 if QMessageBox.question(self, "Update startup value", ask) == QMessageBox.StandardButton.Yes:
                     ok, m = self._igpu_boot.enable(mhz, keep)
                     self._say(m)

@@ -815,3 +815,12 @@ def isolated_clock_caps(tmp_path, monkeypatch):
 
     monkeypatch.setattr(freq_cap, "default_state_path", lambda: tmp_path / "clock-caps" / "freq_caps.json")
     monkeypatch.setattr(freq_cap.FreqCapper.__init__, "__defaults__", (tmp_path / "no-sysfs", None))
+
+
+@pytest.fixture(autouse=True)
+def no_real_igpu_startup_cap(monkeypatch):
+    """The iGPU startup-cap hint reads /etc and systemctl: never in tests."""
+    from corecycler.gui.widgets import limit_hint
+
+    monkeypatch.setattr(limit_hint, "_read_igpu_boot", lambda: None)
+    monkeypatch.setattr(limit_hint, "_IGPU_BOOT", [None])

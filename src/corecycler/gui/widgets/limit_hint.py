@@ -101,3 +101,53 @@ def refresh_all() -> None:
     """Re-check every box, e.g. after a write taught a new ceiling."""
     for row in list(_ROWS):
         row.update_hint()
+
+
+# --- iGPU startup cap -------------------------------------------------------
+
+_IGPU_BOOT: list = [None]  # the startup cap status last read (BootStatus or None)
+
+
+def _read_igpu_boot():
+    from corecycler.power.igpu_boot import IgpuBoot
+
+    return IgpuBoot().status()
+
+
+def set_igpu_boot(boot) -> None:
+    """Remember the startup cap status and re-check every box."""
+    _IGPU_BOOT[0] = boot
+    refresh_all()
+
+
+def load_igpu_boot() -> None:
+    """Read the startup cap status (a file and one systemctl call)."""
+    try:
+        boot = _read_igpu_boot()
+    except Exception:  # a hint only: never let it break a tab
+        return
+    set_igpu_boot(boot)
+
+
+class IgpuCapHintRow(HintRow):
+    """An iGPU clock box: red while the persistent startup cap would set a
+    different value back (the corecycler-igpu-clock-check timer)."""
+
+    TIP = (
+        "The iGPU startup cap is set in ZenSMU > Live on the chip > iGPU clock > Startup cap. systemd applies "
+        "it at boot, after sleep and on its check timer, which sets any other iGPU max clock back to it."
+    )
+
+    def __init__(self, spin: QAbstractSpinBox) -> None:
+        super().__init__(spin, "igpu_startup_cap")
+
+    def text(self) -> str | None:
+        from corecycler.power.igpu_boot import enforced_hint
+
+        if not self.spin.isEnabled():  # "Automatic": no value of its own
+            return None
+        return enforced_hint(_IGPU_BOOT[0], int(self.spin.value()))
+
+
+def with_igpu_hint(spin: QAbstractSpinBox) -> IgpuCapHintRow:
+    return IgpuCapHintRow(spin)

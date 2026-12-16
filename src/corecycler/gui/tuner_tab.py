@@ -1045,7 +1045,7 @@ class TunerTab(QWidget):
         )
 
     def _build_session_limits_group(self) -> QGroupBox:
-        box = QGroupBox("Session clocks and limits")
+        box = QGroupBox("Session clocks and limits (applied when the session starts)")
         box.setToolTip(
             "Applied before the session starts and recorded with it: the tuned values\n"
             "are proven at these settings. A box you have not changed shows the value\n"

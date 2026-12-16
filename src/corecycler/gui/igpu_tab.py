@@ -277,7 +277,7 @@ class IgpuTab(QWidget):
     def _build_session_box(self) -> QGroupBox:
         """Session clock and limits, as in the Auto-Tuner: a box you have not
         changed shows the value in force now, and that value is kept."""
-        box = QGroupBox("Session clock and limits")
+        box = QGroupBox("Session clock and limits (applied when the session starts)")
         box.setToolTip(
             "Set when the session starts and kept for all of it; the iGPU clock from before\n"
             "goes back when a run ends, pauses or stops, and after a crash on the next run."
@@ -297,7 +297,8 @@ class IgpuTab(QWidget):
             "iGPU maximum clock for the whole session, recorded as the clock the result is proven at.\n"
             "Automatic/Leave keeps the clock in force at the start."
         )
-        form.addRow("iGPU max clock", self.session_clock_spin)
+        # Red while the persistent iGPU startup cap would set this clock back mid-session.
+        form.addRow("iGPU max clock", limit_hint.with_igpu_hint(self.session_clock_spin))
         self.clock_steps_edit = QLineEdit("100")
         self.clock_steps_edit.setToolTip(
             "Percentages of the session clock, e.g. 100, 80, 60. Each test's load time is split\n"
@@ -323,6 +324,7 @@ class IgpuTab(QWidget):
 
     def _refresh_session_current(self) -> None:
         """Fill each session box the user has not changed with the value in force now."""
+        limit_hint.load_igpu_boot()
         read = tt._read_current_limits()
         cur, card_max = read if read else (None, None)
         self._filling_session = True  # not a hand edit: keep the profile choice
