@@ -197,7 +197,7 @@ class TestRoles:
         ("role", "cmd"),
         [
             ("hw", "install"),
-            ("hw", "system-write"),
+            ("hw", "system-install"),
             ("hw", "systemctl"),
             ("hw", "zensmu-persist"),
             ("extreme", "smu"),
@@ -479,24 +479,75 @@ class TestTrustedPaths:
         with pytest.raises(h.HelperError):
             h.find_tool("zensmu", tmp_path, owner=ME)
 
-    def test_unit_running_user_code_as_root_is_refused(self, tmp_path):
-        self._tree(tmp_path)
-        root_unit = '[Service]\nExecStart="/home/a/.venv/bin/python" -m x\n'
-        assert "not root-owned" in h.unit_problem(root_unit, tmp_path, owner=ME)
-        env_unit = '[Service]\nEnvironment="PYTHONPATH=/home/a/src"\nExecStart=/usr/bin/zensmu\n'
-        assert h.unit_problem(env_unit, tmp_path, owner=ME)
-        assert h.unit_problem("[Service]\nExecStart=/usr/bin/zensmu x\n", tmp_path, owner=ME) is None
-        user_unit = '[Service]\nUser=alice\nExecStart="/home/a/.venv/bin/python" -m x\n'
-        assert h.unit_problem(user_unit, tmp_path, owner=ME) is None
 
-    def test_installer_units_run_as_the_user(self):
-        from corecycler.power import boot_profile
-        from corecycler.service_install import ServiceSpec, unit_text
+class TestTemplates:
+    TUNER = ["alice", "/home/a/.venv/bin/python", "/home/a/src", "1", "10", "CORECYCLER_MPRIME_BIN=/home/a/mprime"]
 
-        spec = ServiceSpec(python="/home/a/.venv/bin/python", pythonpath="/home/a/src", owner="alice")
-        assert h.unit_root_paths(unit_text(spec)) is None
-        for text in boot_profile.units("/home/a/.venv/bin/python", "/home/a/src", "alice").values():
-            assert h.unit_root_paths(text) is None
+    def test_app_code_units_always_run_as_the_user(self):
+        [(rel, text, mode)] = h.render("tuner", self.TUNER)
+        assert rel == "etc/systemd/system/corecycler-tuner.service" and mode == 0o644
+        assert "User=alice\nSupplementaryGroups=zenwatt\n" in text and text.count("User=") == 1
+        for _rel, text, _mode in h.render("cpu-clock", self.TUNER[:3]):
+            assert "User=alice\nSupplementaryGroups=zenwatt\n" in text
+
+    def test_root_units_run_only_the_fixed_igpu_script(self):
+        files = {rel: text for rel, text, _ in h.render("igpu", ["2400", "5"])}
+        assert files[h.IGPU_SCRIPT] == h.IGPU_APPLY_SCRIPT
+        for rel, text in files.items():
+            if rel.endswith(".service"):
+                assert "User=" not in text and f"ExecStart=/{h.IGPU_SCRIPT}" in text
+        assert len(h.render("igpu", ["2400", "0"])) == 4  # no check timer
+
+    @pytest.mark.parametrize(
+        ("kind", "fields"),
+        [
+            ("tuner", ["root", *TUNER[1:]]),
+            ("tuner", ["alice", "/p\n[Service]\nUser=root", *TUNER[2:]]),
+            ("tuner", ["alice", "python", *TUNER[2:]]),
+            ("tuner", [*TUNER[:5], "LD_PRELOAD=/x/evil.so"]),
+            ("tuner", [*TUNER[:5], "CORECYCLER_X_BIN=relative"]),
+            ("tuner", [*TUNER[:3], "yes", "10"]),
+            ("cpu-clock", ["alice", '/p/"q"', "/home/a/src"]),
+            ("cpu-clock", ["alice", "/p/python", "/home/a/src", "extra"]),
+            ("boot-conf", ["name\nSOURCE=/etc/shadow", "/x", "", ""]),
+            ("boot-conf", ["", "/x", "", ""]),
+            ("igpu", ["99999", "5"]),
+            ("igpu", ["2400\n", "5"]),
+            ("script", ["#!/bin/sh"]),
+        ],
+    )
+    def test_unsafe_fields_and_unknown_kinds_are_refused(self, kind, fields):
+        with pytest.raises(h.HelperError):
+            h.render(kind, fields)
+
+    def test_install_builds_files_for_the_caller_only(self, tmp_path):
+        done = h.system_install("cpu-clock", self.TUNER[:3], tmp_path, caller_name="alice")
+        assert len(done) == 2 and "User=alice" in (tmp_path / h.UNIT_DIR / h.CPU_CLOCK_UNIT).read_text()
+        with pytest.raises(h.HelperError, match="runs as the user who installs it"):
+            h.system_install("tuner", self.TUNER, tmp_path, caller_name="bob")
+        foreign = tmp_path / h.IGPU_CONF
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text("not ours")
+        with pytest.raises(h.HelperError, match="not written"):
+            h.system_install("igpu", ["2400", "5"], tmp_path, caller_name="alice")
+        assert foreign.read_text() == "not ours" and not (tmp_path / h.IGPU_SCRIPT).exists()
+
+    def test_app_and_helper_build_the_same_files(self):
+        from corecycler.power import boot_profile, igpu_boot
+        from corecycler.service_install import ServiceSpec, install_fields, unit_text
+
+        spec = ServiceSpec(
+            python="/home/a/.venv/bin/python",
+            pythonpath="/home/a/src",
+            owner="alice",
+            trust_co_writes=True,
+            co_reapply_minutes=10,
+            tool_pins={"CORECYCLER_MPRIME_BIN": "/home/a/mprime", "LD_PRELOAD": "/x.so"},
+        )
+        assert h.render("tuner", install_fields(spec))[0][1] == unit_text(spec)
+        units = boot_profile.units("/home/a/.venv/bin/python", "/home/a/src", "alice")
+        assert {rel.rsplit("/", 1)[1]: t for rel, t, _ in h.render("cpu-clock", self.TUNER[:3])} == units
+        assert igpu_boot.APPLY_SCRIPT == h.IGPU_APPLY_SCRIPT
 
     def test_tuner_service_never_runs_as_root(self):
         from corecycler.service_install import ServiceSpec, unit_text
@@ -504,36 +555,21 @@ class TestTrustedPaths:
         with pytest.raises(ValueError):
             unit_text(ServiceSpec(python="/usr/bin/python3", pythonpath="/opt/src", owner="root"))
 
-    def test_root_path_refuses_a_root_unit_with_user_code(self, tmp_path):
+    def test_app_sends_fields_never_text(self):
         from corecycler.systemd_files import SystemdManaged
 
-        files = SystemdManaged(Path("/"), run=Runner())
-        bad = '# Managed by CoreCycler\n[Service]\nExecStart="/home/a/.venv/bin/python" -m x\n'
-        with pytest.raises(OSError, match="refused"):
-            files._write_file(Path("/etc/systemd/system/corecycler-x.service"), bad, 0o644)
+        assert not hasattr(SystemdManaged, "_write_via_helper")
+        assert "system-write" not in Path(h.__file__).read_text()
 
 
 class TestSystemFiles:
-    def test_write_and_remove_marked_file(self, tmp_path):
-        h.system_write("etc/corecycler/boot-profile.conf", "644", b"# Managed by CoreCycler\nx=1\n", tmp_path)
-        dest = tmp_path / "etc/corecycler/boot-profile.conf"
-        assert dest.read_text().startswith("# Managed by CoreCycler") and _mode(dest) == 0o644
-        assert h.system_remove("etc/corecycler/boot-profile.conf", tmp_path) and not dest.exists()
-
-    def test_refusals(self, tmp_path):
-        good = b"# Managed by CoreCycler\n"
+    def test_remove_only_marked_files(self, tmp_path):
+        h.system_install("igpu", ["2400", "0"], tmp_path, caller_name="alice")
+        assert h.system_remove(h.IGPU_CONF, tmp_path) and not (tmp_path / h.IGPU_CONF).exists()
         with pytest.raises(h.HelperError):
-            h.system_write("etc/passwd", "644", good, tmp_path)
-        with pytest.raises(h.HelperError, match="marker"):
-            h.system_write("etc/corecycler/x.conf", "644", b"plain\n", tmp_path)
-        unit = b'# Managed by CoreCycler\n[Service]\nExecStart="/home/a/.venv/bin/python" -m x\n'
-        with pytest.raises(h.HelperError, match="refused"):
-            h.system_write("etc/systemd/system/corecycler-x.service", "644", unit, tmp_path)
+            h.system_remove("etc/passwd", tmp_path)
         foreign = tmp_path / "etc/corecycler/y.conf"
-        foreign.parent.mkdir(parents=True, exist_ok=True)
         foreign.write_text("not ours")
-        with pytest.raises(h.HelperError, match="not written"):
-            h.system_write("etc/corecycler/y.conf", "644", good, tmp_path)
         assert not h.system_remove("etc/corecycler/y.conf", tmp_path) and foreign.exists()
 
     def test_profile_apply_reads_stdin_only(self, tmp_path):
@@ -728,12 +764,10 @@ class TestRouting:
         run = Runner({("pkexec",): (0, "", "")}, default=(1, "", ""))
         ok, msg = IgpuBoot(run=run).enable(2400, 5)
         assert ok, msg
-        priv = [(c, i) for c, i in zip(run.calls, run.inputs, strict=True) if c[0] == "pkexec"]
-        assert {c[2] for c, _ in priv} >= {"system-write", "systemctl"}
-        assert all(c[1] == ADMIN for c, _ in priv)
-        staged = [i for c, i in priv if c[2] == "system-write"]
-        assert staged and all("# Managed by CoreCycler" in t for t in staged)
-        assert all(len(c) == 5 for c, _ in priv if c[2] == "system-write")  # REL MODE, content on stdin
+        priv = [c for c in run.calls if c[0] == "pkexec"]
+        assert {c[2] for c in priv} >= {"system-install", "systemctl"} and all(c[1] == ADMIN for c in priv)
+        assert ["pkexec", ADMIN, "system-install", "igpu", "2400", "5"] in priv
+        assert all(i is None for i in run.inputs)  # fields only, never file text
         assert not any(c[:3] == ["pkexec", ADMIN, "systemctl"] and c[3] == "is-enabled" for c in run.calls)
 
     def test_os_power_mode_falls_back_on_access_denied(self, with_helper):

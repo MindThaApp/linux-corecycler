@@ -54,8 +54,7 @@ class SystemdManaged:
     def _helper(self, *args: str) -> tuple[bool, str]:
         from corecycler.access.setup import PKEXEC_TIMEOUT_S, run_helper
 
-        *cmd, stdin = args if args and args[0] == "system-write" else (*args, None)
-        code, out, err = run_helper(list(cmd), self._run, timeout=PKEXEC_TIMEOUT_S, role="admin", stdin=stdin)
+        code, out, err = run_helper(list(args), self._run, timeout=PKEXEC_TIMEOUT_S, role="admin")
         return code == 0, (err or out).strip() or ("" if code == 0 else f"exit {code}")
 
     def _systemctl(self, *args: str) -> tuple[bool, str]:
@@ -73,20 +72,30 @@ class SystemdManaged:
             return False, (getattr(r, "stderr", "") or "").strip() or f"exit {r.returncode}"
         return True, ""
 
+    def _install(self, kind: str, *fields: str) -> None:
+        """Install one kind of boot-service files, built from ``fields`` by the
+        templates in the root helper (never from free text). As a normal user
+        the helper builds and writes them; as root they are built the same way
+        here."""
+        from corecycler.access import zenwatt_helper as templates
+
+        if self._via_helper():
+            ok, err = self._helper("system-install", kind, *fields)
+            if not ok:
+                raise OSError(f"could not install the {kind} files: {err}")
+            return
+        try:
+            files = templates.render(kind, list(fields))
+        except ValueError as e:
+            raise OSError(str(e)) from e
+        for rel, text, mode in files:
+            self._write_file(self._root / rel, text, mode)
+
     def _write_file(self, path: Path, text: str, mode: int) -> None:
         """Write one managed file via a temp file and rename (logs only in dry run)."""
         if self._dry:
             log.info("dry-run: write %s", path)
             return
-        if self._via_helper():
-            self._write_via_helper(path, text, mode)
-            return
-        if self._root == Path("/") and path.suffix in (".service", ".timer"):
-            from corecycler.access.zenwatt_helper import unit_problem
-
-            problem = unit_problem(text)
-            if problem:
-                raise OSError(f"{path} refused: {problem}")
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.tmp")
         try:
@@ -96,12 +105,6 @@ class SystemdManaged:
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
-
-    def _write_via_helper(self, path: Path, text: str, mode: int) -> None:
-        rel = str(path.relative_to(self._root))
-        ok, err = self._helper("system-write", rel, f"{mode:o}", text)
-        if not ok:
-            raise OSError(f"could not install /{rel}: {err}")
 
     def _remove_ours(self, path: Path) -> None:
         """Remove ``path`` only when it carries the marker line."""

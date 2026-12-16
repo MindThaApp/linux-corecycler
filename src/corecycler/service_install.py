@@ -11,16 +11,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
+from corecycler.access import zenwatt_helper as templates
 from corecycler.service import SERVICE_NAME
-from corecycler.systemd_files import MARKER, SYSTEMCTL_TIMEOUT, SystemdManaged
+from corecycler.systemd_files import SYSTEMCTL_TIMEOUT, SystemdManaged
 
 log = logging.getLogger(__name__)
 
 _UNIT_DIR = "etc/systemd/system"
-# Exit codes that are answers, not failures: paused, quarantined, refused,
-# engine aborted, already running, stopped by signal. Never restart on them.
-_NO_RESTART = "3 4 5 6 7 130"
-_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*\$?$")
 
 
 @dataclass(frozen=True)
@@ -41,60 +38,27 @@ class ServiceStatus(NamedTuple):
     active: bool
 
 
-def _value(text: str) -> str:
-    """One systemd word: refuse what cannot be quoted safely, escape specifiers."""
-    if any(c in text for c in '"\\$\n\r') or any(ord(c) < 32 for c in text):
-        raise ValueError(f"unsupported character in {text!r}")
-    return text.replace("%", "%%")
-
-
 def unit_text(spec: ServiceSpec) -> str:
-    if not _USER_RE.match(spec.owner):
-        raise ValueError(f"invalid user name {spec.owner!r}")
-    for path in (spec.python, spec.pythonpath, *spec.tool_pins.values()):
-        if not os.path.isabs(path):
-            raise ValueError(f"not an absolute path: {path!r}")
-    if not 0 <= spec.co_reapply_minutes <= 1440:
-        raise ValueError("re-apply minutes must be 0-1440")
-    if spec.owner == "root":
-        raise ValueError("the tuner service runs as the app's user, not root")
-    env = {
-        "PYTHONPATH": spec.pythonpath,
-        "PYTHONUNBUFFERED": "1",
-        "QT_QPA_PLATFORM": "offscreen",
-        **{k: v for k, v in sorted(spec.tool_pins.items()) if re.match(r"^CORECYCLER_[A-Z0-9_]+_BIN$", k)},
-    }
-    args = ["service", "--co-reapply-minutes", str(spec.co_reapply_minutes)]
-    if spec.trust_co_writes:
-        args.append("--trust-co-writes")
-    env_lines = "".join(f'Environment="{k}={_value(v)}"\n' for k, v in env.items())
-    return (
-        f"{MARKER}\n"
-        "[Unit]\n"
-        "Description=ZenWatt Auto-Tuner (continue tuning after a crash)\n"
-        "After=systemd-modules-load.service zenwatt-perms.service\n"
-        "Wants=zenwatt-perms.service\n"
-        "StartLimitIntervalSec=900\n"
-        "StartLimitBurst=4\n"
-        "\n"
-        "[Service]\n"
-        "Type=simple\n"
-        # The app's user in group zenwatt: the same hardware access as the GUI
-        # (group files and the allowlisted helper), never root.
-        f"User={spec.owner}\n"
-        "SupplementaryGroups=zenwatt\n"
-        f"{env_lines}"
-        f'ExecStart="{_value(spec.python)}" -m corecycler.main {" ".join(args)}\n'
-        "Restart=on-failure\n"
-        "RestartSec=30\n"
-        f"RestartPreventExitStatus={_NO_RESTART}\n"
-        "SuccessExitStatus=3 4\n"
-        "KillMode=mixed\n"
-        "TimeoutStopSec=90\n"
-        "\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n"
+    """The tuner unit (the root helper's template; ValueError when a field is unsafe)."""
+    return templates.tuner_unit_text(
+        spec.owner, spec.python, spec.pythonpath, spec.trust_co_writes, spec.co_reapply_minutes, _pins(spec)
     )
+
+
+def _pins(spec: ServiceSpec) -> dict[str, str]:
+    return {k: v for k, v in spec.tool_pins.items() if templates.PIN_KEY.fullmatch(k)}
+
+
+def install_fields(spec: ServiceSpec) -> list[str]:
+    """The fields the helper builds the unit from (never the unit text)."""
+    return [
+        spec.owner,
+        spec.python,
+        spec.pythonpath,
+        "1" if spec.trust_co_writes else "0",
+        str(spec.co_reapply_minutes),
+        *(f"{k}={v}" for k, v in sorted(_pins(spec).items())),
+    ]
 
 
 def current_spec() -> ServiceSpec:
@@ -131,9 +95,8 @@ class TunerService(SystemdManaged):
     def unit_path(self) -> Path:
         return self._root / _UNIT_DIR / SERVICE_NAME
 
-    def _write(self, text: str) -> None:
-        path = self.unit_path
-        self._write_file(path, text, 0o644)
+    def _write(self, spec: ServiceSpec) -> None:
+        self._install("tuner", *install_fields(spec))
 
     def _refuse_foreign(self) -> str | None:
         p = self.unit_path
@@ -155,11 +118,11 @@ class TunerService(SystemdManaged):
         if refusal:
             return False, refusal
         try:
-            text = unit_text(spec)
+            unit_text(spec)
         except ValueError as e:
             return False, f"Cannot install the service: {e}"
         try:
-            self._write(text)
+            self._write(spec)
         except OSError as e:
             return False, f"Could not write {self.unit_path}: {e}"
         for args in (("daemon-reload",), ("enable", SERVICE_NAME)):
@@ -179,7 +142,7 @@ class TunerService(SystemdManaged):
         try:
             if self.unit_path.read_text() == text:
                 return True, ""
-            self._write(text)
+            self._write(spec)
         except OSError as e:
             return False, f"Could not update {self.unit_path}: {e}"
         ok, err = self._systemctl("daemon-reload")

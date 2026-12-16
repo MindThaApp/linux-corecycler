@@ -13,7 +13,7 @@ only its role's commands (the name it is started as decides nothing):
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
   zenwatt-admin    system changes (admin password every time)
                      install [--remote] | uninstall | perms
-                     system-write REL MODE (content on stdin) | system-remove REL
+                     system-install KIND FIELDS... | system-remove REL
                      systemctl VERB ARGS | zensmu-persist ACTION
 
 It runs on the system Python in isolated mode (-I -S) with the standard library
@@ -255,7 +255,295 @@ SYSTEM_FILE = re.compile(
     r"|etc/corecycler/[a-z0-9-]{1,60}\.conf"
     r"|usr/local/lib/corecycler/[a-z0-9-]{1,60}\.sh)"
 )
-SYSTEM_MODES = {"644": 0o644, "755": 0o755}
+
+# --- boot-service templates ----------------------------------------------
+# Every file the app installs as root is built here from validated fields:
+# the app never sends file text. Units that run the app's own Python always
+# get User=<the installing user>; root units run only the fixed iGPU script
+# below, which this file also writes.
+
+UNIT_DIR = "etc/systemd/system"
+IGPU_SCRIPT = "usr/local/lib/corecycler/igpu-clock-apply.sh"
+IGPU_CONF = "etc/corecycler/igpu-clock.conf"
+BOOT_CONF = "etc/corecycler/boot-profile.conf"
+TUNER_UNIT = "corecycler-tuner.service"
+CPU_CLOCK_UNIT = "corecycler-cpu-clock.service"
+CPU_CLOCK_RESUME_UNIT = "corecycler-cpu-clock-resume.service"
+IGPU_UNIT = "corecycler-igpu-clock.service"
+IGPU_RESUME_UNIT = "corecycler-igpu-clock-resume.service"
+IGPU_CHECK_UNIT = "corecycler-igpu-clock-check.service"
+IGPU_TIMER = "corecycler-igpu-clock-check.timer"
+SLEEP_TARGETS = "suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
+TUNER_NO_RESTART = "3 4 5 6 7 130"  # answers, not failures: never restart on them
+CPU_MHZ_MIN, CPU_MHZ_MAX = 400, 10000
+IGPU_MHZ_MIN, IGPU_MHZ_MAX = 100, 10000
+MINUTES_MAX = 1440
+USER_UNIT_KINDS = ("tuner", "cpu-clock")
+OWNER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+PIN_KEY = re.compile(r"CORECYCLER_[A-Z0-9_]{1,40}_BIN")
+_FIELD_INT = re.compile(r"[0-9]{1,6}")
+
+IGPU_APPLY_SCRIPT = (
+    """#!/bin/sh
+"""
+    + APP_MARKER
+    + r"""
+# Usage: igpu-clock-apply.sh [--check]
+# Reads MAX_MHZ from the config and caps the amdgpu iGPU clock. With --check it
+# only writes when the live setting has drifted from the config.
+SYS="${CORECYCLER_SYSFS_ROOT:-}/sys/class/drm"
+CONF="${CORECYCLER_ETC_ROOT:-}/etc/corecycler/igpu-clock.conf"
+WAIT="${CORECYCLER_WAIT:-30}"
+log() { echo "corecycler-igpu-clock: $*" >&2; }
+wr() {
+    [ -n "$CORECYCLER_TRACE" ] && echo "$(basename "$1") $2" >> "$CORECYCLER_TRACE"
+    echo "$2" > "$1"
+}
+fail() {
+    log "$*; resetting to automatic"
+    if [ -n "$DEV" ]; then
+        wr "$DEV/pp_od_clk_voltage" r 2>/dev/null
+        wr "$DEV/pp_od_clk_voltage" c 2>/dev/null
+        wr "$DEV/power_dpm_force_performance_level" auto 2>/dev/null
+    fi
+    exit 1
+}
+DEV=
+[ -r "$CONF" ] || { log "missing $CONF"; exit 1; }
+MAX=$(sed -n 's/^MAX_MHZ=\([0-9][0-9]*\)$/\1/p' "$CONF" | head -n 1)
+[ -n "$MAX" ] || { log "MAX_MHZ in $CONF is not a whole number"; exit 1; }
+find_dev() {
+    for d in "$SYS"/card[0-9]*/device; do
+        [ -f "$d/pp_od_clk_voltage" ] || continue
+        [ "$(basename "$(readlink -f "$d/driver")")" = amdgpu ] || continue
+        echo "$d"
+        return 0
+    done
+    return 1
+}
+i=0
+while ! D=$(find_dev); do
+    [ "$i" -ge "$WAIT" ] && { log "no amdgpu card with overdrive found"; exit 1; }
+    sleep 1
+    i=$((i + 1))
+done
+OD=$(cat "$D/pp_od_clk_voltage")
+if [ "$1" = "--check" ]; then
+    LEVEL=$(cat "$D/power_dpm_force_performance_level")
+    CUR=$(echo "$OD" | sed -n '/OD_SCLK/,/OD_RANGE/s/^1:[ \t]*\([0-9]*\)[Mm][Hh][Zz].*/\1/p')
+    if [ "$LEVEL" = manual ] && [ "$CUR" = "$MAX" ]; then
+        exit 0
+    fi
+    log "re-applied after drift (was $LEVEL, ${CUR:-unknown} MHz)"
+fi
+DEV=$D
+RANGE=$(echo "$OD" | sed -n '/OD_RANGE/,$s/^SCLK:[ \t]*\([0-9]*\)[Mm][Hh][Zz][ \t]*\([0-9]*\)[Mm][Hh][Zz].*/\1 \2/p')
+LO=${RANGE% *}
+HI=${RANGE#* }
+[ -n "$LO" ] && [ -n "$HI" ] || fail "could not read the overdrive range"
+{ [ "$MAX" -ge "$LO" ] && [ "$MAX" -le "$HI" ]; } || fail "$MAX MHz is outside $LO-$HI MHz"
+wr "$D/power_dpm_force_performance_level" manual || fail "could not set manual mode"
+wr "$D/pp_od_clk_voltage" "s 1 $MAX" || fail "could not set $MAX MHz"
+wr "$D/pp_od_clk_voltage" c || fail "could not commit"
+log "iGPU max clock set to $MAX MHz"
+"""
+)
+
+
+def unit_word(text: str) -> str:
+    """One value inside a quoted systemd word: refuse what cannot be quoted
+    safely, escape specifiers."""
+    if len(text) > 4096 or any(c in text for c in '"\\$') or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise HelperError(f"unsupported character in {text[:80]!r}")
+    return text.replace("%", "%%")
+
+
+def owner_field(text: str) -> str:
+    if not OWNER_NAME.fullmatch(text) or text == "root":
+        raise HelperError(f"invalid user name {text[:40]!r}")
+    return text
+
+
+def path_field(text: str) -> str:
+    if not text.startswith("/"):
+        raise HelperError(f"not an absolute path: {text[:80]!r}")
+    return unit_word(text)
+
+
+def pythonpath_field(text: str) -> str:
+    if not text or any(not part.startswith("/") for part in text.split(":")):
+        raise HelperError(f"not absolute paths: {text[:80]!r}")
+    return unit_word(text)
+
+
+def int_field(text: str, lo: int, hi: int) -> int:
+    if not _FIELD_INT.fullmatch(text) or not lo <= int(text) <= hi:
+        raise HelperError(f"not a number in {lo}-{hi}: {text[:20]!r}")
+    return int(text)
+
+
+def conf_field(text: str) -> str:
+    if len(text) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise HelperError(f"unsupported character in {text[:80]!r}")
+    return text
+
+
+def tuner_unit_text(owner: str, python: str, pythonpath: str, trust: bool, reapply: int, pins: dict[str, str]) -> str:
+    owner = owner_field(owner)
+    if not 0 <= reapply <= MINUTES_MAX:
+        raise HelperError(f"re-apply minutes must be 0-{MINUTES_MAX}")
+    env = {"PYTHONPATH": pythonpath_field(pythonpath), "PYTHONUNBUFFERED": "1", "QT_QPA_PLATFORM": "offscreen"}
+    for key, value in sorted(pins.items()):
+        if not PIN_KEY.fullmatch(key):
+            raise HelperError(f"not a tool pin: {key[:60]!r}")
+        env[key] = path_field(value)
+    args = ["service", "--co-reapply-minutes", str(reapply)] + (["--trust-co-writes"] if trust else [])
+    env_lines = "".join(f'Environment="{k}={v}"\n' for k, v in env.items())
+    return (
+        f"{APP_MARKER}\n"
+        "[Unit]\n"
+        "Description=ZenWatt Auto-Tuner (continue tuning after a crash)\n"
+        "After=systemd-modules-load.service zenwatt-perms.service\n"
+        "Wants=zenwatt-perms.service\n"
+        "StartLimitIntervalSec=900\n"
+        "StartLimitBurst=4\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"User={owner}\n"
+        "SupplementaryGroups=zenwatt\n"
+        f"{env_lines}"
+        f'ExecStart="{path_field(python)}" -m corecycler.main {" ".join(args)}\n'
+        "Restart=on-failure\n"
+        "RestartSec=30\n"
+        f"RestartPreventExitStatus={TUNER_NO_RESTART}\n"
+        "SuccessExitStatus=3 4\n"
+        "KillMode=mixed\n"
+        "TimeoutStopSec=90\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def _cpu_clock_unit(desc: str, after: str, arg: str, wanted: str, owner: str, python: str, pythonpath: str) -> str:
+    env_lines = f'Environment="PYTHONPATH={pythonpath_field(pythonpath)}"\nEnvironment="PYTHONUNBUFFERED=1"\n'
+    return (
+        f"{APP_MARKER}\n[Unit]\nDescription={desc}\nAfter={after} zenwatt-perms.service\n"
+        "Wants=zenwatt-perms.service\nBefore=corecycler-tuner.service\n\n"
+        f"[Service]\nType=oneshot\nUser={owner_field(owner)}\nSupplementaryGroups=zenwatt\n{env_lines}"
+        f'ExecStart="{path_field(python)}" -m corecycler.power.boot_profile {arg}\n\n'
+        f"[Install]\nWantedBy={wanted}\n"
+    )
+
+
+def cpu_clock_units(owner: str, python: str, pythonpath: str) -> dict[str, str]:
+    return {
+        CPU_CLOCK_UNIT: _cpu_clock_unit(
+            "Apply the ZenWatt boot profile CPU clock limit",
+            "systemd-modules-load.service",
+            "apply",
+            "multi-user.target",
+            owner,
+            python,
+            pythonpath,
+        ),
+        CPU_CLOCK_RESUME_UNIT: _cpu_clock_unit(
+            "Re-apply the ZenWatt boot profile CPU clock limit after sleep",
+            SLEEP_TARGETS,
+            "resume",
+            SLEEP_TARGETS,
+            owner,
+            python,
+            pythonpath,
+        ),
+    }
+
+
+def boot_conf_text(name: str, source: str, cpu_mhz: int | None, igpu_mhz: int | None) -> str:
+    def n(v: int | None) -> str:
+        return "" if v is None else str(v)
+
+    return (
+        f"{APP_MARKER}\nPROFILE={conf_field(name)}\nSOURCE={conf_field(source)}\n"
+        f"CPU_CLOCK_MAX_MHZ={n(cpu_mhz)}\nIGPU_MAX_MHZ={n(igpu_mhz)}\n"
+    )
+
+
+def _igpu_unit(desc: str, body: str) -> str:
+    return f"{APP_MARKER}\n[Unit]\nDescription={desc}\n{body}"
+
+
+IGPU_SERVICE = _igpu_unit(
+    "Apply the ZenWatt iGPU clock cap",
+    f"After=systemd-modules-load.service\n\n[Service]\nType=oneshot\nExecStart=/{IGPU_SCRIPT}\n\n"
+    "[Install]\nWantedBy=multi-user.target\n",
+)
+IGPU_RESUME_SERVICE = _igpu_unit(
+    "Re-apply the ZenWatt iGPU clock cap after sleep",
+    f"After={SLEEP_TARGETS}\n\n[Service]\nType=oneshot\nExecStart=/{IGPU_SCRIPT}\n\n"
+    f"[Install]\nWantedBy={SLEEP_TARGETS}\n",
+)
+IGPU_CHECK_SERVICE = _igpu_unit(
+    "Re-apply the ZenWatt iGPU clock cap if it drifted",
+    f"\n[Service]\nType=oneshot\nExecStart=/{IGPU_SCRIPT} --check\n",
+)
+
+
+def igpu_timer_text(minutes: int) -> str:
+    return _igpu_unit(
+        "Periodic ZenWatt iGPU clock check",
+        f"\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec={minutes}min\nAccuracySec=30s\n"
+        f"Unit={IGPU_CHECK_UNIT}\n\n[Install]\nWantedBy=timers.target\n",
+    )
+
+
+def igpu_conf_text(mhz: int, check_minutes: int) -> str:
+    return f"{APP_MARKER}\nMAX_MHZ={mhz}\nCHECK_MINUTES={check_minutes}\n"
+
+
+def render(kind: str, fields: list[str]) -> list[tuple[str, str, int]]:
+    """The files (relative path, text, mode) for one installable kind:
+
+    tuner OWNER PYTHON PYTHONPATH TRUST(0|1) REAPPLY_MIN [KEY=PATH ...]
+    cpu-clock OWNER PYTHON PYTHONPATH
+    boot-conf NAME SOURCE CPU_MHZ|"" IGPU_MHZ|""
+    igpu MHZ CHECK_MIN
+    """
+
+    def mhz(text: str, lo: int, hi: int) -> int | None:
+        return None if text == "" else int_field(text, lo, hi)
+
+    if kind == "tuner" and len(fields) >= 5 and fields[3] in ("0", "1"):
+        pins = dict(f.partition("=")[::2] for f in fields[5:])
+        if len(pins) != len(fields) - 5:
+            raise HelperError("repeated tool pin")
+        text = tuner_unit_text(
+            fields[0], fields[1], fields[2], fields[3] == "1", int_field(fields[4], 0, MINUTES_MAX), pins
+        )
+        return [(f"{UNIT_DIR}/{TUNER_UNIT}", text, 0o644)]
+    if kind == "cpu-clock" and len(fields) == 3:
+        return [(f"{UNIT_DIR}/{n}", t, 0o644) for n, t in cpu_clock_units(*fields).items()]
+    if kind == "boot-conf" and len(fields) == 4 and fields[0]:
+        cpu, igpu = mhz(fields[2], CPU_MHZ_MIN, CPU_MHZ_MAX), mhz(fields[3], IGPU_MHZ_MIN, IGPU_MHZ_MAX)
+        return [(BOOT_CONF, boot_conf_text(fields[0], fields[1], cpu, igpu), 0o644)]
+    if kind == "igpu" and len(fields) == 2:
+        clock, check = int_field(fields[0], IGPU_MHZ_MIN, IGPU_MHZ_MAX), int_field(fields[1], 0, MINUTES_MAX)
+        files = [
+            (IGPU_CONF, igpu_conf_text(clock, check), 0o644),
+            (IGPU_SCRIPT, IGPU_APPLY_SCRIPT, 0o755),
+            (f"{UNIT_DIR}/{IGPU_UNIT}", IGPU_SERVICE, 0o644),
+            (f"{UNIT_DIR}/{IGPU_RESUME_UNIT}", IGPU_RESUME_SERVICE, 0o644),
+        ]
+        if check > 0:
+            files += [
+                (f"{UNIT_DIR}/{IGPU_CHECK_UNIT}", IGPU_CHECK_SERVICE, 0o644),
+                (f"{UNIT_DIR}/{IGPU_TIMER}", igpu_timer_text(check), 0o644),
+            ]
+        return files
+    raise HelperError(f"unknown install kind or fields: {kind}")
+
+
 SYSTEMCTL_VERBS = {"daemon-reload", "enable", "disable", "start", "stop", "restart", "reset-failed"}
 SYSTEMCTL_FLAGS = {"--now", "--no-block"}
 APP_UNIT = re.compile(r"corecycler-[a-z0-9-]{1,60}\.(service|timer)")
@@ -540,7 +828,7 @@ FUSE_CCD_SHIFT = 25
 FUSE_CCDS = 16
 
 
-class HelperError(Exception):
+class HelperError(ValueError):
     """A refused or failed command; the message goes to stderr."""
 
 
@@ -622,43 +910,6 @@ def find_tool(name: str, root: Path, owner: int = 0) -> str:
     raise HelperError(f"{name} not found as a root-owned program in {', '.join(TOOL_DIRS)}")
 
 
-_UNIT_PATH_RE = re.compile(r'(?:^|[\s"=:])(/[^\s"\':]+)')
-
-
-def unit_root_paths(text: str) -> list[str] | None:
-    """The programs and paths a unit runs as root, or None when it runs as a
-    normal user (``User=`` other than root)."""
-    user = None
-    paths: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key == "User":
-            user = value.strip()
-        elif key.startswith("Exec"):
-            paths += _UNIT_PATH_RE.findall(value)
-        elif key == "Environment":
-            for item in re.findall(r'"([^"]*)"|(\S+)', value):
-                k, _, v = (item[0] or item[1]).partition("=")
-                if k == "PYTHONPATH" or re.fullmatch(r"CORECYCLER_[A-Z0-9_]+_BIN", k):
-                    paths += [x for x in v.split(":") if x]
-    if user not in (None, "", "root", "0"):
-        return None
-    return paths
-
-
-def unit_problem(text: str, root: Path = Path("/"), owner: int = 0) -> str | None:
-    """Why a unit must not be installed: it would run user-writable code as root."""
-    paths = unit_root_paths(text)
-    if paths is None:
-        return None
-    for p in paths:
-        if not path_trusted(p, root, owner):
-            return f"runs {p} as root, but that path is not root-owned all the way"
-    return None
-
-
 # --- file helpers --------------------------------------------------------
 
 
@@ -731,22 +982,20 @@ def _app_file_ours(path: Path) -> bool:
         return False
 
 
-def system_write(rel: str, mode: str, data: bytes, root: Path, owner: int = 0) -> None:
-    """Install one boot-service file the app generated (marker required on both
-    sides; a unit that would run user-writable code as root is refused)."""
-    if not SYSTEM_FILE.fullmatch(rel) or mode not in SYSTEM_MODES:
-        raise HelperError(f"path or mode not allowed: {rel} {mode}")
-    text = data.decode("utf-8")
-    if not _has_app_marker(text):
-        raise HelperError("file content lacks the CoreCycler marker line")
-    if rel.endswith((".service", ".timer")):
-        problem = unit_problem(text, root, owner)
-        if problem:
-            raise HelperError(f"/{rel} refused: {problem}")
-    dest = root / rel
-    if dest.is_symlink() or (dest.exists() and not _app_file_ours(dest)):
-        raise HelperError(f"/{rel} exists and was not written by ZenWatt; left alone")
-    _atomic_write(dest, data, SYSTEM_MODES[mode])
+def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -> list[str]:
+    """Install one boot-service kind, built here from validated fields. Units
+    that run the app's own (user-writable) code always run as the caller."""
+    files = render(kind, fields)
+    owner = fields[0] if kind in USER_UNIT_KINDS else None
+    if owner is not None and owner != caller_name:
+        raise HelperError("a service runs as the user who installs it")
+    for rel, _text, _mode in files:
+        dest = root / rel
+        if dest.is_symlink() or (dest.exists() and not _app_file_ours(dest)):
+            raise HelperError(f"/{rel} exists and was not written by ZenWatt; left alone")
+    for rel, text, mode in files:
+        _atomic_write(root / rel, text.encode(), mode)
+    return ["/" + rel for rel, _, _ in files]
 
 
 def system_remove(rel: str, root: Path) -> bool:
@@ -1095,8 +1344,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
             return 0
         if cmd == "zensmu-persist" and len(rest) == 1 and rest[0] in PERSIST_ACTIONS:
             return _exec([find_tool("zensmu", root), "persist", rest[0], "-y"])
-        if cmd == "system-write" and len(rest) == 2:
-            system_write(rest[0], rest[1], read_stdin(), root)
+        if cmd == "system-install" and rest:
+            print("\n".join(system_install(rest[0], rest[1:], root, caller().pw_name)))
             return 0
         if cmd == "system-remove" and len(rest) == 1:
             system_remove(rest[0], root)
