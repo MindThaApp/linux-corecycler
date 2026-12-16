@@ -372,3 +372,10 @@ def test_dump_toml_writes_arrays_quoted_keys_and_nested_tables():
         "empty": {},
     }
     assert tomllib.loads(dump_toml(data)) == data
+
+
+def test_unique_path_keeps_dots_in_the_name(tmp_path):
+    assert unique_path(tmp_path, "Quiet v1.2").name == "Quiet v1.2.toml"
+    (tmp_path / "Quiet v1.2.toml").write_text("x")
+    assert unique_path(tmp_path, "Quiet v1.2").name == "Quiet v1.2 (2).toml"
+    assert unique_path(tmp_path, "daily.toml").name == "daily.toml"

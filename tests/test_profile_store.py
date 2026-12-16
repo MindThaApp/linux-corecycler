@@ -535,3 +535,9 @@ def test_migrate_never_raises(tmp_path, monkeypatch):
     msg = store.migrate(pdir, legacy, RESULTS, TARGET)
     assert "not copied" in msg and "disk on fire" in msg
     assert not (legacy / store.MARKER_NAME).exists()
+
+
+def test_a_name_with_dots_is_kept(tmp_path):
+    path = store.create(tmp_path, wl.WorkloadProfile("Quiet v1.2"), RESULTS, TARGET)
+    assert path.name == "Quiet v1.2.toml" and zenwatt_profile.sidecar_path(path).exists()
+    assert [e.name for e in store.list_entries(tmp_path)] == ["Quiet v1.2"]

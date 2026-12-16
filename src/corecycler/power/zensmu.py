@@ -457,7 +457,8 @@ def profile_fmax(path: Path) -> float | None:
 
 def unique_path(directory: Path, name: str) -> Path:
     """``name.toml``, or ``name (2).toml`` ... when it or its sidecar exists."""
-    stem = Path(name).stem or "profile"
+    stem = name[: -len(".toml")] if name.lower().endswith(".toml") else name  # dots in a name stay
+    stem = stem or "profile"
     n = 1
     while True:
         cand_stem = stem if n == 1 else f"{stem} ({n})"
