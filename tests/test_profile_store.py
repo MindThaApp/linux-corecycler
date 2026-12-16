@@ -342,3 +342,21 @@ def test_two_copies_at_once_make_one_set_of_profiles(home):
     assert not [m for m in out if m and "not" in m]
     names = [e.name for e in store.list_entries(prof_dir)]
     assert len(names) == len(set(names))
+
+
+@pytest.mark.parametrize("bad", [b"{not json", b"[1, 2]", b"\xff\xfe", None])
+def test_an_unreadable_autoswitch_file_is_never_written(tmp_path, bad):
+    path = tmp_path / store.AUTOSWITCH_NAME
+    if bad is None:  # too big to read
+        bad = b'{"enabled": true, "rules": [], "default": "a"' + b" " * store.MAX_FILE_BYTES + b"}"
+    path.write_bytes(bad)
+    before = path.read_bytes()
+    auto = store.load_autoswitch(tmp_path)
+    assert auto["broken"] and auto["enabled"] is False
+    with pytest.raises(ValueError, match="could not be read"):
+        store.save_autoswitch({"enabled": True, "rules": [], "default": None}, tmp_path)
+    first = store.create(tmp_path, wl.WorkloadProfile("a"), RESULTS, TARGET)
+    moved = store.save(first, wl.WorkloadProfile("b"), RESULTS, TARGET)  # the rename itself still works
+    assert moved.name == "b.toml"
+    assert store.rename_references(tmp_path, "b", "c") is not None  # a warning, not a write
+    assert path.read_bytes() == before

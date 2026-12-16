@@ -417,12 +417,29 @@ def _autoswitch_path(directory: Path | None) -> Path:
     return (directory or default_dir()) / AUTOSWITCH_NAME
 
 
-def load_autoswitch(directory: Path | None = None) -> dict:
+def _read_autoswitch(path: Path) -> dict | None:
+    """The stored settings; None when there is no file. Raises ValueError
+    when a file is there but cannot be read."""
     try:
-        data = json.loads(_read_text(_autoswitch_path(directory)))
-    except (OSError, ValueError):
-        data = None
+        data = json.loads(_read_text(path))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{path.name} could not be read ({e})") from None
     if not isinstance(data, dict):
+        raise ValueError(f"{path.name} could not be read (not a settings object)")
+    return data
+
+
+def load_autoswitch(directory: Path | None = None) -> dict:
+    """Auto-switch settings. When the file is there but unreadable, the result
+    is off with no rules and carries ``broken`` (the reason); such a file is
+    never written over."""
+    try:
+        data = _read_autoswitch(_autoswitch_path(directory))
+    except ValueError as e:
+        return {**wl.default_autoswitch(), "enabled": False, "broken": str(e)}
+    if data is None:
         return wl.default_autoswitch()
     rules = [r for r in data.get("rules") or [] if isinstance(r, dict)]
     default = data.get("default") if isinstance(data.get("default"), str) else None
@@ -430,21 +447,24 @@ def load_autoswitch(directory: Path | None = None) -> dict:
 
 
 def save_autoswitch(data: dict, directory: Path | None = None) -> None:
+    """Store the settings. Raises ValueError, writing nothing, when the file
+    on disk cannot be read: the user's file is kept for them to fix."""
     path = _autoswitch_path(directory)
+    exists = _read_autoswitch(path) is not None
     mkdir_for_user(path.parent)
     keep = {"enabled": bool(data.get("enabled")), "rules": data.get("rules") or [], "default": data.get("default")}
-    if path.exists():
+    if exists:
         _replace(path, json.dumps(keep, indent=2) + "\n")
     else:
         _create_exclusive(path, json.dumps(keep, indent=2) + "\n")
 
 
-def rename_references(directory: Path | None, old: str, new: str) -> None:
-    """Auto-switch rules and the default follow a renamed profile."""
-    path = _autoswitch_path(directory)
-    if not path.exists():
-        return
+def rename_references(directory: Path | None, old: str, new: str) -> str | None:
+    """Auto-switch rules and the default follow a renamed profile. Returns a
+    warning, and writes nothing, when the settings file cannot be read."""
     auto = load_autoswitch(directory)
+    if auto.get("broken"):
+        return f"Auto-switch rules not updated: {auto['broken']}"
     changed = False
     for r in auto["rules"]:
         if r.get("profile") == old:
@@ -454,7 +474,11 @@ def rename_references(directory: Path | None, old: str, new: str) -> None:
         auto["default"] = new
         changed = True
     if changed:
-        save_autoswitch(auto, directory)
+        try:
+            save_autoswitch(auto, directory)
+        except (OSError, ValueError) as e:
+            return f"Auto-switch rules not updated: {e}"
+    return None
 
 
 # --- one-time copy of the old workload profiles -------------------------------------

@@ -739,6 +739,10 @@ class ProfilesPanel(QGroupBox):
             self._say(str(e))
             return
         msg = f"Saved {path.stem}"
+        if self._editing is not None and path.stem != self._editing.stem:
+            broken = store.load_autoswitch(self._dir).get("broken")
+            if broken:
+                msg += f". Auto-switch rules not updated: {broken}"
         if zenwatt_profile.same_file(self._boot_source(), path):
             msg += ". It is the profile used at boot: press Use at boot again to boot with the changes."
         self._say(msg)
@@ -779,7 +783,9 @@ class ProfilesPanel(QGroupBox):
         done, msg, new = zenwatt_profile.rename(path, name, self._boot_source())
         self._say(msg)
         if done and new is not None:
-            store.rename_references(self._dir, path.stem, new.stem)
+            warn = store.rename_references(self._dir, path.stem, new.stem)
+            if warn:
+                self._say(f"{msg}. {warn}")
             self.reload(new.stem)
 
     def _delete(self) -> None:
@@ -959,7 +965,11 @@ class ProfilesPanel(QGroupBox):
 
     def _fill_auto(self) -> None:
         auto = store.load_autoswitch(self._dir)
+        if auto.get("broken") and auto["broken"] not in self._status.text():
+            self._say(f"Auto-switch is off: {auto['broken']}. Fix or remove the file; ZenWatt leaves it as it is.")
+        self._auto.blockSignals(True)
         self._auto.setChecked(bool(auto.get("enabled")))
+        self._auto.blockSignals(False)
         self._default.clear()
         self._default.addItems(["", *self._names()])
         self._default.setCurrentText(str(auto.get("default") or ""))
@@ -997,7 +1007,7 @@ class ProfilesPanel(QGroupBox):
         auto["default"] = self._default.currentText() or None
         try:
             store.save_autoswitch(auto, self._dir)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self._say(f"Rules not saved: {e}")
             return
         self._switcher = None
@@ -1018,8 +1028,11 @@ class ProfilesPanel(QGroupBox):
         auto["enabled"] = on
         try:
             store.save_autoswitch(auto, self._dir)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self._say(f"Auto-switch not saved: {e}")
+            self._auto.blockSignals(True)
+            self._auto.setChecked(False)
+            self._auto.blockSignals(False)
         self._sync_timer()
 
     def _sync_timer(self) -> None:

@@ -367,3 +367,32 @@ def test_saving_a_file_with_comments_asks_first(panel, tmp_path):
     with patch(Q, return_value=YES):
         panel._save()
     assert _get(tmp_path, "daily").stapm_w == 100
+
+
+def test_an_unreadable_autoswitch_file_is_left_alone(panel, tmp_path):
+    path = tmp_path / "profiles" / store.AUTOSWITCH_NAME
+    path.write_text("{broken")
+    panel.reload()
+    assert "could not be read" in panel._status.text()
+    with patch(Q, return_value=YES):
+        panel._auto.setChecked(True)
+        panel._toggle_auto(True)
+    assert not panel._auto.isChecked() and not panel._timer.isActive()
+    panel._add_rule_row("steam", "AI GPU")
+    panel._save_rules()
+    assert "could not be read" in panel._status.text()
+    _select(panel, "Quiet")
+    with patch("corecycler.gui.profiles_panel.QInputDialog.getText", return_value=("Calm", True)):
+        panel._rename()
+    assert _get(tmp_path, "Calm") is not None
+    assert path.read_text() == "{broken"
+
+
+def test_renaming_by_save_says_when_rules_could_not_follow(panel, tmp_path):
+    path = tmp_path / "profiles" / store.AUTOSWITCH_NAME
+    path.write_text("{broken")
+    _select(panel, "Quiet")
+    panel._name.setText("Calm")
+    panel._save()
+    assert "Saved Calm" in panel._status.text() and "not updated" in panel._status.text()
+    assert path.read_text() == "{broken"
