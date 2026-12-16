@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 
-from corecycler.config.paths import user_home
+from pathlib import Path
+
+from corecycler.config.paths import unique_file, user_home
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -148,6 +150,7 @@ class ReportDialog(QDialog):
                                               "Text (*.txt)")
         if not path:
             return
+        path = str(unique_file(Path(path)))              # never overwrite an existing file
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(self.text)

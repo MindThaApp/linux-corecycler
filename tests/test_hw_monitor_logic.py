@@ -274,3 +274,14 @@ class TestSourceAndRows:
         snap = Engine(roots=fake_system(tmp_path, tctl_milli=95000), extras=[src]).sample(now=1.0)
         st = limits.limit_state(hw_view.limit_rows(snap), hw_view.find_tctl(snap))
         assert st.kind == limits.HEAT
+
+
+def test_unique_file_never_returns_an_existing_path(tmp_path):
+    from corecycler.config.paths import unique_file
+
+    target = tmp_path / "export.csv"
+    assert unique_file(target) == target
+    target.write_text("mine")
+    (tmp_path / "export (2).csv").write_text("also mine")
+    assert unique_file(target) == tmp_path / "export (3).csv"
+    assert target.read_text() == "mine"

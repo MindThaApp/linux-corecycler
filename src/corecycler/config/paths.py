@@ -58,6 +58,16 @@ def monitor_data_dir() -> Path:
     return user_home() / ".local" / "share" / "corecycler" / "monitor"
 
 
+def unique_file(path: Path) -> Path:
+    """``path`` if nothing is there, else ``name (2).ext``, ``name (3).ext``... so an export never overwrites a file."""
+    if not path.exists():
+        return path
+    n = 2
+    while (candidate := path.with_name(f"{path.stem} ({n}){path.suffix}")).exists():
+        n += 1
+    return candidate
+
+
 def atomic_write(path: Path, content: str) -> None:
     """Write via temp file + rename, then hand the file back to the user."""
     tmp = path.with_suffix(".tmp")
