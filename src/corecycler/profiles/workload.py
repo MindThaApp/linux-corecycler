@@ -193,10 +193,11 @@ def read_legacy(base: Path | None = None) -> tuple[list[WorkloadProfile], dict] 
 
 
 def list_profiles(directory: Path | None = None) -> list[WorkloadProfile]:
-    """Every readable profile in the profile folder (after the one-time copy)."""
+    """Every readable profile in the profile folder (the default one after the one-time copy)."""
     from corecycler.profiles import store
 
-    store.migrate(directory)
+    if directory is None:
+        store.migrate()
     return store.list_profiles(directory)
 
 
