@@ -100,6 +100,7 @@ def _build(
 def window(monkeypatch, tmp_path, db):
     win = _build(monkeypatch, tmp_path, db=db)
     yield win
+    win._hw_monitor_tab.shutdown()  # join the sensor thread a test may have started
     win._history_db = None
 
 
