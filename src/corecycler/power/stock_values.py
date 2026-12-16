@@ -1,53 +1,41 @@
 """Stock (factory/default) and maximum values shown beside the ZenSMU boxes.
 
-Stock comes from, in order: a value read once before anything here changed
-the chip and kept in board-limits.json under ``stock_<key>``; or a short table
-of documented values. Maximum comes from what the board reported (learned
-ceilings) or the CPU/iGPU itself. Nothing is invented: unknown shows "?".
-A value this app wrote is never kept as stock.
+Stock is the factory value the chip reports (``pbo get`` status.fused) or a
+short table of documented values. Maximum comes from what the board reported
+(learned ceilings) or the CPU/iGPU itself. Nothing is invented: unknown shows
+"?". This module never writes to disk.
 """
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 from corecycler.power import board_limits
 
-log = logging.getLogger(__name__)
-
-PREFIX = "stock_"
 # Documented stock values for this chip (Ryzen AI Max+ 395); scalar 1x is stock.
 DOCUMENTED = {"scalar": 1, "igpu_clk": 2900}
+# Box key -> field of ``zensmu pbo get`` status.fused (the factory values the chip reports).
+FUSED_FIELDS = {
+    "ppt": "ppt_w",
+    "slow": "slow_w",
+    "fast": "fast_w",
+    "apu_slow": "apu_slow_w",
+    "tdc": "vdd_tdc_a",
+    "tdc_soc": "soc_tdc_a",
+    "stapm": "tdp_w",
+    "tctl": "tjmax_c",
+    "edc": "edc_a",
+}
 _CPUFREQ = Path("/sys/devices/system/cpu/cpu0/cpufreq")
 
-_changed = False  # this app wrote to the chip: later reads are no longer stock
 
-
-def mark_changed() -> None:
-    """A write is about to reach the chip; stop learning stock values."""
-    global _changed
-    _changed = True
-
-
-def changed() -> bool:
-    return _changed
-
-
-def stock(key: str, path: Path | None = None) -> int | None:
-    learned = board_limits.load(path).get(PREFIX + key)
-    return learned if learned is not None else DOCUMENTED.get(key)
-
-
-def record_first_seen(key: str, value: float | None, path: Path | None = None, clean: bool = True) -> bool:
-    """Keep ``value`` as stock for ``key`` if none is known and nothing here
-    (or a persistent profile, ``clean`` False) changed the chip first."""
-    if value is None or _changed or not clean or value <= 0:
-        return False
-    if stock(key, path) is not None:
-        return False
-    board_limits.remember(PREFIX + key, round(value), path)
-    return True
+def stock(key: str, fused: dict | None = None) -> float | None:
+    """Factory value the chip reports (null/missing -> None), else a documented one."""
+    field = FUSED_FIELDS.get(key)
+    v = (fused or {}).get(field) if field else None
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+        return v
+    return DOCUMENTED.get(key)
 
 
 def maximum(key: str, path: Path | None = None) -> int | None:

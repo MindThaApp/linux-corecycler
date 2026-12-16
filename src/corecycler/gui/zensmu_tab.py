@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -223,11 +224,44 @@ class _Spin(QDoubleSpinBox):
         self._dirty = False
 
 
+def _fill_button(label: str, spin: QAbstractSpinBox) -> QPushButton:
+    btn = QPushButton(label)
+    btn.setFlat(True)
+    btn.setMaximumWidth(56)
+    btn.setEnabled(False)
+    btn.clicked.connect(lambda: _fill(btn, spin))
+    return btn
+
+
+def _fill(btn: QPushButton, spin: QAbstractSpinBox) -> None:
+    """Put the button's value in the box. Only the box changes; Apply still writes."""
+    v = btn.property("fill_value")
+    if v is not None:
+        floor = spin.minimum() + 1 if getattr(spin, "_has_unset", False) else spin.minimum()
+        spin.setValue(max(floor, min(spin.maximum(), v)))
+
+
+def _set_fill(btn: QPushButton, spin: QAbstractSpinBox, what: str, value: float | None, unit: str) -> None:
+    """Enable the button for a known value and explain it in the tooltip."""
+    btn.setProperty("fill_value", value)
+    btn.setEnabled(value is not None)
+    if value is None:
+        tip = f"The {what} value is not known for this chip yet."
+    else:
+        tip = f"Fill in the {what} value ({value:g}{unit}). Press Apply to set it."
+        floor = spin.minimum() + 1 if getattr(spin, "_has_unset", False) else spin.minimum()
+        if value < floor or value > spin.maximum():
+            tip += f" It is outside this box's range ({floor:g} to {spin.maximum():g}) and is clamped."
+    btn.setToolTip(tip)
+    btn.setAccessibleDescription(tip)
+
+
 class _StockRow(QWidget):
     """A box (or its hint row) with a small grey "Stock X · Max Y" label beside it."""
 
     def __init__(self, inner: QWidget, key: str, unit: str) -> None:
         super().__init__()
+        self.fused: dict | None = None
         self.inner = inner
         self.key = key
         self.unit = unit
@@ -237,19 +271,28 @@ class _StockRow(QWidget):
         self.note = QLabel()
         self.note.setStyleSheet(f"color: {theme.COLOR_MUTED};")
         self.note.setToolTip(
-            "Stock: the value before anything here changed it (read once, or documented). "
+            "Stock: factory value the chip reports. "
             "Max: the highest value the board or chip reports. '?' means not known yet."
         )
         lay.addWidget(self.note)
+        self.spin = getattr(inner, "spin", inner)
+        self.stock_btn = _fill_button("Stock", self.spin)
+        self.max_btn = _fill_button("Max", self.spin)
+        lay.addWidget(self.stock_btn)
+        lay.addWidget(self.max_btn)
         self.refresh()
 
     @property
     def hint(self) -> QLabel:
         return self.inner.hint
 
-    def refresh(self, max_v: float | None = None) -> None:
+    def refresh(self, max_v: float | None = None, fused: dict | None = None) -> None:
+        self.fused = fused if fused is not None else self.fused
         mx = max_v if max_v is not None else stock_values.maximum(self.key)
-        self.note.setText(stock_values.hint(stock_values.stock(self.key), mx, self.unit))
+        st = stock_values.stock(self.key, self.fused)
+        self.note.setText(stock_values.hint(st, mx, self.unit))
+        _set_fill(self.stock_btn, self.spin, "factory", st, self.unit)
+        _set_fill(self.max_btn, self.spin, "maximum", mx, self.unit)
 
 
 class ZenSmuTab(QWidget):
@@ -287,7 +330,6 @@ class ZenSmuTab(QWidget):
         self._pbo_prefilled = False
         self._caps: frozenset[str] = frozenset()
         self._profiles: list[dict] = []
-        self._persist_st: dict | None = None
         self._setup_ui()
         self._sample.connect(self._on_sample)
         self._slow.connect(self._on_slow)
@@ -579,8 +621,13 @@ class ZenSmuTab(QWidget):
         row.addWidget(self._igpu_clk)
         self._igpu_stock = QLabel(stock_values.hint(stock_values.stock("igpu_clk"), None, " MHz"))
         self._igpu_stock.setStyleSheet(f"color: {theme.COLOR_MUTED};")
-        self._igpu_stock.setToolTip("Stock: the documented default iGPU max clock. Max: the top of the OD range.")
+        self._igpu_stock.setToolTip("Stock: documented default iGPU max clock. Max: the top of the OD range.")
         row.addWidget(self._igpu_stock)
+        self._igpu_stock_btn = _fill_button("Stock", self._igpu_clk)
+        self._igpu_max_btn = _fill_button("Max", self._igpu_clk)
+        row.addWidget(self._igpu_stock_btn)
+        row.addWidget(self._igpu_max_btn)
+        self._refresh_igpu_fill(None)
         self._igpu_clk_btn = self._button(
             "Apply", "Set the iGPU maximum clock (resets on reboot).", self._apply_igpu_clock, row
         )
@@ -649,6 +696,7 @@ class ZenSmuTab(QWidget):
                 note = f" | drifted to {was} MHz - re-apply failed"
         self._igpu_clk.setRange(max(st.range_min, st.od_min), st.range_max)
         self._igpu_stock.setText(stock_values.hint(stock_values.stock("igpu_clk"), st.range_max, " MHz"))
+        self._refresh_igpu_fill(st.range_max)
         if not self._igpu_clk_ready:
             self._igpu_clk_ready = True
             self._igpu_clk.setValue(st.od_max)
@@ -658,6 +706,10 @@ class ZenSmuTab(QWidget):
             f"iGPU max clock: {st.od_max} MHz (range {st.range_min}-{st.range_max}, now {now}, mode {mode}){note}"
         )
         self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
+
+    def _refresh_igpu_fill(self, range_max: float | None) -> None:
+        _set_fill(self._igpu_stock_btn, self._igpu_clk, "factory", stock_values.stock("igpu_clk"), " MHz")
+        _set_fill(self._igpu_max_btn, self._igpu_clk, "maximum", range_max, " MHz")
 
     def _show_igpu_enforced(self, live_mhz: int | None) -> None:
         text, conflict = enforced_text(self._boot, live_mhz)
@@ -1000,14 +1052,12 @@ class ZenSmuTab(QWidget):
             sp = self._apu[key]
             if lim is not None and not sp.editing:
                 sp.prefill(round(lim))
-            stock_values.record_first_seen(key, lim, clean=self._pristine())
             self._apu_row[key].refresh()
             if lim is not None:
                 self._apu_form.setRowVisible(self._apu_row[key], True)
 
     def _on_slow(self, data: dict) -> None:
         self._slow_polling = False
-        self._persist_st = data.get("persist")
         self._show_igpu_boot(data.get("igpu_boot"))
         self._show_igpu_clock(data.get("igpu_clock"), heal=True)
         pbo: PboInfo | None = data.get("pbo")
@@ -1025,10 +1075,11 @@ class ZenSmuTab(QWidget):
                 sp = self._pbo[key]
                 if val is not None and not sp.editing:
                     sp.prefill(round(val))
-                stock_values.record_first_seen(key, val, clean=self._pristine())
-                self._pbo_row[key].refresh()
+                self._pbo_row[key].refresh(fused=pbo.fused)
                 # Unreadable (None) still shows: "not readable" or the value set here this boot.
                 self._pbo_form.setRowVisible(self._pbo_row[key], True)
+            for row in self._apu_row.values():
+                row.refresh(fused=pbo.fused)
             limit = data.get("fmax_limit")
             if limit is not None and not self._pbo["fmax"].editing:
                 # The SMU sits at the floor; the Fmax in force is the Linux limit.
@@ -1046,12 +1097,6 @@ class ZenSmuTab(QWidget):
 
     # --- write flow ------------------------------------------------------------
 
-    def _pristine(self) -> bool:
-        """True while the chip still holds what it booted with: nothing set here
-        this boot and the persistence status read with no saved profile applying itself."""
-        st = self._persist_st
-        return st is not None and not _load_remembered() and not st.get("active_profile_exists")
-
     def _say(self, msg: str) -> None:
         self._status.setText(msg)
 
@@ -1066,7 +1111,6 @@ class ZenSmuTab(QWidget):
         answer = QMessageBox.question(self, title, text)
         if answer != QMessageBox.StandardButton.Yes:
             return False
-        stock_values.mark_changed()  # reads after this are no longer the stock values
         ok, msg = self._zen.run_write(args, allow_extreme=extreme)
         self._say(msg or ("Done" if ok else "Failed"))
         if ok:

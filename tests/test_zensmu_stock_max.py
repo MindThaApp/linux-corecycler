@@ -13,7 +13,6 @@ def isolated(tmp_path, monkeypatch):
     path = tmp_path / "board-limits.json"
     monkeypatch.setattr(board_limits, "default_path", lambda: path)
     monkeypatch.setattr("corecycler.gui.zensmu_tab.user_home", lambda: tmp_path)
-    monkeypatch.setattr(stock_values, "_changed", False)
     monkeypatch.setattr(stock_values, "_CPUFREQ", tmp_path / "none")
     return path
 
@@ -42,52 +41,70 @@ def _reading(stapm=132.0):
     return PowerReading(stapm_limit_w=stapm, slow_limit_w=142.0, fast_limit_w=155.0, apu_slow_limit_w=154.0)
 
 
-def test_first_untouched_read_becomes_stock_and_board_cap_is_max(isolated):
+FUSED = {
+    "ppt_w": 160,
+    "slow_w": 140,
+    "fast_w": 160,
+    "apu_slow_w": 40,
+    "vdd_tdc_a": 224,
+    "edc_a": None,
+    "soc_tdc_a": 55,
+    "tdp_w": 55,
+    "tjmax_c": 95,
+}
+
+
+def test_stock_comes_from_fused_and_board_cap_is_max(isolated):
     board_limits.remember("stapm", 150)
     tab = _tab()
-    tab._persist_st = {"active_profile_exists": False}
-    tab._on_sample(_reading())
-    assert tab._apu_row["stapm"].note.text() == "Stock 132 W · Max 150 W"
-    assert board_limits.load()["stock_stapm"] == 132
+    tab._on_slow({"persist": {}, "pbo": PboInfo(ppt_w=152.0, fused=FUSED)})
+    assert tab._apu_row["stapm"].note.text() == "Stock 55 W · Max 150 W"
+    assert tab._pbo_row["ppt"].note.text() == "Stock 160 W"
+    assert tab._apu_row["tdc_soc"].note.text() == "Stock 55 A"
+    assert tab._pbo_row["edc"].note.text() == "Stock ?"  # null in fused
+    assert tab._pbo_row["fmax"].note.text() == "Stock ?"
 
 
-def test_max_hidden_when_unknown():
+def test_nothing_is_written_to_board_limits(isolated):
     tab = _tab()
-    tab._persist_st = {}
     tab._on_sample(_reading())
-    assert tab._apu_row["slow"].note.text() == "Stock 142 W"
+    tab._on_slow({"persist": {}, "pbo": PboInfo(ppt_w=152.0, fused=FUSED)})
+    assert not isolated.exists()
+
+
+def test_stock_button_fills_box_without_writing():
+    tab = _tab()
+    tab._on_slow({"persist": {}, "pbo": PboInfo(ppt_w=152.0, fused=FUSED)})
+    row = tab._pbo_row["ppt"]
+    assert row.stock_btn.isEnabled()
+    row.stock_btn.click()
+    assert tab._pbo["ppt"].value() == 160
+    assert tab._pbo["ppt"].editing
+    tab._zen.run_write.assert_not_called()
+    assert "160 W" in row.stock_btn.toolTip()
+
+
+def test_buttons_disabled_when_unknown():
+    tab = _tab()
+    row = tab._pbo_row["edc"]
+    assert not row.stock_btn.isEnabled()
+    assert not row.max_btn.isEnabled()
+    assert "not known" in row.stock_btn.toolTip()
+
+
+def test_igpu_stock_button_fills():
+    tab = _tab()
+    tab._igpu_clk.setRange(600, 2900)
+    tab._igpu_clk.setValue(1000)
+    tab._igpu_stock_btn.click()
+    assert tab._igpu_clk.value() == 2900
+    tab._zen.run_write.assert_not_called()
 
 
 def test_stock_beside_not_readable_cell(isolated):
-    board_limits.remember("stock_ppt", 120)
     tab = _tab()
+    tab._on_slow({"persist": {}, "pbo": PboInfo(ppt_w=None, fused=FUSED)})
     assert tab._pbo["ppt"].specialValueText() == "not readable"
-    assert tab._pbo_row["ppt"].note.text() == "Stock 120 W"
-    assert tab._apu_row["tdc_soc"].note.text() == "Stock ?"
+    assert tab._pbo_row["ppt"].note.text() == "Stock 160 W"
+    assert tab._apu_row["stapm_time"].note.text() == "Stock ?"
     assert tab._pbo_row["scalar"].note.text() == "Stock 1x"
-
-
-def test_value_set_here_is_never_stored_as_stock():
-    tab = _tab()
-    tab._persist_st = {}
-    stock_values.mark_changed()
-    tab._on_sample(_reading(stapm=99.0))
-    assert "stock_stapm" not in board_limits.load()
-    assert tab._apu_row["stapm"].note.text() == "Stock ?"
-
-
-def test_saved_profile_or_unknown_persist_blocks_learning():
-    tab = _tab()
-    tab._on_sample(_reading())  # persistence status not read yet
-    tab._persist_st = {"active_profile_exists": True}
-    tab._on_slow({"persist": {"active_profile_exists": True}, "pbo": PboInfo(ppt_w=200.0)})
-    assert not any(k.startswith("stock_") for k in board_limits.load())
-
-
-def test_run_confirmed_write_stops_learning():
-    tab = _tab()
-    tab._zen.run_write.return_value = (True, "ok")
-    with patch("corecycler.gui.zensmu_tab.QMessageBox.question") as q:
-        q.return_value = __import__("PySide6.QtWidgets", fromlist=["QMessageBox"]).QMessageBox.StandardButton.Yes
-        tab._run_confirmed("t", ["x"])
-    assert stock_values.changed()
