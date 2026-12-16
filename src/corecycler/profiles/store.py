@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import fcntl
 import json
 import logging
 import os
 import tempfile
+import threading
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -458,6 +460,10 @@ def rename_references(directory: Path | None, old: str, new: str) -> None:
 # --- one-time copy of the old workload profiles -------------------------------------
 
 
+_MIGRATE_LOCK = threading.Lock()
+LOCK_NAME = ".workloads.migrate.lock"
+
+
 def migrate(
     directory: Path | None = None,
     legacy_base: Path | None = None,
@@ -472,9 +478,34 @@ def migrate(
     records the name it came from, so a run cut short continues where it
     stopped and never copies a profile twice. The marker file beside
     workloads.json is written last. Returns a message when something was
-    copied or the old file could not be read, else None.
+    copied or the old file could not be read, else None. One copy runs at a
+    time (a thread lock, and a lock file for other processes).
     """
     legacy = legacy_base or profiles_dir()
+    if (legacy / MARKER_NAME).exists():
+        return None
+    with _MIGRATE_LOCK:
+        lock = None
+        try:
+            mkdir_for_user(legacy)
+            lock = open(legacy / LOCK_NAME, "a")  # noqa: SIM115 - held until the copy is done
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as e:
+            log.info("profile copy lock not taken: %s", e)
+        try:
+            return _migrate(directory, legacy, legacy_base, results, target)
+        finally:
+            if lock is not None:
+                lock.close()
+
+
+def _migrate(
+    directory: Path | None,
+    legacy: Path,
+    legacy_base: Path | None,
+    results: Iterable[TuningResult] | None,
+    target: dict | None,
+) -> str | None:
     marker = legacy / MARKER_NAME
     if marker.exists():
         return None

@@ -325,3 +325,19 @@ def test_extra_apu_settings_keep_zensmu_soft_limits():
     assert wl._extreme(("apu", "set", "--stapm", "140"), False)
     assert not wl._extreme(("apu", "set", "--tdc-soc", "300"), False)
     assert wl._extreme(("apu", "set", "--tdc-soc", "300"), True)
+
+
+def test_two_copies_at_once_make_one_set_of_profiles(home):
+    import threading
+
+    legacy, prof_dir = home
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(store.migrate(prof_dir, legacy, RESULTS))) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(1 for m in out if m and m.startswith("Copied")) == 1
+    assert not [m for m in out if m and "not" in m]
+    names = [e.name for e in store.list_entries(prof_dir)]
+    assert len(names) == len(set(names))

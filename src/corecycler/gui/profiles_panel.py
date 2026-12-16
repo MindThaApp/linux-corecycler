@@ -143,7 +143,7 @@ class _Section(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         self.toggle = QToolButton()
         self.toggle.setCheckable(True)
-        self.toggle.setText(title)
+        self.toggle.setText(title.replace("&", "&&"))
         self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toggle.setStyleSheet("QToolButton { border: none; font-weight: bold; }")
         v.addWidget(self.toggle)
