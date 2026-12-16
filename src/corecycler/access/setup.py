@@ -49,6 +49,13 @@ os.makedirs(d, mode=0o755, exist_ok=True)
 st = os.lstat(d)
 if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     sys.exit("zenwatt: " + d + " is not a root-owned directory; nothing installed")
+dest = d + "/zenwatt-helper"
+if os.path.lexists(dest):
+    st = os.lstat(dest)
+    with open(dest, "rb") as f:
+        ours = stat.S_ISREG(st.st_mode) and b"Managed by zenwatt-helper" in f.read(1 << 20)
+    if not ours:
+        sys.exit("zenwatt: " + dest + " exists and was not installed by ZenWatt; nothing installed")
 tmp = d + "/.zenwatt-helper.new"
 if os.path.lexists(tmp):
     os.unlink(tmp)
@@ -58,8 +65,8 @@ with os.fdopen(fd, "wb") as f:
     f.flush()
     os.fsync(f.fileno())
 os.chmod(tmp, 0o755)
-os.replace(tmp, d + "/zenwatt-helper")
-os.execv(d + "/zenwatt-helper", [d + "/zenwatt-helper", "install"])
+os.replace(tmp, dest)
+os.execv(dest, [dest, "install"])
 """
 
 
