@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+EDITOR_TITLE = "Saved in profile (applies when the profile is applied)"
 log = logging.getLogger(__name__)
 
 YES = QMessageBox.StandardButton.Yes
@@ -178,12 +179,15 @@ class ProfilesPanel(QGroupBox):
         )
         ig = QHBoxLayout()
         ig.addWidget(self._igpu_auto)
-        ig.addWidget(self._igpu_mhz)
+        # Red while the persistent iGPU startup cap would set this value back.
+        igpu_row = limit_hint.with_igpu_hint(self._igpu_mhz)
+        self._igpu_auto.toggled.connect(igpu_row.update_hint)
+        ig.addWidget(igpu_row)
         for label, w in (
             ("Name", self._name),
             ("CPU result", self._cpu),
             ("GPU result", self._gpu),
-            ("Fmax", self._fmax),
+            ("Fmax", limit_hint.with_fmax_hint(self._fmax)),
             ("iGPU cap", ig),
             ("STAPM", limit_hint.with_hint(self._stapm, "stapm")),
             ("Slow PPT", limit_hint.with_hint(self._slow, "slow")),
@@ -193,11 +197,20 @@ class ProfilesPanel(QGroupBox):
             ("Cores", self._cores),
         ):
             form.addRow(label, w)
-        v.addLayout(form)
+        # These values only reach the chip when the profile is applied; the
+        # live boxes further down (Live on the chip) change it at once.
+        self._editor_box = QGroupBox(EDITOR_TITLE)
+        self._editor_box.setToolTip(
+            "Editing these values only changes the saved profile. Press Save, then Apply above to send "
+            "the profile to the chip. To change the chip right now use Live on the chip further down."
+        )
+        ev = QVBoxLayout(self._editor_box)
+        ev.addLayout(form)
         row = QHBoxLayout()
-        _btn("Save", "Save the editor values into the selected profile.", self._save, row)
+        _btn("Save", "Save the editor values into the selected profile (nothing changes on the chip).", self._save, row)
         row.addStretch()
-        v.addLayout(row)
+        ev.addLayout(row)
+        v.addWidget(self._editor_box)
 
         v.addWidget(QLabel("Auto-switch"))
         self._auto = QCheckBox("Switch profiles automatically")
@@ -232,10 +245,17 @@ class ProfilesPanel(QGroupBox):
             rows = self._rows() if self._rows else None
             results = res.list_results(base=self._base, rows=rows)
             st = self._igpu.read()
-            return results, (st.range_max if st else None)
+            try:
+                boot = limit_hint._read_igpu_boot()
+            except Exception as e:  # a hint only
+                log.info("iGPU startup cap status unreadable: %s", e)
+                boot = None
+            return results, (st.range_max if st else None), boot
 
         def done(out) -> None:
-            self._results, self._card_max = out
+            self._results, self._card_max, boot = out
+            if boot is not None:  # an unreadable status keeps the last one known
+                limit_hint.set_igpu_boot(boot)
             self._fill_results()
             self._fill_profiles(select)
             self._fill_auto()

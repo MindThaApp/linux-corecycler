@@ -33,8 +33,14 @@ def _igpu():
 
 def _zen():
     z = MagicMock()
-    z.run_write.return_value = (True, "ok")
     z.pbo_get.return_value = MagicMock(fmax_mhz=4800.0)
+
+    def run_write(args, **_kw):  # the read-back follows an Fmax write
+        if "--fmax" in args:
+            z.pbo_get.return_value = MagicMock(fmax_mhz=float(args[args.index("--fmax") + 1]))
+        return True, "ok"
+
+    z.run_write.side_effect = run_write
     z.telemetry.return_value = None
     return z
 

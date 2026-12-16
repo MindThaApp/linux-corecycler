@@ -1,9 +1,23 @@
-"""Temporary per-CPU clock caps through cpufreq ``scaling_max_freq``.
+"""Per-CPU clock caps through cpufreq ``scaling_max_freq``.
 
-The only writer of cpufreq limits in the app. Every original value is recorded
-in a small JSON file BEFORE the first write, so a cap can always be undone:
-by :meth:`FreqCapper.restore` after the capped segment, by the stop/abort and
+The only writer of cpufreq limits in the app. Two kinds of cap share one
+record so they always compose:
+
+* test caps (tuner clock steps, wobble, sweep): ``apply``/``retarget`` for a
+  segment, undone by :meth:`FreqCapper.restore` when it ends;
+* a clock ceiling (``set_ceiling``): the Linux half of an Fmax below the
+  firmware floor, kept until Fmax is raised, reset, or found stale.
+
+Every CPU's original value is recorded in a small JSON file BEFORE the first
+write, so a cap can always be undone: at segment end, by the stop/abort and
 exit paths, and at the next start if the app died while a cap was live.
+
+cpufreq applies a write to ``scaling_max_freq`` through a queued policy
+update, so a read straight after a write can still show the old value. Every
+write therefore waits until the read-back settles, and a restore that does
+not settle keeps its record: a stale read must never be taken as an original.
+A value is accepted within one driver step of the target (amd-pstate rounds
+to its performance steps) and what the driver actually set is recorded.
 
 A cap that cannot be written, or that the driver does not honour, is refused:
 the caller runs uncapped and nothing is left changed.
@@ -16,17 +30,31 @@ import json
 import logging
 import os
 import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 log = logging.getLogger(__name__)
 
 SYSFS_CPU = Path("/sys/devices/system/cpu")
 
-# Read-back slack for drivers that round the written limit to a supported step.
+# Read-back slack for drivers that round the written limit to a supported step;
+# raised to one performance step where the driver reports its scale.
 _HONOUR_SLACK_KHZ = 25_000
 
-# One lock for every instance: they share the sysfs files and the state file.
-_LOCK = threading.Lock()
+# How long a write may take to show in the read-back (queued policy update).
+SETTLE_S = 1.5
+POLL_S = 0.01
+
+# One lock for every instance in this process: they share the sysfs files and
+# the record. A file lock beside the record covers other processes (the GUI
+# and the background service); it is taken once per thread, re-entrantly.
+_LOCK = threading.RLock()
+_DEPTH = 0
 
 
 def default_state_path() -> Path:
@@ -41,16 +69,58 @@ def target_khz(max_khz: int, min_khz: int, pct: int) -> int:
     return max(max_khz * pct // 100, min_khz)
 
 
+def _boot_id() -> str:
+    from corecycler.smu.driver import _read_boot_id
+
+    return _read_boot_id()
+
+
+@dataclass
+class _Record:
+    originals: dict[int, int] = field(default_factory=dict)  # value before any cap
+    tests: dict[int, int] = field(default_factory=dict)  # live test cap targets
+    driver: dict[int, int] = field(default_factory=dict)  # what the driver set last
+    ceiling: int | None = None  # clock ceiling in kHz (Fmax below the floor)
+    boot_id: str = ""
+
+    def effective(self, cpu: int) -> int:
+        vals = [self.originals[cpu]]
+        if self.ceiling:
+            vals.append(self.ceiling)
+        if cpu in self.tests:
+            vals.append(self.tests[cpu])
+        return min(vals)
+
+
+def _int_map(raw: object) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for cpu, khz in raw.items() if isinstance(raw, dict) else ():
+        if str(cpu).isdigit() and isinstance(khz, int) and not isinstance(khz, bool) and khz > 0:
+            out[int(cpu)] = khz
+    return out
+
+
 class FreqCapper:
     """Caps and restores ``scaling_max_freq`` for a set of logical CPUs."""
 
-    def __init__(self, sysfs_base: Path = SYSFS_CPU, state_file: Path | None = None) -> None:
+    def __init__(
+        self,
+        sysfs_base: Path = SYSFS_CPU,
+        state_file: Path | None = None,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._base = Path(sysfs_base)
         self._state_file = state_file
+        self._sleep = sleep
+        self.settle_s = SETTLE_S
+        self.poll_s = POLL_S
 
     @property
     def state_file(self) -> Path:
         return self._state_file or default_state_path()
+
+    # --- sysfs ------------------------------------------------------------
 
     def _file(self, cpu: int, name: str) -> Path:
         return self._base / f"cpu{cpu}" / "cpufreq" / name
@@ -62,35 +132,124 @@ class FreqCapper:
         with open(self._file(cpu, "scaling_max_freq"), "w") as f:
             f.write(str(value))
 
-    def _load(self) -> dict[int, int]:
+    def tolerance(self, cpu: int) -> int:
+        """Read-back slack: one amd-pstate performance step, at least 25 MHz."""
+        try:
+            step = -(-self._read(cpu, "cpuinfo_max_freq") // self._read(cpu, "amd_pstate_highest_perf"))
+        except (OSError, ValueError, ZeroDivisionError):
+            return _HONOUR_SLACK_KHZ
+        return max(_HONOUR_SLACK_KHZ, step)
+
+    def _write_settled(self, cpu: int, value: int) -> int:
+        """Write, then wait until the read-back shows it (within one step).
+        Returns the last value read; OSError/ValueError propagate."""
+        tol = self.tolerance(cpu)
+        self._write(cpu, value)
+        deadline = time.monotonic() + self.settle_s
+        # Bounded by count too: never spin on a clock that does not move.
+        polls = int(self.settle_s / self.poll_s) + 1 if self.poll_s > 0 else 100
+        for _ in range(polls):
+            got = self._read(cpu, "scaling_max_freq")
+            if abs(got - value) <= tol or time.monotonic() >= deadline:
+                break
+            self._sleep(self.poll_s)
+        return got
+
+    def all_cpus(self) -> list[int]:
+        """Every CPU with a cpufreq ``scaling_max_freq`` (online CPUs)."""
+        out = []
+        with contextlib.suppress(OSError):
+            for d in self._base.iterdir():
+                num = d.name[3:]
+                if d.name.startswith("cpu") and num.isdigit() and (d / "cpufreq" / "scaling_max_freq").exists():
+                    out.append(int(num))
+        return sorted(out)
+
+    # --- record -----------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        global _DEPTH
+        with _LOCK:
+            fd = None
+            if _DEPTH == 0:
+                try:
+                    lock = self.state_file.with_suffix(".lock")
+                    lock.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o644)
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except OSError as e:  # the thread lock still holds
+                    log.debug("clock-cap file lock unavailable: %s", e)
+            _DEPTH += 1
+            try:
+                yield
+            finally:
+                _DEPTH -= 1
+                if fd is not None:
+                    os.close(fd)
+
+    def _load(self) -> _Record:
         try:
             raw = json.loads(self.state_file.read_text())
         except FileNotFoundError:
-            return {}
+            return _Record()
         except (OSError, ValueError) as e:
             log.error("cannot read clock-cap record %s: %s", self.state_file, e)
-            return {}
-        caps = raw.get("scaling_max_freq", {}) if isinstance(raw, dict) else {}
-        out: dict[int, int] = {}
-        for cpu, khz in caps.items() if isinstance(caps, dict) else ():
-            if str(cpu).isdigit() and isinstance(khz, int) and not isinstance(khz, bool) and khz > 0:
-                out[int(cpu)] = khz
-        return out
+            return _Record()
+        if not isinstance(raw, dict):
+            return _Record()
+        rec = _Record(
+            originals=_int_map(raw.get("scaling_max_freq")),
+            tests=_int_map(raw.get("test_caps")),
+            driver=_int_map(raw.get("driver_set")),
+            boot_id=str(raw.get("boot_id") or ""),
+        )
+        ceiling = raw.get("ceiling_khz")
+        if isinstance(ceiling, int) and not isinstance(ceiling, bool) and ceiling > 0:
+            rec.ceiling = ceiling
+        # A cap without its original cannot be undone, so it is not trusted.
+        rec.tests = {c: v for c, v in rec.tests.items() if c in rec.originals}
+        rec.driver = {c: v for c, v in rec.driver.items() if c in rec.originals}
+        return rec
 
-    def _save(self, caps: dict[int, int]) -> None:
+    def _save(self, rec: _Record) -> None:
         from corecycler.config.paths import atomic_write
 
         path = self.state_file
-        if not caps:
+        if not rec.originals:
             path.unlink(missing_ok=True)
             return
+        data: dict = {"scaling_max_freq": {str(c): v for c, v in sorted(rec.originals.items())}}
+        if rec.tests:
+            data["test_caps"] = {str(c): v for c, v in sorted(rec.tests.items())}
+        if rec.ceiling:
+            data["ceiling_khz"] = rec.ceiling
+        if rec.driver:
+            data["driver_set"] = {str(c): v for c, v in sorted(rec.driver.items())}
+        if rec.boot_id:
+            data["boot_id"] = rec.boot_id
         path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(path, json.dumps({"scaling_max_freq": {str(c): v for c, v in sorted(caps.items())}}))
+        atomic_write(path, json.dumps(data))
 
     def has_recorded(self) -> bool:
-        """True while a cap is recorded as live (not yet restored)."""
-        with _LOCK:
-            return bool(self._load())
+        """True while any cap or ceiling is recorded as live (not yet restored)."""
+        with self._locked():
+            return bool(self._load().originals)
+
+    def applied(self) -> dict[int, int]:
+        """What the driver set for each capped CPU at the last write."""
+        with self._locked():
+            return dict(self._load().driver)
+
+    def ceiling_khz(self) -> int | None:
+        """The recorded clock ceiling, or None."""
+        with self._locked():
+            rec = self._load()
+            return rec.ceiling if rec.originals else None
+
+    # --- caps -------------------------------------------------------------
 
     def refusal(self, cpus: tuple[int, ...] | list[int]) -> str | None:
         """Why these CPUs cannot be capped, or None when they can."""
@@ -106,114 +265,216 @@ class FreqCapper:
                 return f"cpu{cpu} scaling_max_freq is not writable"
         return None
 
-    def apply(self, cpus: tuple[int, ...] | list[int], pct: int) -> str | None:
+    def _floor(self, cpu: int) -> int:
+        floor = self._read(cpu, "cpuinfo_min_freq")
+        with contextlib.suppress(OSError, ValueError):  # optional file
+            floor = max(floor, self._read(cpu, "scaling_min_freq"))
+        return floor
+
+    def _enforce(self, rec: _Record, cpus) -> str | None:
+        """Write each CPU's effective limit; the reason the first one failed."""
+        for cpu in cpus:
+            want = rec.effective(cpu)
+            try:
+                got = self._write_settled(cpu, want)
+            except (OSError, ValueError) as e:
+                return f"cpu{cpu} scaling_max_freq write failed ({e})"
+            rec.driver[cpu] = got
+            if got > want + self.tolerance(cpu):
+                return f"cpu{cpu} driver did not honour scaling_max_freq ({got} kHz after writing {want} kHz)"
+        return None
+
+    def _cap(self, cpus, pct: int, cancel: threading.Event | None) -> str | None:
+        reason = self.refusal(cpus)
+        if reason:
+            return reason
+        with self._locked():
+            # Checked under the lock: once a stop is asked for, and the
+            # caller's restore follows, nothing more is written.
+            if cancel is not None and cancel.is_set():
+                return "stopped"
+            rec = self._load()
+            for cpu in cpus:
+                # A CPU already recorded keeps its true original, not a value
+                # an earlier cap left behind.
+                if cpu not in rec.originals:
+                    rec.originals[cpu] = self._read(cpu, "scaling_max_freq")
+                rec.tests[cpu] = target_khz(self._read(cpu, "cpuinfo_max_freq"), self._floor(cpu), pct)
+            rec.boot_id = rec.boot_id or _boot_id()
+            try:
+                self._save(rec)
+            except OSError as e:
+                return f"cannot record original clock limits ({e})"
+            reason = self._enforce(rec, cpus)
+            with contextlib.suppress(OSError):
+                self._save(rec)
+            return reason
+
+    def apply(self, cpus: tuple[int, ...] | list[int], pct: int, cancel: threading.Event | None = None) -> str | None:
         """Cap ``cpus`` to ``pct`` % of their maximum clock.
 
         Returns None when the cap is live, or the reason it was refused. A
         refusal leaves every CPU at the value it had before the call.
         """
-        reason = self.refusal(cpus)
-        if reason:
-            return reason
-        with _LOCK:
-            caps = self._load()
-            plan: dict[int, int] = {}
-            for cpu in cpus:
-                current = self._read(cpu, "scaling_max_freq")
-                floor = self._read(cpu, "cpuinfo_min_freq")
-                with contextlib.suppress(OSError, ValueError):  # optional file
-                    floor = max(floor, self._read(cpu, "scaling_min_freq"))
-                target = target_khz(self._read(cpu, "cpuinfo_max_freq"), floor, pct)
-                # A CPU already recorded keeps its true original, not a value
-                # an unrestored earlier cap left behind.
-                caps.setdefault(cpu, current)
-                if target < current:
-                    plan[cpu] = target
-            try:
-                self._save(caps)
-            except OSError as e:
-                return f"cannot record original clock limits ({e})"
-            for cpu, target in plan.items():
-                try:
-                    self._write(cpu, target)
-                    got = self._read(cpu, "scaling_max_freq")
-                except (OSError, ValueError) as e:
-                    reason = f"cpu{cpu} scaling_max_freq write failed ({e})"
-                    break
-                if got > target + _HONOUR_SLACK_KHZ:
-                    reason = f"cpu{cpu} driver did not honour scaling_max_freq ({got} kHz after writing {target} kHz)"
-                    break
-        if reason:
-            self.restore()
-            return reason
-        return None
+        reason = self._cap(cpus, pct, cancel)
+        if reason and reason != "stopped":
+            self.restore(cpus)
+        return reason
 
-    def retarget(self, cpus: tuple[int, ...] | list[int], pct: int) -> str | None:
+    def retarget(
+        self, cpus: tuple[int, ...] | list[int], pct: int, cancel: threading.Event | None = None
+    ) -> str | None:
         """Move the cap of ``cpus`` to ``pct`` % of their maximum, up or down,
         never above the recorded original. Records originals first like
         :meth:`apply`. None when the cap is live, else the reason it failed
-        (the caller restores)."""
-        reason = self.refusal(cpus)
-        if reason:
-            return reason
-        with _LOCK:
-            caps = self._load()
-            for cpu in cpus:
-                caps.setdefault(cpu, self._read(cpu, "scaling_max_freq"))
-            try:
-                self._save(caps)
-            except OSError as e:
-                return f"cannot record original clock limits ({e})"
-            for cpu in cpus:
-                floor = self._read(cpu, "cpuinfo_min_freq")
-                with contextlib.suppress(OSError, ValueError):
-                    floor = max(floor, self._read(cpu, "scaling_min_freq"))
-                target = min(target_khz(self._read(cpu, "cpuinfo_max_freq"), floor, pct), caps[cpu])
-                try:
-                    self._write(cpu, target)
-                    got = self._read(cpu, "scaling_max_freq")
-                except (OSError, ValueError) as e:
-                    return f"cpu{cpu} scaling_max_freq write failed ({e})"
-                if got > target + _HONOUR_SLACK_KHZ:
-                    return f"cpu{cpu} driver did not honour scaling_max_freq ({got} kHz after writing {target} kHz)"
-        return None
+        (the caller restores). With ``cancel`` set nothing is written."""
+        return self._cap(cpus, pct, cancel)
 
-    def restore(self) -> bool:
-        """Write back every recorded original. True when nothing stays capped.
+    def _undo(self, rec: _Record, cpus) -> list[int]:
+        """Write each CPU back to its limit without test caps and drop the
+        CPUs that are back at their original. Returns the CPUs that failed;
+        they stay recorded so the next restore retries them."""
+        failed = []
+        for cpu in cpus:
+            want = rec.effective(cpu)
+            try:
+                got = self._write_settled(cpu, want)
+            except (OSError, ValueError) as e:
+                log.error("cpu%d: restoring scaling_max_freq to %d kHz failed: %s", cpu, want, e)
+                failed.append(cpu)
+                continue
+            if abs(got - want) > self.tolerance(cpu):
+                # Not settled: a later read could be taken for the original.
+                log.error("cpu%d: scaling_max_freq reads %d kHz after restoring %d kHz", cpu, got, want)
+                failed.append(cpu)
+                continue
+            if want >= rec.originals[cpu]:
+                rec.originals.pop(cpu)
+                rec.driver.pop(cpu, None)
+            else:
+                rec.driver[cpu] = got
+        return failed
+
+    def restore(self, cpus: tuple[int, ...] | list[int] | None = None) -> bool:
+        """Undo the test caps of ``cpus`` (all when None). True when every one
+        is back. A clock ceiling stays in force (see :meth:`clear_ceiling`).
 
         Safe to call at any time and from any path (segment end, stop, abort,
         exit, start-up): with no record it does nothing.
         """
-        with _LOCK:
-            caps = self._load()
-            if not caps:
+        with self._locked():
+            rec = self._load()
+            if not rec.originals:
                 return True
-            left: dict[int, int] = {}
-            for cpu, original in caps.items():
-                try:
-                    self._write(cpu, original)
-                except OSError as e:
-                    log.error("cpu%d: restoring scaling_max_freq to %d kHz failed: %s", cpu, original, e)
-                    left[cpu] = original
+            todo = sorted(rec.originals if cpus is None else set(cpus) & set(rec.originals))
+            for cpu in todo:
+                rec.tests.pop(cpu, None)
+            failed = self._undo(rec, todo)
+            if not rec.originals:
+                rec.ceiling = None
             try:
-                self._save(left)
+                self._save(rec)
             except OSError as e:
                 log.error("cannot update clock-cap record %s: %s", self.state_file, e)
-            if left:
+            if failed:
                 return False
-            log.info("restored scaling_max_freq on cpu %s", ",".join(str(c) for c in sorted(caps)))
+            if todo:
+                log.info("restored scaling_max_freq on cpu %s", ",".join(str(c) for c in todo))
             return True
 
+    # --- clock ceiling ----------------------------------------------------
 
-def restore_stale(capper: FreqCapper | None = None) -> str | None:
+    def set_ceiling(self, khz: int, cpus: list[int] | None = None) -> str | None:
+        """Hold every CPU at or below ``khz``. None when live, else the reason
+        (then nothing stays capped by the ceiling)."""
+        cpus = cpus if cpus is not None else self.all_cpus()
+        reason = self.refusal(cpus)
+        if reason:
+            return reason
+        with self._locked():
+            rec = self._load()
+            for cpu in cpus:
+                if cpu not in rec.originals:
+                    rec.originals[cpu] = self._read(cpu, "scaling_max_freq")
+            rec.ceiling = max(int(khz), *(self._floor(c) for c in cpus))
+            rec.boot_id = _boot_id()
+            try:
+                self._save(rec)
+            except OSError as e:
+                return f"cannot record original clock limits ({e})"
+            reason = self._enforce(rec, cpus)
+            with contextlib.suppress(OSError):
+                self._save(rec)
+        if reason:
+            self.clear_ceiling()
+        else:
+            log.info("clock ceiling %d kHz on cpu %s", rec.ceiling, ",".join(map(str, cpus)))
+        return reason
+
+    def clear_ceiling(self) -> bool:
+        """Lift the clock ceiling; test caps stay. True when it is gone."""
+        with self._locked():
+            rec = self._load()
+            if not rec.ceiling:
+                return True
+            rec.ceiling = None
+            failed = self._undo(rec, sorted(rec.originals))
+            try:
+                self._save(rec)
+            except OSError as e:
+                log.error("cannot update clock-cap record %s: %s", self.state_file, e)
+            if failed:
+                return False
+            log.info("clock ceiling lifted")
+            return True
+
+    def restore_all(self) -> bool:
+        """Undo every test cap and the ceiling (panic, reset, stale record)."""
+        with self._locked():
+            rec = self._load()
+            if rec.ceiling:
+                rec.ceiling = None
+                with contextlib.suppress(OSError):
+                    self._save(rec)
+            return self.restore()
+
+
+def _ceiling_still_valid(ceiling_khz: int) -> bool:
+    from corecycler.power import fmax_floor
+
+    return fmax_floor.ceiling_still_valid(ceiling_khz)
+
+
+def restore_stale(capper: FreqCapper | None = None, keep_ceiling: Callable[[int], bool] | None = None) -> str | None:
     """Start-up guard: undo caps an earlier run left live (crash, kill).
 
-    Call once the single-instance lock is held. Returns a line for the log
-    when a stale cap was found, None when there was nothing to undo.
+    Test caps are always undone. A clock ceiling is kept only while it still
+    stands for a live Fmax (same boot, and ``keep_ceiling`` agrees); otherwise
+    it is lifted too. Call once the single-instance lock is held. Returns a
+    line for the log, None when there was nothing to undo.
     """
     capper = capper or FreqCapper()
-    if not capper.has_recorded():
+    with capper._locked():
+        rec = capper._load()
+    if not rec.originals:
         return None
-    if capper.restore():
-        return "Restored CPU clock limits (scaling_max_freq) left capped by an earlier run."
-    return f"CPU clock limits left capped by an earlier run could not be restored; see {capper.state_file}."
+    failed = f"CPU clock limits left capped by an earlier run could not be restored; see {capper.state_file}."
+    if rec.ceiling:
+        keep = False
+        if rec.boot_id == _boot_id():
+            try:
+                keep = (keep_ceiling or _ceiling_still_valid)(rec.ceiling)
+            except Exception as e:  # unknown: lift it, uncapped is the safe side
+                log.warning("cannot check the clock ceiling: %s", e)
+        if not keep:
+            if capper.restore_all():
+                return f"Lifted the CPU clock limit {rec.ceiling // 1000} MHz: its Fmax is no longer in force."
+            return failed
+    if not capper.restore():
+        return failed
+    lines = []
+    if rec.tests or not rec.ceiling:
+        lines.append("Restored CPU clock limits (scaling_max_freq) left capped by an earlier run.")
+    if rec.ceiling:
+        lines.append(f"CPU clock limit {rec.ceiling // 1000} MHz (Fmax below the firmware floor) kept in force.")
+    return " ".join(lines) or None

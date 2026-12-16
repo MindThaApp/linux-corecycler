@@ -1,0 +1,201 @@
+"""Fmax below the firmware floor: SMU at the floor plus a Linux clock limit."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from corecycler.engine import freq_cap
+from corecycler.engine.freq_cap import FreqCapper, restore_stale
+from corecycler.power import board_limits, fmax_floor
+from corecycler.power.zensmu import PboInfo
+from corecycler.profiles import results as res
+from corecycler.profiles import workload as wl
+
+MAX = 5_187_500
+CPUS = (0, 1, 16, 17)
+
+
+class FakeZen:
+    """An SMU that never takes an Fmax below its floor."""
+
+    dry_run = False
+
+    def __init__(self, floor: float = 4150.0):
+        self.floor = floor
+        self.fmax = 5187.0
+        self.calls: list[tuple] = []
+
+    def run_write(self, args, allow_extreme=False, preview=False):
+        self.calls.append((tuple(args), preview))
+        if not preview and "--fmax" in args:
+            self.fmax = max(float(args[args.index("--fmax") + 1]), self.floor)
+        if not preview and list(args[:2]) in (["pbo", "reset"], ["reset", "--stock"]):
+            self.fmax = 5187.0
+        return True, "ok"
+
+    def pbo_get(self):
+        return PboInfo(fmax_mhz=self.fmax)
+
+    def fmax_writes(self):
+        return [a[a.index("--fmax") + 1] for a, pv in self.calls if "--fmax" in a and not pv]
+
+
+@pytest.fixture
+def sysfs(tmp_path):
+    base = tmp_path / "cpu"
+    for cpu in CPUS:
+        d = base / f"cpu{cpu}" / "cpufreq"
+        d.mkdir(parents=True)
+        (d / "cpuinfo_max_freq").write_text(f"{MAX}\n")
+        (d / "cpuinfo_min_freq").write_text("625000\n")
+        (d / "scaling_min_freq").write_text("2000000\n")
+        (d / "scaling_max_freq").write_text(f"{MAX}\n")
+    return base
+
+
+@pytest.fixture
+def capper(sysfs, tmp_path):
+    return FreqCapper(sysfs, tmp_path / "caps.json")
+
+
+def maxes(base):
+    return {c: int((base / f"cpu{c}" / "cpufreq" / "scaling_max_freq").read_text()) for c in CPUS}
+
+
+class TestFloor:
+    def test_a_clamped_read_back_teaches_the_floor_beside_the_power_ceilings(self):
+        assert fmax_floor.learn(4000, 4150.0) == 4150
+        assert board_limits.load()[fmax_floor.FLOOR_KEY] == 4150
+        assert fmax_floor.floor_mhz() == 4150
+
+    def test_an_honoured_value_below_the_known_floor_forgets_it(self):
+        fmax_floor.learn(4000, 4150.0)
+        assert fmax_floor.learn(3900, 3900.0) is None
+        assert fmax_floor.floor_mhz() is None
+
+    def test_split_and_hint(self):
+        assert fmax_floor.split(3550, 4150) == (4150, 3550)
+        assert fmax_floor.split(4150, 4150) == (4150, None)
+        assert fmax_floor.split(3550, None) == (3550, None)
+        assert fmax_floor.hint(3550, 4150) == "Firmware floor 4150 MHz; Linux clock limit used for 3550"
+        assert fmax_floor.hint(4200, 4150) is None
+
+
+class TestApplyFmax:
+    def test_first_request_below_the_floor_learns_it_and_caps_linux(self, capper, sysfs):
+        zen = FakeZen()
+        r = fmax_floor.apply_fmax(zen, 4000, capper)
+        assert r.ok and r.limit_mhz == 4000 and "firmware floor 4150" in r.message
+        assert fmax_floor.floor_mhz() == 4150
+        assert set(maxes(sysfs).values()) == {4_000_000}
+
+    def test_known_floor_sets_the_smu_to_the_floor(self, capper, sysfs):
+        fmax_floor.learn(4000, 4150.0)
+        zen = FakeZen()
+        r = fmax_floor.apply_fmax(zen, 3550, capper)
+        assert r.ok and r.limit_mhz == 3550
+        assert zen.fmax_writes() == ["4150"]
+        assert set(maxes(sysfs).values()) == {3_550_000}
+        assert capper.ceiling_khz() == 3_550_000
+
+    def test_raising_to_the_floor_or_above_lifts_the_limit(self, capper, sysfs):
+        zen = FakeZen()
+        fmax_floor.apply_fmax(zen, 3550, capper)
+        r = fmax_floor.apply_fmax(zen, 4800, capper)
+        assert r.ok and r.limit_mhz is None
+        assert set(maxes(sysfs).values()) == {MAX}
+        assert not capper.has_recorded()
+
+    def test_reset_lifts_the_limit(self, capper, sysfs):
+        fmax_floor.apply_fmax(FakeZen(), 3550, capper)
+        assert fmax_floor.lift(capper)
+        assert set(maxes(sysfs).values()) == {MAX} and not capper.has_recorded()
+
+    def test_a_refused_linux_limit_leaves_nothing_capped(self, tmp_path):
+        r = fmax_floor.apply_fmax(FakeZen(), 3550, FreqCapper(tmp_path / "none", tmp_path / "c.json"))
+        assert not r.ok and "Linux clock limit 3550 MHz failed" in r.message
+
+    def test_dry_run_touches_no_cpu(self, capper, sysfs):
+        zen = FakeZen()
+        zen.dry_run = True
+        assert fmax_floor.apply_fmax(zen, 3550, capper).ok
+        assert set(maxes(sysfs).values()) == {MAX} and not capper.has_recorded()
+
+
+class TestComposesWithTestCaps:
+    def test_a_test_cap_under_the_ceiling_restores_to_the_ceiling(self, capper, sysfs):
+        fmax_floor.apply_fmax(FakeZen(), 3550, capper)
+        assert capper.apply((0, 16), 50) is None
+        assert maxes(sysfs)[0] == MAX // 2
+        assert capper.restore((0, 16))
+        assert set(maxes(sysfs).values()) == {3_550_000}
+        assert fmax_floor.lift(capper)
+        assert set(maxes(sysfs).values()) == {MAX}
+
+    def test_lifting_the_ceiling_keeps_a_live_test_cap(self, capper, sysfs):
+        fmax_floor.apply_fmax(FakeZen(), 3550, capper)
+        capper.apply((0, 16), 50)
+        assert fmax_floor.lift(capper)
+        assert maxes(sysfs)[0] == MAX // 2 and maxes(sysfs)[1] == MAX
+        assert capper.restore() and set(maxes(sysfs).values()) == {MAX}
+
+
+class TestStartup:
+    def test_kept_while_the_smu_still_sits_at_the_floor(self, capper, sysfs, tmp_path):
+        fmax_floor.apply_fmax(FakeZen(), 3550, capper)
+        msg = restore_stale(FreqCapper(sysfs, tmp_path / "caps.json"), keep_ceiling=lambda _k: True)
+        assert msg and "kept" in msg
+        assert set(maxes(sysfs).values()) == {3_550_000}
+
+    def test_lifted_when_the_fmax_no_longer_stands(self, capper, sysfs, tmp_path):
+        fmax_floor.apply_fmax(FakeZen(), 3550, capper)
+        msg = restore_stale(FreqCapper(sysfs, tmp_path / "caps.json"), keep_ceiling=lambda _k: False)
+        assert msg and "Lifted" in msg
+        assert set(maxes(sysfs).values()) == {MAX}
+
+    def test_lifted_after_a_reboot(self, capper, sysfs, tmp_path, monkeypatch):
+        fmax_floor.apply_fmax(FakeZen(), 3550, capper)
+        monkeypatch.setattr(freq_cap, "_boot_id", lambda: "another-boot")
+        restore_stale(FreqCapper(sysfs, tmp_path / "caps.json"), keep_ceiling=lambda _k: True)
+        assert set(maxes(sysfs).values()) == {MAX}
+
+    def test_still_valid_reads_the_live_fmax(self):
+        fmax_floor.learn(4000, 4150.0)
+        zen = FakeZen()
+        zen.fmax = 4150.0
+        assert fmax_floor.ceiling_still_valid(3_550_000, zen)
+        zen.fmax = 5187.0
+        assert not fmax_floor.ceiling_still_valid(3_550_000, zen)
+        assert not fmax_floor.ceiling_still_valid(4_200_000, FakeZen())
+
+    def test_sync_lifts_after_a_rollback_to_stock(self, capper, sysfs):
+        zen = FakeZen()
+        fmax_floor.apply_fmax(zen, 3550, capper)
+        zen.fmax = 5187.0  # rolled back
+        assert fmax_floor.sync(zen, capper)
+        assert set(maxes(sysfs).values()) == {MAX}
+
+
+class TestWorkloadProfile:
+    CPU = res.TuningResult("cpu-snap-1", "cpu", "T", offsets={"0": -20}, proven_fmax_mhz=4500.0)
+    GPU = res.TuningResult("gpu-1", "gpu", "G", offsets={"igpu": -8}, proven_igpu_mhz=2400)
+
+    def test_a_profile_below_the_floor_applies_the_same_way(self, capper, sysfs):
+        fmax_floor.learn(4000, 4150.0)
+        zen = FakeZen()
+        igpu = MagicMock()
+        igpu.set_max.return_value = (True, "ok")
+        igpu.reset.return_value = (True, "ok")
+        prof = wl.WorkloadProfile(
+            name="Sustained", cpu_result=self.CPU.id, gpu_result=self.GPU.id, fmax_mhz=3550, igpu_max_mhz=2400
+        )
+        results = [res.stock_result("cpu"), self.CPU, res.stock_result("gpu"), self.GPU]
+        plan = wl.plan_apply(prof, results)
+        step = next(s for s in plan.steps if s.fmax is not None)
+        assert "--fmax" in step.argv and step.argv[step.argv.index("--fmax") + 1] == "4150"
+        assert "Linux clock limit 3550" in step.label
+        rep = wl.apply(prof, zen, igpu, results, is_tuning=lambda: False, capper=capper)
+        assert rep.ok, rep.message
+        assert set(maxes(sysfs).values()) == {3_550_000}

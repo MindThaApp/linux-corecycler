@@ -210,6 +210,12 @@ def reapply_limits(
     lines: list[str] = []
 
     fmax = limits.get("fmax_mhz")
+    if fmax is not None:
+        from corecycler.power import fmax_floor
+
+        # Below the firmware floor the SMU takes (and reads back) the floor:
+        # that is the value the session ran at.
+        fmax = max(fmax, fmax_floor.floor_mhz() or 0)
     if fmax is not None and _differs(fmax, fmax_now, _FMAX_SLACK_MHZ):
         ok, msg = zen.run_write(zensmu.pbo_set_args({"fmax": round(fmax)}))
         if not ok:

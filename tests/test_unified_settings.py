@@ -90,7 +90,7 @@ def test_tuner_session_spins_use_shared_ranges(qapp):
 def test_advanced_group_collapsed_by_default(qapp):
     tab = _zensmu_tab()
     adv = tab._groups["advanced"]
-    assert adv.title() == "Advanced: set now (until reboot)"
+    assert adv.title() == "Live on the chip (applies now)"
     assert "override" in adv.toolTip()
     for key in ("apu", "pbo", "igpu_clock"):
         assert adv.isAncestorOf(tab._groups[key])

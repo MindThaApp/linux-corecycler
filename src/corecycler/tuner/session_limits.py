@@ -55,10 +55,17 @@ def apply_session_limits(cfg: TunerConfig, zen: ZenSmu | None = None) -> tuple[b
     lines: list[str] = []
     zen = zen or zs.ZenSmu()
     if cfg.session_fmax_mhz:
-        ok, msg = zen.run_write(zs.pbo_set_args({"fmax": cfg.session_fmax_mhz}))
+        from corecycler.power import fmax_floor
+
+        # The SMU alone (no Linux clock limit during tuning); the read-back
+        # teaches the firmware floor.
+        ok, msg, back = fmax_floor.write_fmax(zen, cfg.session_fmax_mhz)
         if not ok:
             return False, [f"Session Fmax {cfg.session_fmax_mhz} MHz could not be set: {msg}"]
-        lines.append(f"Session Fmax set to {cfg.session_fmax_mhz} MHz")
+        if back is not None and back > cfg.session_fmax_mhz + fmax_floor.SLACK_MHZ:
+            lines.append(f"Session Fmax {cfg.session_fmax_mhz} MHz is below the firmware floor: runs at {back:g} MHz")
+        else:
+            lines.append(f"Session Fmax set to {cfg.session_fmax_mhz} MHz")
     if cfg.session_power_w:
         ok, more = apply_power_limits(cfg.session_power_w, zen)
         lines += more

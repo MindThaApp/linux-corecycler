@@ -1045,7 +1045,7 @@ class TunerTab(QWidget):
         )
 
     def _build_session_limits_group(self) -> QGroupBox:
-        box = QGroupBox("Session clocks and limits")
+        box = QGroupBox("Session clocks and limits (applied when the session starts)")
         box.setToolTip(
             "Applied before the session starts and recorded with it: the tuned values\n"
             "are proven at these settings. A box you have not changed shows the value\n"
@@ -1065,7 +1065,8 @@ class TunerTab(QWidget):
         form.addRow("Use profile:", self._session_profile_combo)
         self._session_fmax_spin = _LeaveSpin(FMAX_MIN_MHZ, FMAX_MAX_MHZ, " MHz", 25)
         self._session_fmax_spin.setToolTip("Fmax (maximum boost clock) for this session; needs ZenSMU.")
-        form.addRow("Fmax:", self._session_fmax_spin)
+        # The session sets the SMU only: below the firmware floor it runs at the floor.
+        form.addRow("Fmax:", limit_hint.with_fmax_hint(self._session_fmax_spin, linux_limit=False))
         power_row = QHBoxLayout()
         self._session_power_spins = []
         for label, key in (("STAPM", "stapm"), ("Slow", "slow"), ("Fast", "fast")):

@@ -28,18 +28,18 @@ class RecordingCapper:
     def refusal(self, cpus):
         return self.refuse
 
-    def retarget(self, cpus, pct):
+    def retarget(self, cpus, pct, cancel=None):
         self.calls.append(("retarget", tuple(cpus), pct))
         if self.refuse:
             return self.refuse
         self.live = True
         return None
 
-    def apply(self, cpus, pct):
+    def apply(self, cpus, pct, cancel=None):
         self.calls.append(("apply", tuple(cpus), pct))
         self.live = True
 
-    def restore(self):
+    def restore(self, cpus=None):
         self.calls.append(("restore",))
         self.live = False
         return True

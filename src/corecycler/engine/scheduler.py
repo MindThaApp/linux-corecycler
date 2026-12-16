@@ -104,6 +104,7 @@ class CoreScheduler:
         self._current_core: int | None = None
         self._current_cycle: int = 0
         self._stop_event = threading.Event()
+        self._movers: list[ClockMover] = []
         self._thermal: ThermalWatch | None = None
 
         self.on_core_start: list = []
@@ -171,6 +172,10 @@ class CoreScheduler:
     def stop(self) -> None:
         self._stop_event.set()
         self.state = TestState.STOPPING
+        # A worker thread that is then killed never reaches its finally: the
+        # movers must not go on writing clock caps after the caller restores.
+        for mover in list(self._movers):
+            mover.cancel()
 
     force_stop = stop
 
@@ -322,6 +327,7 @@ class CoreScheduler:
         mover = None
         if self.clock_motion is not None and self.freq_cap is not None:
             mover = ClockMover(self.freq_cap, lane.cpus, self.clock_motion)
+            self._movers.append(mover)
         for seg in self.segments:
             if self._stop_event.is_set():
                 return None
@@ -343,7 +349,7 @@ class CoreScheduler:
                     cap_at_fail = mover.current_pct
                     mover.stop()
                     mover.current_pct = None
-                if capped and self.freq_cap is not None and not self.freq_cap.restore():
+                if capped and self.freq_cap is not None and not self.freq_cap.restore(lane.cpus):
                     log.error("core %d: clock cap restore failed after %s", lane.core_id, seg.label)
                 failed = verdict is not None and not verdict.passed
                 seg.workload.backend.cleanup(lane.work_dir, preserve_on_error=failed)
@@ -371,7 +377,7 @@ class CoreScheduler:
         if reason:
             mover.stop()
             if self.freq_cap is not None:
-                self.freq_cap.restore()
+                self.freq_cap.restore(lane.cpus)
             log.warning("core %d: moving clock cap refused, running uncapped: %s", lane.core_id, reason)
             return False
         return True
@@ -386,7 +392,7 @@ class CoreScheduler:
             reason = self.freq_cap.apply(lane.cpus, pct)
         except Exception as e:  # any fault here must leave the clock alone, not end the slot
             reason = f"unexpected error ({e})"
-            self.freq_cap.restore()
+            self.freq_cap.restore(lane.cpus)
         if reason:
             log.warning("core %d: %d%% clock cap refused, running uncapped: %s", lane.core_id, pct, reason)
             return False

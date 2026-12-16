@@ -1,0 +1,179 @@
+"""Fmax below the firmware floor.
+
+Some chips do not take an Fmax below a firmware floor: the SMU sets the floor
+instead (Strix Halo: asking for 4000 MHz gives 4150). The floor is learned
+from the read-back after a write and kept with the board's power ceilings
+(corecycler.power.board_limits).
+
+A lower request then runs as two halves: the SMU Fmax at the floor, plus a
+Linux clock limit (cpufreq ``scaling_max_freq`` on every CPU) at the
+requested value through FreqCapper, which records every original first. The
+Linux limit is lifted when Fmax is raised to or above the floor, on a reset,
+and at start-up when it no longer stands for a live Fmax.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from corecycler.power import board_limits
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from corecycler.engine.freq_cap import FreqCapper
+
+log = logging.getLogger(__name__)
+
+FLOOR_KEY = "fmax_floor_mhz"
+SLACK_MHZ = 25
+
+
+def floor_mhz(path: Path | None = None) -> int | None:
+    """The learned firmware Fmax floor, or None when none is known."""
+    return board_limits.load(path).get(FLOOR_KEY)
+
+
+def learn(requested: float, readback: float | None, path: Path | None = None) -> int | None:
+    """Update the floor from one write's read-back; returns the floor now known."""
+    known = floor_mhz(path)
+    if readback is None:
+        return known
+    if readback > requested + SLACK_MHZ:
+        floor = round(readback)
+        if floor != known:
+            log.info("Fmax %g MHz read back as %g MHz: firmware floor %d MHz", requested, readback, floor)
+            board_limits.remember(FLOOR_KEY, floor, path)
+        return floor
+    if known is not None and requested < known - SLACK_MHZ and readback <= requested + SLACK_MHZ:
+        # The firmware took a value below the floor we knew: it is gone.
+        board_limits.remember(FLOOR_KEY, None, path)
+        return None
+    return known
+
+
+def split(requested: int, floor: int | None) -> tuple[int, int | None]:
+    """(SMU Fmax, Linux clock limit or None) for a requested Fmax."""
+    if floor is not None and requested < floor:
+        return floor, requested
+    return requested, None
+
+
+def hint(requested: float, floor: int | None = None) -> str | None:
+    """The line shown beside an Fmax box below the floor, else None."""
+    floor = floor if floor is not None else floor_mhz()
+    if floor is None or requested >= floor:
+        return None
+    return f"Firmware floor {floor} MHz; Linux clock limit used for {requested:g}"
+
+
+def _capper() -> FreqCapper:
+    from corecycler.engine.freq_cap import FreqCapper
+
+    return FreqCapper()
+
+
+def read_fmax(zen) -> float | None:
+    """The live SMU Fmax, or None when it cannot be read."""
+    try:
+        pbo = zen.pbo_get()
+    except Exception as e:
+        log.info("Fmax read-back failed: %s", e)
+        return None
+    v = getattr(pbo, "fmax_mhz", None)
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def write_fmax(zen, mhz: int, allow_extreme: bool = False) -> tuple[bool, str, float | None]:
+    """The SMU half only: write, read back, learn the floor. (ok, msg, read-back)."""
+    from corecycler.power.zensmu import pbo_set_args
+
+    ok, msg = zen.run_write(pbo_set_args({"fmax": int(mhz)}), allow_extreme=allow_extreme)
+    if not ok:
+        return False, msg, None
+    back = read_fmax(zen)
+    learn(mhz, back)
+    return True, msg, back
+
+
+@dataclass(frozen=True)
+class FmaxResult:
+    ok: bool
+    message: str
+    smu_mhz: float | None = None  # the SMU Fmax read back
+    limit_mhz: int | None = None  # the Linux clock limit in force, or None
+
+
+def apply_fmax(zen, requested: float, capper: FreqCapper | None = None, allow_extreme: bool = False) -> FmaxResult:
+    """Set Fmax to ``requested``: below the floor, SMU at the floor plus the
+    Linux clock limit; at or above it, the SMU alone and no Linux limit."""
+    requested = round(requested)
+    smu, _limit = split(requested, floor_mhz())
+    ok, msg, back = write_fmax(zen, smu, allow_extreme)
+    if not ok:
+        return FmaxResult(False, msg)
+    return finish(zen, requested, smu, back, capper)
+
+
+def finish(zen, requested: int, smu: int, back: float | None, capper: FreqCapper | None = None) -> FmaxResult:
+    """The Linux half, after the SMU took ``smu`` and read back ``back``:
+    hold ``requested`` with a clock limit when the SMU sits above it, else
+    lift any limit."""
+    if getattr(zen, "dry_run", False) is True:
+        return FmaxResult(True, "dry run: nothing changed", back)
+    if back is not None:
+        # The read-back decides: a floor learned just now, or none after all.
+        limit = requested if back > requested + SLACK_MHZ else None
+    else:
+        limit = requested if smu > requested else None
+    capper = capper or _capper()
+    if limit is None:
+        if not capper.clear_ceiling():
+            return FmaxResult(False, f"Fmax {requested} MHz set; the Linux clock limit could not be lifted", back)
+        return FmaxResult(True, f"Fmax {requested} MHz", back)
+    floor = round(back) if back is not None else smu
+    reason = capper.set_ceiling(limit * 1000)
+    if reason:
+        return FmaxResult(
+            False, f"Fmax is at the firmware floor {floor} MHz; Linux clock limit {limit} MHz failed: {reason}", back
+        )
+    return FmaxResult(
+        True, f"Fmax {limit} MHz: firmware floor {floor} MHz plus Linux clock limit {limit} MHz", back, limit
+    )
+
+
+def limit_mhz(capper: FreqCapper | None = None) -> int | None:
+    """The Linux clock limit in force for a low Fmax, or None."""
+    khz = (capper or _capper()).ceiling_khz()
+    return khz // 1000 if khz else None
+
+
+def lift(capper: FreqCapper | None = None) -> bool:
+    """Reset path: drop the Linux clock limit. True when none stays."""
+    return (capper or _capper()).clear_ceiling()
+
+
+def ceiling_still_valid(ceiling_khz: int, zen=None) -> bool:
+    """True while the live SMU Fmax sits at the known floor and the limit is
+    below it: the request the limit stands for is still in force."""
+    floor = floor_mhz()
+    if floor is None or ceiling_khz // 1000 >= floor:
+        return False
+    if zen is None:
+        from corecycler.power.zensmu import ZenSmu
+
+        zen = ZenSmu()
+    back = read_fmax(zen)
+    return back is not None and abs(back - floor) <= SLACK_MHZ
+
+
+def sync(zen, capper: FreqCapper | None = None) -> bool:
+    """After a reset or rollback: lift the Linux limit when the live Fmax no
+    longer stands for it. True when nothing stale stays."""
+    capper = capper or _capper()
+    khz = capper.ceiling_khz()
+    if not khz or ceiling_still_valid(khz, zen):
+        return True
+    return capper.clear_ceiling()

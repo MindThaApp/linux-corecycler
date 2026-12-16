@@ -351,7 +351,7 @@ def panic(
 
     # 4. clock caps
     try:
-        ok = capper.restore()
+        ok = capper.restore_all()
         report.add(
             "CPU clock caps",
             ok,

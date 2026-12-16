@@ -1,23 +1,30 @@
-"""Red box and "max N W" beside a power box above the board's known ceiling.
+"""Red box and "max N W" beside a power box above the board's known ceiling,
+and the same for an Fmax box below the firmware's Fmax floor.
 
 Ceilings come from corecycler.power.board_limits (learned from zensmu clamp
-reports); a box with no known ceiling stays plain.
+reports), the floor from corecycler.power.fmax_floor; a box with nothing
+known stays plain.
 """
 
 from __future__ import annotations
 
+import logging
 import weakref
 
 from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QHBoxLayout, QLabel, QWidget
 
 from corecycler.gui.style import theme
-from corecycler.power import board_limits
+from corecycler.power import board_limits, fmax_floor
+
+log = logging.getLogger(__name__)
 
 _ROWS: weakref.WeakSet[HintRow] = weakref.WeakSet()
 
 
 class HintRow(QWidget):
     """The spin box with its hint label; use it where the box would go."""
+
+    TIP = "This board caps the limit here; a higher value is clamped to it."
 
     def __init__(self, spin: QAbstractSpinBox, field: str) -> None:
         super().__init__()
@@ -36,29 +43,115 @@ class HintRow(QWidget):
         lay.addWidget(self.frame, 1)
         self.hint = QLabel()
         self.hint.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;")
-        self.hint.setToolTip("This board caps the limit here; a higher value is clamped to it.")
+        self.hint.setToolTip(self.TIP)
         self.hint.hide()
         lay.addWidget(self.hint)
         spin.valueChanged.connect(self.update_hint)
         _ROWS.add(self)
         self.update_hint()
 
-    def update_hint(self, *_args) -> None:
+    def text(self) -> str | None:
         cap = board_limits.over(self.field, self.spin.value())
-        if cap is None:
+        return None if cap is None else f"max {cap} W"
+
+    def update_hint(self, *_args) -> None:
+        text = self.text()
+        if text is None:
             self.frame.setStyleSheet("")
             self.hint.hide()
             return
         self.frame.setStyleSheet(f"#limitFrame {{ border: 2px solid {theme.COLOR_FAIL}; border-radius: 3px; }}")
-        self.hint.setText(f"max {cap} W")
+        self.hint.setText(text)
         self.hint.show()
+
+
+class FmaxHintRow(HintRow):
+    """An Fmax box: below the firmware floor the SMU takes the floor, and the
+    app holds the requested clock with a Linux clock limit on every CPU."""
+
+    TIP = (
+        "The firmware does not take an Fmax below this floor. A lower value sets Fmax to the floor and "
+        "caps every CPU to the requested clock through Linux (scaling_max_freq); the cap is undone when "
+        "Fmax is raised to the floor or above, on reset, and after a reboot."
+    )
+
+    def __init__(self, spin: QAbstractSpinBox, linux_limit: bool = True) -> None:
+        self.linux_limit = linux_limit
+        super().__init__(spin, fmax_floor.FLOOR_KEY)
+
+    def text(self) -> str | None:
+        value = self.spin.value()
+        if not value:
+            return None
+        if self.linux_limit:
+            return fmax_floor.hint(value)
+        floor = fmax_floor.floor_mhz()
+        if floor is None or value >= floor:
+            return None
+        return f"Firmware floor {floor} MHz; runs at {floor}"
 
 
 def with_hint(spin: QAbstractSpinBox, field: str) -> HintRow:
     return HintRow(spin, field)
 
 
+def with_fmax_hint(spin: QAbstractSpinBox, linux_limit: bool = True) -> FmaxHintRow:
+    """``linux_limit`` False: the box only sets the SMU Fmax (no Linux limit)."""
+    return FmaxHintRow(spin, linux_limit)
+
+
 def refresh_all() -> None:
     """Re-check every box, e.g. after a write taught a new ceiling."""
     for row in list(_ROWS):
         row.update_hint()
+
+
+# --- iGPU startup cap -------------------------------------------------------
+
+_IGPU_BOOT: list = [None]  # the startup cap status last read (BootStatus or None)
+
+
+def _read_igpu_boot():
+    from corecycler.power.igpu_boot import IgpuBoot
+
+    return IgpuBoot().status()
+
+
+def set_igpu_boot(boot) -> None:
+    """Remember the startup cap status and re-check every box."""
+    _IGPU_BOOT[0] = boot
+    refresh_all()
+
+
+def load_igpu_boot() -> None:
+    """Read the startup cap status (a file and one systemctl call)."""
+    try:
+        boot = _read_igpu_boot()
+    except Exception as e:  # a hint only: never let it break a tab
+        log.info("iGPU startup cap status unreadable: %s", e)
+        return
+    set_igpu_boot(boot)
+
+
+class IgpuCapHintRow(HintRow):
+    """An iGPU clock box: red while the persistent startup cap would set a
+    different value back (the corecycler-igpu-clock-check timer)."""
+
+    TIP = (
+        "The iGPU startup cap is set in ZenSMU > Live on the chip > iGPU clock > Startup cap. systemd applies "
+        "it at boot, after sleep and on its check timer, which sets any other iGPU max clock back to it."
+    )
+
+    def __init__(self, spin: QAbstractSpinBox) -> None:
+        super().__init__(spin, "igpu_startup_cap")
+
+    def text(self) -> str | None:
+        from corecycler.power.igpu_boot import enforced_hint
+
+        if not self.spin.isEnabled():  # "Automatic": no value of its own
+            return None
+        return enforced_hint(_IGPU_BOOT[0], int(self.spin.value()))
+
+
+def with_igpu_hint(spin: QAbstractSpinBox) -> IgpuCapHintRow:
+    return IgpuCapHintRow(spin)

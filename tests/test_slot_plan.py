@@ -195,7 +195,7 @@ class FakeCapper:
         self.calls: list[tuple] = []
         self.live = False
 
-    def apply(self, cpus, pct):
+    def apply(self, cpus, pct, cancel=None):
         self.calls.append(("apply", tuple(cpus), pct))
         if self.raise_on_apply:
             self.live = True  # partly written before the fault
@@ -205,7 +205,7 @@ class FakeCapper:
         self.live = True
         return None
 
-    def restore(self):
+    def restore(self, cpus=None):
         self.calls.append(("restore",))
         self.live = False
         return True

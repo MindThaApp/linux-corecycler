@@ -804,3 +804,31 @@ def isolated_service_state(tmp_path, monkeypatch):
 
     monkeypatch.setattr(workload, "profiles_dir", lambda: tmp_path / "profiles")
     yield tmp_path / "service-state"
+
+
+@pytest.fixture(autouse=True)
+def isolated_clock_caps(tmp_path, monkeypatch):
+    """The clock-cap record (and its lock file) lives in a per-test folder,
+    never the real per-user one, and the default sysfs is a missing folder:
+    a test can never cap or restore the machine's own CPUs."""
+    from corecycler.engine import freq_cap
+
+    monkeypatch.setattr(freq_cap, "default_state_path", lambda: tmp_path / "clock-caps" / "freq_caps.json")
+    monkeypatch.setattr(freq_cap.FreqCapper.__init__, "__defaults__", (tmp_path / "no-sysfs", None))
+
+
+@pytest.fixture(autouse=True)
+def no_real_igpu_startup_cap(monkeypatch):
+    """The iGPU startup-cap hint reads /etc and systemctl: never in tests."""
+    from corecycler.gui.widgets import limit_hint
+
+    monkeypatch.setattr(limit_hint, "_read_igpu_boot", lambda: None)
+    monkeypatch.setattr(limit_hint, "_IGPU_BOOT", [None])
+
+
+@pytest.fixture(autouse=True)
+def isolated_zensmu_remembered(tmp_path, monkeypatch):
+    """Values the ZenSMU tab remembers for this boot go to a per-test file."""
+    from corecycler.gui import zensmu_tab
+
+    monkeypatch.setattr(zensmu_tab, "_remembered_path", lambda: tmp_path / "zensmu-set.json")
