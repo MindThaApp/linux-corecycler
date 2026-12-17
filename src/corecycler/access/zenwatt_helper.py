@@ -14,11 +14,13 @@ only its role's commands (the name it is started as decides nothing):
                      igpu-target MHZ|auto|pause|resume
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
                      zensmu-batch (one JSON argv per line on stdin: one password)
+                     zensmu-persist-save [--enable] --allow-extreme
+                       (the boot profile TOML on stdin)
   zenwatt-admin    system changes (admin password, kept for a few minutes)
                      install | uninstall | perms
                      system-install KIND FIELDS... | system-remove REL
                      systemctl VERB ARGS | zensmu-persist ACTION
-                     zensmu-persist-save [--enable] [--allow-extreme]
+                     zensmu-persist-save [--enable]
                        (the boot profile TOML on stdin)
                      batch (the commands above and igpu-target-clear,
                        one JSON list per line on stdin: one password)
@@ -1636,14 +1638,18 @@ def cmd_zensmu_profile_apply(flags: list[str], data: bytes, root: Path, extreme:
         return _exec_smu([exe, "profile", "apply", str(prof), *flags], root)
 
 
-PERSIST_SAVE_FLAGS = ("--enable", "--allow-extreme")
-
-
-def cmd_zensmu_persist_save(flags: list[str], data: bytes, root: Path) -> int:
+def cmd_zensmu_persist_save(flags: list[str], data: bytes, root: Path, extreme: bool) -> int:
     """``zensmu persist save --from`` a profile handed over on stdin (root never
-    opens a path the caller names); ``--enable`` also enables its boot service."""
-    if len(set(flags)) != len(flags) or any(f not in PERSIST_SAVE_FLAGS for f in flags):
-        raise HelperError("only --enable and --allow-extreme may be given")
+    opens a path the caller names); ``--enable`` also enables its boot service.
+    ``--allow-extreme`` only through zenwatt-extreme (the password every time),
+    never through zenwatt-admin (its password is kept for a few minutes)."""
+    allowed = ("--enable", EXTREME_FLAG) if extreme else ("--enable",)
+    if len(set(flags)) != len(flags) or any(f not in allowed for f in flags):
+        raise HelperError(
+            "only --enable and --allow-extreme may be given"
+            if extreme
+            else "only --enable may be given (--allow-extreme needs zenwatt-extreme)"
+        )
     if not data:
         raise HelperError("the profile comes on stdin")
     exe = find_tool("zensmu", root)
@@ -1677,6 +1683,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
         return _exec_smu([find_tool("zensmu", root), *validate_zensmu_args(rest, extreme=role == "extreme")], root)
     if cmd == "zensmu-batch" and role == "extreme" and not rest:
         return cmd_zensmu_batch(read_stdin(), root, extreme=True)
+    if cmd == "zensmu-persist-save" and role == "extreme":
+        return cmd_zensmu_persist_save(rest, read_stdin(), root, extreme=True)
     if cmd == "zensmu-profile-apply" and hw:
         return cmd_zensmu_profile_apply(rest, read_stdin(), root, role == "extreme")
     if role == "hw":
@@ -1703,7 +1711,7 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
         if cmd == "zensmu-persist" and len(rest) == 1 and rest[0] in PERSIST_ACTIONS:
             return _exec_smu([find_tool("zensmu", root), "persist", rest[0], "-y"], root)
         if cmd == "zensmu-persist-save":
-            return cmd_zensmu_persist_save(rest, read_stdin(), root)
+            return cmd_zensmu_persist_save(rest, read_stdin(), root, extreme=False)
         if cmd == "system-install" and rest:
             print("\n".join(system_install(rest[0], rest[1:], root, caller().pw_name)))
             return 0

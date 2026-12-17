@@ -338,7 +338,9 @@ def helper_write_argv(args: list[str]) -> tuple[list[str], str | None] | None:
             text = Path(args[3]).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             text = ""  # the helper refuses an empty profile with a clear message
-        return helper_argv("admin", "zensmu-persist-save", *flags), text
+        # Past the soft limits: the extreme program (password every time), never admin's kept one.
+        role = "extreme" if "--allow-extreme" in flags else "admin"
+        return helper_argv(role, "zensmu-persist-save", *flags), text
     if args[:1] == ["persist"] and len(args) > 1:
         return helper_argv("admin", "zensmu-persist", args[1]), None
     return helper_argv(role, "zensmu", *args), None

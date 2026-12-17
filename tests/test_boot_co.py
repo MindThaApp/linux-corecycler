@@ -274,6 +274,9 @@ def test_persist_from_a_profile_goes_on_stdin(monkeypatch, tmp_path):
     monkeypatch.setattr(zs, "_helper_current", lambda: True)
     argv, stdin = zs.helper_write_argv(["persist", "save", "--from", str(prof), "--enable", "-y", "-q"])
     assert argv == ["pkexec", ADMIN, "zensmu-persist-save", "--enable"] and stdin == prof.read_text()
+    # Past the soft limits: the extreme program (password every time), not admin.
+    argv, _ = zs.helper_write_argv(["persist", "save", "--from", str(prof), "--enable", "-y", "-q", "--allow-extreme"])
+    assert argv == ["pkexec", h.EXTREME_PATH, "zensmu-persist-save", "--enable", "--allow-extreme"]
     monkeypatch.setattr(zs, "_helper_current", lambda: False)  # an older helper: as before
     argv, stdin = zs.helper_write_argv(["persist", "save", "--from", str(prof), "--enable", "-y", "-q"])
     assert argv == ["pkexec", ADMIN, "zensmu-persist", "save"] and stdin is None
@@ -285,17 +288,31 @@ def test_the_helper_persist_save_takes_only_its_flags(tmp_path, monkeypatch):
     monkeypatch.setattr(h, "_exec_smu", lambda argv, root: ran.append(argv) or 0)
     for flags in (["--stock"], ["--from", "/etc/shadow"], ["--enable", "--enable"]):
         with pytest.raises(h.HelperError):
-            h.cmd_zensmu_persist_save(flags, b"[apu]\n", tmp_path)
+            h.cmd_zensmu_persist_save(flags, b"[apu]\n", tmp_path, extreme=True)
     with pytest.raises(h.HelperError):
-        h.cmd_zensmu_persist_save(["--enable"], b"", tmp_path)
+        h.cmd_zensmu_persist_save(["--enable"], b"", tmp_path, extreme=False)
     assert ran == []
-    assert h.cmd_zensmu_persist_save(["--enable"], b"[apu]\n", tmp_path) == 0
+    assert h.cmd_zensmu_persist_save(["--enable"], b"[apu]\n", tmp_path, extreme=False) == 0
     [argv] = ran
     assert argv[:4] == ["/usr/bin/zensmu", "persist", "save", "--from"] and argv[5:] == ["--enable", "-y"]
     assert not Path(argv[4]).exists()  # the root-only copy is gone again
-    # Only the admin program has the command.
+    # Only the admin and extreme programs have the command.
     with pytest.raises(h.HelperError):
         h.dispatch("hw", "zensmu-persist-save", [], tmp_path)
+
+
+def test_admin_refuses_allow_extreme_and_extreme_takes_it(tmp_path, monkeypatch):
+    ran = []
+    monkeypatch.setattr(h, "find_tool", lambda name, root: "/usr/bin/zensmu")
+    monkeypatch.setattr(h, "_exec_smu", lambda argv, root: ran.append(argv) or 0)
+    monkeypatch.setattr(h, "read_stdin", lambda *a: b"[apu]\n")
+    with pytest.raises(h.HelperError, match="zenwatt-extreme"):
+        h.dispatch("admin", "zensmu-persist-save", ["--enable", "--allow-extreme"], tmp_path)
+    assert ran == []
+    assert h.dispatch("extreme", "zensmu-persist-save", ["--enable", "--allow-extreme"], tmp_path) == 0
+    assert ran[0][5:] == ["--enable", "--allow-extreme", "-y"]
+    assert h.dispatch("admin", "zensmu-persist-save", ["--enable"], tmp_path) == 0
+    assert ran[1][5:] == ["--enable", "-y"]
 
 
 # --- the Power & Clocks tab ---------------------------------------------------------------------
