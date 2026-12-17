@@ -75,15 +75,15 @@ def unfed(tmp_path, monkeypatch):
 
 
 def _names(p):
-    return [p._list.item(i).data(0x0100) for i in range(p._list.count())]
+    return [p._list.itemData(i) for i in range(p._list.count())]
 
 
 def _texts(p):
-    return [p._list.item(i).text() for i in range(p._list.count())]
+    return [p._list.itemText(i) for i in range(p._list.count())]
 
 
 def _select(p, name):
-    p._list.setCurrentRow(_names(p).index(name))
+    p._list.setCurrentIndex(_names(p).index(name))
 
 
 def _plan(prof, results):
@@ -246,14 +246,14 @@ def test_stock_at_boot_is_current_while_defaults_change_and_stale_when_the_file_
     path = panel.stock_files(None, panel.stock_boot_snapshot())
     panel._boot_source = lambda: str(path)
     panel._fill_profiles()
-    assert panel._list.item(0).text() == "[Proven] Stock (at boot)"
+    assert panel._list.itemText(0) == "[Proven] Stock (at boot)"
     _record(panel, {**DEF, "stapm": 110})  # boot Stock makes no power writes, so this changes nothing
-    assert panel._list.item(0).text() == "[Proven] Stock (at boot)"
+    assert panel._list.itemText(0) == "[Proven] Stock (at boot)"
     path.write_text(path.read_text().replace("balanced", "performance"))
     sidecar = zenwatt_profile.sidecar_path(path)
     sidecar.write_text(sidecar.read_text().replace("balanced", "performance"))
     panel._fill_profiles()
-    assert "at boot, out of date: press Use at boot again" in panel._list.item(0).text()
+    assert "at boot, out of date: press Use at boot again" in panel._list.itemText(0)
 
 
 def test_rename_references_leaves_the_stock_rule_alone(tmp_path):
