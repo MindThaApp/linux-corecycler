@@ -89,3 +89,15 @@ def test_no_sessions_resume_disabled(db):
     assert tab._summary_panel.isHidden()
     assert not tab._resume_btn.isEnabled()
     assert "No unfinished" in tab._resume_btn.toolTip()
+
+
+def test_core_table_shows_newest_finished_session(db):
+    sid = _session(db, "aborted")
+    tp.save_core_state(db, sid, CoreState(core_id=0, phase=TunerPhase.CONFIRMED, current_offset=-30, best_offset=-30))
+    tp.save_core_state(db, sid, CoreState(core_id=1, phase=TunerPhase.COARSE_SEARCH, current_offset=-20))
+    tab = _tab(db)
+    assert tab._summary_panel.isHidden()
+    t = tab._core_table
+    assert t.rowCount() == 2
+    assert [t.item(0, c).text() for c in (0, 3, 4)] == ["0", "-30", "-30"]
+    assert t.item(1, 3).text() == "-20"

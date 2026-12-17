@@ -2213,6 +2213,11 @@ class TunerTab(QWidget):
         latest = tp.get_latest_session(self._db)
         if busy or latest is None or latest.status not in RESUMABLE_STATUSES:
             self._summary_panel.setVisible(False)
+            if not busy and latest is not None:
+                # Read-only view of the newest session's per-core results.
+                self._core_table.setRowCount(0)
+                for cs in tp.load_core_states(self._db, latest.id).values():
+                    self._fill_core_row(cs, latest.id)
             return
         sid = latest.id
         started = format_local(latest.created_at) if latest.created_at else "?"
