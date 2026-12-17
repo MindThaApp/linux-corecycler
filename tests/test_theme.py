@@ -299,7 +299,8 @@ class TestFollowingTheDesktop:
 @pytest.mark.parametrize("name", list(themes.THEMES))
 class TestEveryNamedTheme:
     def test_has_exactly_the_documented_keys(self, name):
-        assert set(themes.THEMES[name]) == set(themes.THEME_KEYS)
+        keys = set(themes.THEMES[name])
+        assert set(themes.THEME_KEYS) <= keys <= set(themes.THEME_KEYS) | set(themes.OPTIONAL_KEYS)
         assert themes.THEMES[name]["base"] in (style.DARK, style.LIGHT)
 
     def test_body_text_is_aa_on_every_surface(self, name):
@@ -316,6 +317,13 @@ class TestEveryNamedTheme:
         t = themes.THEMES[name]
         for surface in ("window", "base_bg", "alt"):
             assert contrast(t["accent"], t[surface]) >= GRAPHIC_MIN, f"{name}: accent on {surface}"
+
+    def test_chart_lines_stand_out_from_the_chart_background(self, name):
+        t = themes.THEMES[name]
+        ground = t.get("chart_bg", t["base_bg"])
+        for color in t.get("chart", ()):
+            assert contrast(color, ground) >= GRAPHIC_MIN, f"{name}: chart {color} on {ground}"
+        assert len(t.get("chart", (0,) * 4)) == 4
 
     def test_gradient_keeps_text_readable(self, name):
         t = themes.THEMES[name]

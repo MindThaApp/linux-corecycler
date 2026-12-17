@@ -232,13 +232,22 @@ def _status_colors(c: dict[str, str]) -> dict[str, str]:
     }
 
 
-def resolve(scheme: str, palette: QPalette, accent: str | None = None) -> dict[str, object]:
+def resolve(
+    scheme: str,
+    palette: QPalette,
+    accent: str | None = None,
+    chart: tuple[str, str, str, str] | None = None,
+    chart_bg: str | None = None,
+) -> dict[str, object]:
     """Every display color for one scheme against one palette (the desktop's or a theme's)."""
     if scheme not in _SEMANTIC:
         raise ValueError(f"unknown color scheme {scheme!r}")
     colors: dict[str, str] = dict(_SEMANTIC[scheme])
     colors.update(_neutrals(scheme, palette))
     colors["CHART_FREQ"] = colors["COLOR_ACTIVE"]
+    if chart:
+        colors["CHART_FREQ"], colors["CHART_TEMP"], colors["CHART_POWER"], colors["CHART_VOLT"] = chart
+    colors["CHART_BG"] = chart_bg or colors["BG_PANEL_DARK"]
     colors["ACCENT"] = accent or colors["BG_SELECTED"]
     values: dict[str, object] = dict(colors)
     values["STATE_COLORS"] = _state_colors(colors)
@@ -298,6 +307,15 @@ def theme_palette(name: str) -> QPalette:
         role.ToolTipText: t["text"],
         role.PlaceholderText: _mix(text, window, 0.5),
     }
+    pairs.update(
+        {
+            # bevel/frame roles: Fusion draws the tab-bar base and frames with these
+            role.Light: t["window"],
+            role.Midlight: _mix(window, text, 0.12),
+            role.Dark: _mix(window, QColor("#000000"), 0.4),
+            role.Shadow: _mix(window, QColor("#000000"), 0.7),
+        }
+    )
     for group in _THEME_GROUPS:
         for r, color in pairs.items():
             p.setColor(group, r, QColor(color))
@@ -309,7 +327,11 @@ def theme_palette(name: str) -> QPalette:
 def resolve_theme(name: str) -> dict[str, object]:
     """Every display color for a named theme."""
     t = themes.THEMES[name]
-    return resolve(t["base"], theme_palette(name), t["accent"])
+    return _resolve_entry(t, theme_palette(name))
+
+
+def _resolve_entry(t: dict, palette: QPalette) -> dict[str, object]:
+    return resolve(t["base"], palette, t["accent"], t.get("chart"), t.get("chart_bg"))
 
 
 def _arrow_files(color: str) -> tuple[str, str]:
@@ -369,6 +391,8 @@ def app_qss(colors, gradient: tuple[str, str] | None = None) -> str:
     pressed = _mix(QColor(raised), text, 0.16)
     border = _mix(window, text, 0.18)
     accent = c["ACCENT"]
+    tint = _mix(window, QColor(accent), 0.05)
+    tab_on = _mix(window, QColor(accent), 0.16)
     up, down = _arrow_files(c["COLOR_MUTED"])
     bg = ""
     if gradient:
@@ -379,7 +403,8 @@ def app_qss(colors, gradient: tuple[str, str] | None = None) -> str:
     return (
         bg + f"QToolTip {{ background: {raised}; color: {c['COLOR_TEXT_BRIGHT']}; border: 1px solid {border}; "
         f"border-radius: 6px; padding: 4px 8px; }}"
-        f"QGroupBox {{ border: 1px solid {border}; border-radius: 8px; margin-top: 16px; padding: 8px; }}"
+        f"QGroupBox {{ border: 1px solid {border}; border-radius: 8px; margin-top: 16px; padding: 8px; "
+        f"background: {tint}; }}"
         f"QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 12px; "
         f"padding: 0 6px; color: {accent}; font-weight: bold; }}"
         f"QPushButton, QToolButton {{ background: {raised}; border: 1px solid {border}; border-radius: 6px; "
@@ -422,8 +447,8 @@ def app_qss(colors, gradient: tuple[str, str] | None = None) -> str:
         f"border: none; border-bottom: 2px solid transparent; margin-right: 2px; "
         f"border-top-left-radius: 6px; border-top-right-radius: 6px; }}"
         f"QTabBar::tab:hover:!selected {{ background: {raised}; color: {c['COLOR_TEXT_BRIGHT']}; }}"
-        f"QTabBar::tab:selected {{ color: {c['COLOR_TEXT_BRIGHT']}; border-bottom: 2px solid {accent}; "
-        f"font-weight: bold; }}"
+        f"QTabBar::tab:selected {{ color: {c['COLOR_TEXT_BRIGHT']}; background: {tab_on}; "
+        f"border-bottom: 2px solid {accent}; font-weight: bold; }}"
         f"QHeaderView::section {{ background: {raised}; color: {c['COLOR_TEXT_DIM']}; border: none; "
         f"border-bottom: 1px solid {border}; border-right: 1px solid {border}; padding: 6px 8px; "
         f"font-weight: bold; }}"
@@ -474,7 +499,7 @@ def apply_theme(app, name: str) -> None:
         t = themes.THEMES[name]
         palette = theme_palette(name)
         app.setPalette(palette)
-        resolved = resolve(t["base"], palette, t["accent"])
+        resolved = _resolve_entry(t, palette)
         vars(theme).clear()
         vars(theme).update(resolved)
         gradient = t["gradient"]

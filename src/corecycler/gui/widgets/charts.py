@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from collections import deque
 
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from corecycler.gui.style import theme
 
 MAX_POINTS = 120  # 2 minutes at 1s interval
+
+
+def _blend(a: QColor, b: QColor, t: float) -> QColor:
+    return QColor(
+        round(a.red() * (1 - t) + b.red() * t),
+        round(a.green() * (1 - t) + b.green() * t),
+        round(a.blue() * (1 - t) + b.blue() * t),
+    )
 
 
 class LiveChart(QWidget):
@@ -54,7 +62,11 @@ class LiveChart(QWidget):
         h = self.height()
 
         # background
-        painter.fillRect(0, 0, w, h, QColor(theme.BG_PANEL_DARK))
+        ground = QColor(theme.CHART_BG)
+        wash = QLinearGradient(0, 0, 0, h)
+        wash.setColorAt(0, ground)
+        wash.setColorAt(1, _blend(ground, QColor(theme.ACCENT), 0.10))
+        painter.fillRect(0, 0, w, h, wash)
 
         # border
         painter.setPen(QPen(QColor(theme.BORDER_DARKER), 1))
@@ -110,8 +122,13 @@ class LiveChart(QWidget):
         fill_path.lineTo(margin_left, margin_top + chart_h)
         fill_path.closeSubpath()
 
-        fill_color = QColor(series_color)
-        fill_color.setAlpha(30)
-        painter.fillPath(fill_path, fill_color)
+        top = QColor(series_color)
+        top.setAlpha(70)
+        bottom = QColor(series_color)
+        bottom.setAlpha(8)
+        fill = QLinearGradient(0, margin_top, 0, margin_top + chart_h)
+        fill.setColorAt(0, top)
+        fill.setColorAt(1, bottom)
+        painter.fillPath(fill_path, fill)
 
         painter.end()
