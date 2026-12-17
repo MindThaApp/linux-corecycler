@@ -951,3 +951,11 @@ def _guarded_open(file, mode="r", *a, **kw):
 
 subprocess.Popen.__init__ = _guarded_popen_init
 builtins.open = _guarded_open
+
+
+@pytest.fixture(autouse=True)
+def _helper_batch_off(monkeypatch):
+    """Batching depends on the helper installed on this machine: off unless a test turns it on."""
+    from corecycler import systemd_files
+
+    monkeypatch.setattr(systemd_files, "_helper_can_batch", lambda: False)

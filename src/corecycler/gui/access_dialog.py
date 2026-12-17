@@ -72,7 +72,7 @@ RELOGIN_NOTE = "Group membership takes effect at your next login. ZenWatt can re
 
 def source_text() -> str:
     path, sha = access_setup.source_description()
-    return f"Helper source file: {path}\nSHA-256: {sha}"
+    return f"Installs helper version {helper.HELPER_VERSION} from:\n  {path}\nChecksum (SHA-256): {sha}"
 
 
 def details_text(state: access.AccessState) -> str:
@@ -269,7 +269,8 @@ class AccessSetupDialog(QDialog):
         self._state = access.detect()
         self._intro.setText(DONE_INTRO if self._state.ready else RELOGIN_NOTE)
         self._note.setVisible(False)
-        self._status.setText("")
+        self._source.setVisible(False)
+        self._status.setText(f"Helper version {helper.HELPER_VERSION} installed.")
         self.remove_btn.setVisible(True)
         if self._state.ready:
             self.setup_btn.setVisible(False)
