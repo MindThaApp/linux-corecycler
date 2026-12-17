@@ -8,15 +8,15 @@ import copy
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLineEdit,
-                               QLabel, QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QToolButton,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QToolButton,
                                QVBoxLayout, QWidget)
 
 from corecycler.vendor.corex.app.settings import config_dir
 from corecycler.vendor.corex.ui import theme
 from corecycler.vendor.corex.ui.backgrounds import GalleryDialog
-from corecycler.vendor.corex.ui.overlay import (BACKGROUND_FILE, DEFAULT_STYLE, GRID, ICON_CHOICES, LABEL_MAX, MARGIN, MAX_SIZE, MIN_SIZE,
-                              SIZE_NAMES, TITLE, Overlay)
+from corecycler.vendor.corex.ui.overlay import (BACKGROUND_FILE, DEFAULT_STYLE, GRID, ICON_CHOICES, LABEL_MAX,
+                              MARGIN, MAX_SIZE, MIN_SIZE, SIZE_NAMES, TITLE, Overlay)
 
 PAD = 32                       # desktop shown around the widget in the preview
 HANDLE = 10                    # resize grip, px
@@ -43,6 +43,7 @@ class _Canvas(QWidget):
         self._start: dict[str, QRectF] = {}      # their places then
         self._band: QRectF | None = None         # box being dragged to pick values
         self._band_base: list[str] = []
+        self._last_shift: tuple[str, str] | None = None
         self._guides: list[tuple[str, float]] = []   # ("v", x) / ("h", y) lines shown while dragging
         self._resizing = False
         self.setMouseTracking(True)
@@ -115,6 +116,21 @@ class _Canvas(QWidget):
         self.selected.emit(current)
         self.update()
 
+    def line_of(self, key: str, column: bool = False) -> list[str]:
+        """Items in the same row as `key` (vertical centres inside its band), or in its column (horizontal overlap)."""
+        ref = self._rects[key]
+        out = []
+        for k, r in self._rects.items():
+            if not k:
+                continue
+            if column:
+                hit = r.left() < ref.right() and r.right() > ref.left()
+            else:
+                hit = ref.top() <= r.center().y() <= ref.bottom()
+            if hit or k == key:
+                out.append(k)
+        return out
+
     def values(self) -> list[str]:
         """Every value in the widget (not the title), in reading order: rows from the top, left to right."""
         keys = [k for k in self._rects if k and k != TITLE]
@@ -129,19 +145,30 @@ class _Canvas(QWidget):
             self._resizing = True
             return
         key = self._at(pos)
-        adding = bool(e.modifiers() & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier))
+        mods = e.modifiers()
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        adding = shift or ctrl
+        if key is not None and shift and not ctrl:
+            # Shift: the item's row; Shift + Alt, or Shift again on the same item: its column
+            column = bool(mods & Qt.KeyboardModifier.AltModifier) or self._last_shift == (key, "row")
+            self.set_chosen(self.line_of(key, column), key)
+            self._last_shift = (key, "col" if column else "row")
+            return
+        self._last_shift = None
+        if key is not None and ctrl:        # Ctrl + click toggles one item (no drag)
+            if key in self.chosen:
+                self.set_chosen([k for k in self.chosen if k != key])
+            else:
+                self.set_chosen(self.chosen + [key], key)
+            return
         if key is None:
             self._band = QRectF(pos, pos)
             self._band_base = list(self.chosen) if adding else []
             if not adding:
                 self.set_chosen([])
             return
-        if adding and key in self.chosen:
-            self.set_chosen([k for k in self.chosen if k != key])
-            return
-        if adding:
-            self.set_chosen(self.chosen + [key], key)
-        elif key not in self.chosen:
+        if key not in self.chosen:
             self.set_chosen([key])
         else:
             self.set_chosen(self.chosen, key)
@@ -554,7 +581,7 @@ class WidgetEditor(QDialog):
         self.size_combo.setCurrentIndex(max(0, self.size_combo.findData(o["size"])))
         self.show_name.setChecked(o["name"])
         self.label_edit.setText(o.get("label", ""))
-        self.label_edit.setEnabled(key != TITLE and many == 1)
+        self.label_edit.setEnabled(key != TITLE)
         self.show_bar.setChecked(o["bar"])
         is_value = key != TITLE
         self.icon_combo.setEnabled(is_value)
