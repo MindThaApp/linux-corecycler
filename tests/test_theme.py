@@ -31,6 +31,29 @@ VERDICT_STATUSES = ("completed", "crashed", "quarantined", "stopped", "aborted",
 QUIET_STATUSES = ("paused", "idle")
 
 
+_probes: list = []
+
+
+@pytest.fixture(autouse=True)
+def _lean_session(monkeypatch):
+    """Keep theme switches independent of how many widgets earlier tests leaked.
+
+    A real application-wide stylesheet restyles every live widget, and a long session
+    leaves thousands of them. These tests only read the sheet back, so the application
+    keeps it in a plain attribute, and only the probe widgets a test registers are recoloured.
+    """
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    held = {"sheet": app.styleSheet()}
+    _probes.clear()
+    monkeypatch.setattr(style, "_widgets", lambda a: list(_probes))
+    monkeypatch.setattr(QApplication, "setStyleSheet", lambda self, sheet: held.update(sheet=sheet))
+    monkeypatch.setattr(QApplication, "styleSheet", lambda self: held["sheet"])
+    yield
+    _probes.clear()
+
+
 def _relative_luminance(color: str) -> float:
     c = QColor(color)
     channels = []
@@ -357,6 +380,47 @@ class TestSwitchingThemes:
             app.setPalette(original)
             app.setStyleSheet(sheet)
             style._state["name"] = themes.SYSTEM
+
+
+class TestSwitchCost:
+    def test_baked_widget_colors_follow_the_switch(self):
+        from PySide6.QtWidgets import QApplication, QLabel
+
+        app = QApplication.instance() or QApplication([])
+        original = QPalette(app.palette())
+        label = QLabel()
+        _probes.append(label)
+        try:
+            style.follow(app, "space")
+            label.setStyleSheet(f"color: {style.theme.ACCENT};")
+            old = style.theme.ACCENT
+            style.apply_theme(app, "nord")
+            assert old != style.theme.ACCENT
+            assert label.styleSheet() == f"color: {style.theme.ACCENT};"
+        finally:
+            app.styleHints().colorSchemeChanged.disconnect()
+            app.setPalette(original)
+            app.setStyleSheet("")
+            style._state["name"] = themes.SYSTEM
+            style.use_scheme(style.LIGHT, QPalette())
+            label.deleteLater()
+
+    def test_reapplying_the_same_theme_skips_the_global_restyle(self, monkeypatch):
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        original = QPalette(app.palette())
+        try:
+            style.apply_theme(app, "space")
+            calls = []
+            monkeypatch.setattr(type(app), "setStyleSheet", lambda self, s: calls.append(s))
+            style.apply_theme(app, "space")
+            assert calls == []
+        finally:
+            app.setPalette(original)
+            app.setStyleSheet("")
+            style._state["name"] = themes.SYSTEM
+            style.use_scheme(style.LIGHT, QPalette())
 
 
 class TestFollowConnectsOnce:

@@ -543,20 +543,26 @@ def apply_theme(app, name: str) -> None:
         vars(theme).clear()
         vars(theme).update(resolved)
         gradient = t["gradient"]
-    app.setStyleSheet(app_qss(theme, gradient))
+    qss = app_qss(theme, gradient)
+    if qss != app.styleSheet():  # a global restyle repolishes every widget: skip when nothing changed
+        app.setStyleSheet(qss)
     # several keys can share one hex (e.g. BTN_RED and COLOR_FAIL): the COLOR_* meaning wins
     order = sorted(old, key=lambda k: k.startswith("COLOR_"))
     swap = {old[k].lower(): vars(theme)[k] for k in order if k in vars(theme) and vars(theme)[k] != old[k]}
-    for widget in app.allWidgets():
-        _recolor(widget, swap)
-        widget.update()
+    if swap:
+        for widget in _widgets(app):
+            _recolor(widget, swap)
     theme_fx.theme_changed()
+
+
+def _widgets(app) -> list:
+    return app.allWidgets()
 
 
 def _recolor(widget, swap: dict[str, str]) -> None:
     """Widgets bake theme colors into their own stylesheets when built; carry those over."""
     sheet = widget.styleSheet()
-    if not sheet or not swap:
+    if "#" not in sheet:
         return
     fresh = _HEX.sub(lambda m: swap.get(m.group(0).lower(), m.group(0)), sheet)
     if fresh != sheet:

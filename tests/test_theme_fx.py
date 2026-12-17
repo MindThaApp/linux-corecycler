@@ -19,7 +19,10 @@ from tests.test_main_window_wiring import (
     _build,  # noqa: F401  (also provides the window cleanup fixture)
     _shutdown_windows,  # noqa: F401
 )
-from tests.test_theme import contrast
+from tests.test_theme import (
+    _lean_session,  # noqa: F401  (recolour only probe widgets)
+    contrast,
+)
 
 
 @pytest.fixture(autouse=True)
