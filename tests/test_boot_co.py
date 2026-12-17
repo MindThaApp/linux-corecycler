@@ -88,7 +88,7 @@ class PkexecExtreme(Pkexec):
 
 def _use_at_boot(tmp_path, smu=None, text: str = PROFILE, allow_extreme=False, fail=()):
     root = tmp_path / "root"
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     _strix_halo(root)
     toml = _profile(tmp_path, text)
     run = PkexecExtreme(root, fail_systemctl=fail)
@@ -395,9 +395,24 @@ def test_extreme_co_for_boot_goes_through_the_extreme_program(tmp_path, as_user)
     res, root, run, bp, persisted = _use_at_boot(tmp_path, text=DEEP, allow_extreme=True)
     assert res.ok, res.message()
     priv = run.privileged()
-    assert priv[0][:4] == ["pkexec", h.EXTREME_PATH, "system-install", "boot-conf"]
-    assert priv[1:] == [["pkexec", ADMIN, "batch"]]  # units and systemctl: one admin batch, no boot-conf
+    assert priv[0] == ["pkexec", ADMIN, "batch"]  # units and systemctl first: one admin batch, no boot-conf
+    assert priv[1][:4] == ["pkexec", h.EXTREME_PATH, "system-install", "boot-conf"] and len(priv) == 2
     assert bp.status().core_co == {0: -45, 1: -15} and len(persisted) == 1
+
+
+@pytest.mark.parametrize("before", [None, "old"])
+def test_a_failed_batch_never_writes_the_extreme_record(tmp_path, as_user, before):  # noqa: F811
+    old = f"{h.APP_MARKER}\nPROFILE=Old\nSOURCE=/old.toml\nCPU_CLOCK_MAX_MHZ=\nIGPU_MAX_MHZ=\n"
+    if before:
+        conf = tmp_path / "root" / h.BOOT_CONF
+        conf.parent.mkdir(parents=True)
+        conf.write_text(old)
+    res, root, run, bp, persisted = _use_at_boot(tmp_path, text=DEEP, allow_extreme=True, fail=("enable",))
+    assert not res.ok and persisted == []
+    assert not any(c[1] == h.EXTREME_PATH for c in run.privileged())
+    conf = root / h.BOOT_CONF
+    assert (conf.read_text() == old) if before else not conf.exists()
+    assert bp.finish_pending() == (True, "")  # nothing held back any more
 
 
 def test_admin_refuses_minus_45_for_boot_and_extreme_takes_it(tmp_path, monkeypatch):
@@ -432,10 +447,34 @@ def test_a_failed_batch_leaves_zensmu_as_it_was(tmp_path, as_user):  # noqa: F81
 BOOT = BootProfileStatus("Daily", "/x.toml", None, None, None, False, {0: -20, 1: -15})
 
 
+def _settle_timer_installed() -> None:
+    timer = boot_profile.BootProfile()._unit_p(h.CO_SETTLE_TIMER)
+    timer.parent.mkdir(parents=True, exist_ok=True)
+    timer.write_text(h.cpu_clock_units("alice", "/usr/bin/python3", "/opt/app/src")[h.CO_SETTLE_TIMER])
+
+
+def test_without_the_settle_timer_the_guard_is_not_armed(guard):
+    smu = MagicMock(trust_writes=True)
+    smu.set_co_offsets.return_value = []
+    smu.shadow_offsets.return_value = {}
+    assert boot_profile.apply_co("apply", BOOT, lambda: smu) == 0  # older units: CO sent, nothing armed
+    smu.set_co_offsets.assert_called_once()
+    assert not guard.path.exists()
+
+
+def test_the_boot_unit_settles_on_a_clean_shutdown():
+    units = h.cpu_clock_units("alice", "/usr/bin/python3", "/opt/app/src")
+    boot, resume = units[h.CPU_CLOCK_UNIT], units[h.CPU_CLOCK_RESUME_UNIT]
+    assert "RemainAfterExit=yes\n" in boot
+    assert 'ExecStop="/usr/bin/python3" -m corecycler.power.boot_profile settle\n' in boot
+    assert "RemainAfterExit" not in resume and "ExecStop" not in resume  # it must run after every sleep
+
+
 def test_the_co_unit_arms_the_guard_and_ends_without_waiting(guard, monkeypatch):
     import time
 
     monkeypatch.setattr(time, "sleep", lambda *_: pytest.fail("the CO unit must not wait"))
+    _settle_timer_installed()
     smu = MagicMock(trust_writes=True)
     smu.shadow_offsets.return_value = {}
     smu.set_co_offsets.side_effect = lambda v: [] if guard.path.exists() else pytest.fail("guard not armed")
@@ -468,7 +507,7 @@ def test_the_settle_timer_starts_after_the_co_unit_and_runs_the_fixed_command():
     assert "DefaultDependencies=no" in timer and f"Unit={h.CO_SETTLE_UNIT}" in timer
     assert "User=alice" in svc and svc.rstrip().endswith("-m corecycler.power.boot_profile settle")
     for name in (h.CPU_CLOCK_UNIT, h.CPU_CLOCK_RESUME_UNIT):
-        execs = [line for line in units[name].splitlines() if line.startswith("Exec")]
+        execs = [line for line in units[name].splitlines() if line.startswith("ExecStart")]
         assert len(execs) == 1 and "sleep" not in execs[0] and "Type=oneshot" in units[name]
 
 

@@ -379,9 +379,17 @@ def _set_boot(toml, persist, igpu_boot, boot_profile, spec, keep_minutes, extras
         clock += f", Curve Optimizer on {len(co)} core(s) through the app's driver"
     zen = "ZenSMU boot profile" + (" (without per-core Curve Optimizer)" if co else "")
     res = run_steps_batched([(igpu, igpu_step), (clock, clock_step)])
+    held = co and co_past_safe(co) is not None  # its boot record goes after the batch (extreme program)
     if not res.ok:
+        if held:
+            boot_profile.discard_pending()
         res.skipped.append(zen)
         return res
+    if held:
+        res = run_steps([("Curve Optimizer past the safe limit at boot", boot_profile.finish_pending)], res)
+        if not res.ok:
+            res.skipped.append(zen)
+            return res
     res = run_steps([(zen, persist)], res)
     if res.ok and co:
         from corecycler.power.boot_profile import clear_co_guard

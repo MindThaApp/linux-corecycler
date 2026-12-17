@@ -484,13 +484,20 @@ def tuner_unit_text(owner: str, python: str, pythonpath: str, trust: bool, reapp
     )
 
 
-def _cpu_clock_unit(desc: str, after: str, arg: str, wanted: str, owner: str, python: str, pythonpath: str) -> str:
+def _cpu_clock_unit(
+    desc: str, after: str, arg: str, wanted: str, owner: str, python: str, pythonpath: str, settle_on_stop: bool = False
+) -> str:
+    """``settle_on_stop``: the boot unit stays active (RemainAfterExit) and a
+    clean shutdown runs the settle command, so a reboot inside the settle
+    window does not count as a crash; a crash never runs it."""
     env_lines = f'Environment="PYTHONPATH={pythonpath_field(pythonpath)}"\nEnvironment="PYTHONUNBUFFERED=1"\n'
+    exe = f'"{path_field(python)}" -m corecycler.power.boot_profile'
+    stop = f"RemainAfterExit=yes\nExecStop={exe} settle\n" if settle_on_stop else ""
     return (
         f"{APP_MARKER}\n[Unit]\nDescription={desc}\nAfter={after} zenwatt-perms.service\n"
         "Wants=zenwatt-perms.service\nBefore=corecycler-tuner.service\n\n"
         f"[Service]\nType=oneshot\nUser={owner_field(owner)}\nSupplementaryGroups=zenwatt\n{env_lines}"
-        f'ExecStart="{path_field(python)}" -m corecycler.power.boot_profile {arg}\n\n'
+        f"ExecStart={exe} {arg}\n{stop}\n"
         f"[Install]\nWantedBy={wanted}\n"
     )
 
@@ -505,6 +512,7 @@ def cpu_clock_units(owner: str, python: str, pythonpath: str) -> dict[str, str]:
             owner,
             python,
             pythonpath,
+            settle_on_stop=True,
         ),
         CPU_CLOCK_RESUME_UNIT: _cpu_clock_unit(
             "Re-apply the ZenWatt boot profile CPU clock limit after sleep",
