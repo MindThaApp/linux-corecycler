@@ -13,6 +13,7 @@ only its role's commands (the name it is started as decides nothing):
                      zensmu-capture | power-mode MODE
                      igpu-target MHZ|auto|pause|resume
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
+                     zensmu-batch (one JSON argv per line on stdin: one password)
   zenwatt-admin    system changes (admin password, kept for a few minutes)
                      install | uninstall | perms
                      system-install KIND FIELDS... | system-remove REL
@@ -166,14 +167,13 @@ POLKIT_POLICY_TEXT = (
         EXTREME_PATH,
         "Apply CPU settings beyond the safe limits with ZenWatt",
         "ZenWatt needs the administrator password to apply settings beyond the safe limits",
-        "auth_admin_keep",  # one password covers the next few minutes
     )
     + _action(
         ACTION_ADMIN,
         ADMIN_PATH,
         "Change ZenWatt system services and hardware access",
         "ZenWatt needs the administrator password to change system services",
-        "auth_admin_keep",
+        "auth_admin_keep",  # one password covers the next few minutes (boot services only)
     )
     + "</policyconfig>\n"
 )
@@ -324,7 +324,7 @@ fail() {
     exit 1
 }
 DEV=
-if [ "$1" = "--check" ] && [ -f "$PAUSE" ] && [ ! -L "$PAUSE" ]; then
+if [ "$1" = "--check" ] && [ -f "$PAUSE" ] && [ ! -L "$PAUSE" ] && [ -O "$PAUSE" ]; then
     exit 0
 fi
 [ -r "$CONF" ] || { log "missing $CONF"; exit 1; }
@@ -1065,9 +1065,10 @@ def _app_file_ours(path: Path) -> bool:
         return False
 
 
-def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -> list[str]:
-    """Install one boot-service kind, built here from validated fields. Units
-    that run the app's own (user-writable) code always run as the caller."""
+def _install_files(kind: str, fields: list[str], root: Path, caller_name: str) -> list[tuple[str, str, int]]:
+    """The files of one install, after every check that could refuse it:
+    valid fields, a user unit runs as the caller, no foreign file or link in
+    the way. Writes nothing."""
     files = render(kind, fields)
     owner = fields[0] if kind in USER_UNIT_KINDS else None
     if owner is not None and owner != caller_name:
@@ -1076,6 +1077,13 @@ def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -
         dest = root / rel
         if dest.is_symlink() or (dest.exists() and not _app_file_ours(dest)):
             raise HelperError(f"/{rel} exists and was not written by ZenWatt; left alone")
+    return files
+
+
+def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -> list[str]:
+    """Install one boot-service kind, built here from validated fields. Units
+    that run the app's own (user-writable) code always run as the caller."""
+    files = _install_files(kind, fields, root, caller_name)
     for rel, text, mode in files:
         _atomic_write(root / rel, text.encode(), mode)
     return ["/" + rel for rel, _, _ in files]
@@ -1116,17 +1124,25 @@ BATCH_MAX = 64
 BATCH_TOLERATED = ("disable", "stop")  # an absent unit is not a failure here
 
 
-def _batch_ops(data: bytes) -> list[list[str]]:
+def _batch_ops(data: bytes, limit: int = BATCH_MAX) -> list[list[str]]:
+    """One JSON list of strings per line, 1 to ``limit`` lines."""
     ops = []
-    for line in data.decode("utf-8").splitlines():
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except ValueError as e:
+        raise HelperError("a batch must be UTF-8 text") from e
+    for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        op = json.loads(line)
+        try:
+            op = json.loads(line)
+        except (RecursionError, ValueError):
+            raise HelperError(f"batch line {n} is not a JSON list") from None
         if not isinstance(op, list) or not op or not all(isinstance(t, str) for t in op):
-            raise HelperError("a batch line must be a list of strings")
+            raise HelperError(f"batch line {n} must be a list of strings")
         ops.append(op)
-    if not ops or len(ops) > BATCH_MAX:
-        raise HelperError(f"a batch holds 1-{BATCH_MAX} commands")
+    if not ops or len(ops) > limit:
+        raise HelperError(f"a batch holds 1-{limit} commands")
     return ops
 
 
@@ -1139,7 +1155,7 @@ def cmd_batch(data: bytes, root: Path, caller_name: str, run=subprocess.run) -> 
     for op in ops:  # check everything first: nothing runs on a bad batch
         cmd, rest = op[0], op[1:]
         if cmd == "system-install" and rest:
-            render(rest[0], rest[1:])
+            _install_files(rest[0], rest[1:], root, caller_name)
         elif cmd == "system-remove" and len(rest) == 1:
             if not SYSTEM_FILE.fullmatch(rest[0]):
                 raise HelperError(f"path not allowed: {rest[0]}")
@@ -1543,6 +1559,27 @@ def _exec_smu(argv: list[str], root: Path) -> int:
         return _exec(argv)
 
 
+ZENSMU_BATCH_MAX = 16
+
+
+def cmd_zensmu_batch(data: bytes, root: Path, extreme: bool, run=subprocess.run) -> int:
+    """Several zensmu writes in one root run (one password for the extreme
+    program). Every argv is checked like ``zensmu`` before the first runs; then
+    they run in order under the SMU lock and stop at the first failure. Prints
+    one JSON line [exit code, message] per command that ran."""
+    cmds = [validate_zensmu_args(op, extreme=extreme) for op in _batch_ops(data, ZENSMU_BATCH_MAX)]
+    exe = find_tool("zensmu", root)
+    code = 0
+    with _smu_locked(root):
+        for argv in cmds:
+            r = run([exe, *argv], capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
+            print(json.dumps([r.returncode, ((r.stderr or r.stdout or "").strip())[:4000]]))
+            if r.returncode != 0:
+                code = 1
+                break
+    return code
+
+
 def cmd_zensmu_profile_apply(flags: list[str], data: bytes, root: Path, extreme: bool) -> int:
     allowed = BARE_FLAGS | ({EXTREME_FLAG} if extreme else set())
     if any(f not in allowed for f in flags):
@@ -1578,6 +1615,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
         return 0
     if cmd == "zensmu" and hw:
         return _exec_smu([find_tool("zensmu", root), *validate_zensmu_args(rest, extreme=role == "extreme")], root)
+    if cmd == "zensmu-batch" and role == "extreme" and not rest:
+        return cmd_zensmu_batch(read_stdin(), root, extreme=True)
     if cmd == "zensmu-profile-apply" and hw:
         return cmd_zensmu_profile_apply(rest, read_stdin(), root, role == "extreme")
     if role == "hw":

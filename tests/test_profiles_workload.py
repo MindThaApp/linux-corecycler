@@ -253,3 +253,66 @@ def test_unproven_file_offsets_are_never_applied_without_allow(tmp_path):
     p = _p(cpu_result=None, gpu_result=None, co_all=-15)
     plan = wl.plan_apply(p, RESULTS, None, False, 2900, cpu_base=tmp_path)
     assert plan.refused and "unproven" in plan.refused.lower()
+
+
+# --- extreme writes: one privileged run per apply ---------------------------------------
+
+
+def _extreme_apply(batch_lines):
+    """apply() of a profile with three zensmu writes, all with --allow-extreme, as a
+    user with the hardware helper; returns (report, every subprocess argv)."""
+    import json
+    import subprocess
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from corecycler import access
+    from corecycler.power import zensmu as zs
+
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        if argv[:3] == ["pkexec", access.EXTREME_PATH, "zensmu-batch"]:
+            sent = [json.loads(line) for line in kw["input"].splitlines()]
+            assert all(a[-1] == "--allow-extreme" for a in sent) and len(sent) == 3
+            out = "\n".join(json.dumps(x) for x in batch_lines)
+            code = 0 if all(c == 0 for c, _ in batch_lines) and len(batch_lines) == 3 else 1
+            return subprocess.CompletedProcess(argv, code, out + "\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    prof = wl.WorkloadProfile(
+        "x", cpu_result=None, gpu_result=None, fmax_mhz=None, igpu_set=False, cores=None,
+        stapm_w=60, slow_w=60, fast_w=70, apu_slow_w=40, ppt_w=90,
+    )  # fmt: skip
+    zen = zs.ZenSmu()
+    with (
+        patch.object(zs.ZenSmu, "binary", return_value="/usr/bin/zensmu"),
+        patch.object(access, "use_helper", return_value=Path(access.HW_PATH)),
+        patch.object(zs.subprocess, "run", side_effect=run),
+        patch.object(zs.power_writes, "mark"),
+        patch.object(wl.fmax_floor, "sync", return_value=True),
+    ):
+        cur = wl.CurrentState(fmax_mhz=None, igpu_max_mhz=None, limits=(100, 100, 100))
+        rep = wl.apply(prof, zen, MagicMock(), [], allow_extreme=True, is_tuning=lambda: False, current=cur)
+    return rep, calls
+
+
+def _privileged(calls):
+    return [c for c in calls if c[:1] == ["pkexec"]]
+
+
+def test_three_extreme_steps_make_one_privileged_call():
+    rep, calls = _extreme_apply([[0, "Done"]] * 3)
+    assert rep.ok, rep.message
+    assert _privileged(calls) == [["pkexec", "/usr/local/lib/zenwatt/zenwatt-extreme", "zensmu-batch"]]
+    assert len(rep.done) == 3
+
+
+def test_a_failed_extreme_batch_rolls_back_with_at_most_one_more_call():
+    rep, calls = _extreme_apply([[0, "Done"], [1, "busy"]])
+    assert not rep.ok and "busy" in rep.message and rep.rolled_back is not None
+    priv = _privileged(calls)
+    assert priv[0][2] == "zensmu-batch" and len(priv) == 2  # the batch, then the rollback
+    assert priv[1][2:] == ["zensmu", "rollback", "-y", "-q", "--allow-extreme"]
+    assert len(rep.done) == 1

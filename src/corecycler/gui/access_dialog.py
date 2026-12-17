@@ -50,7 +50,8 @@ INTRO = (
     "hardware one without a password: it only sends Curve Optimizer and power-limit commands from a "
     "fixed list, with range checks, and zensmu writes within its safe limits\n\n"
     "After that ZenWatt runs as a normal app, with no password at startup. Settings beyond the safe "
-    "limits and boot services ask for the administrator password (kept for a few minutes)."
+    "limits ask for the administrator password every time (once per apply); boot services ask once "
+    "and keep it for a few minutes."
 )
 UPDATE_INTRO = (
     "This ZenWatt carries a different version of the hardware access helper than the one installed. "

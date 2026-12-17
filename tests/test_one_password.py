@@ -332,3 +332,80 @@ def test_crash_resume_service_on_and_off_are_one_run_each(tmp_path, as_user):
     ok, msg = svc.disable()
     assert ok, msg
     assert run.privileged() == [["pkexec", ADMIN, "batch"]] and not (tmp_path / h.UNIT_DIR / h.TUNER_UNIT).exists()
+
+
+def test_batch_runs_nothing_when_a_later_install_would_be_refused(tmp_path):
+    ran = []
+    foreign = tmp_path / h.UNIT_DIR / h.TUNER_UNIT
+    foreign.parent.mkdir(parents=True)
+    foreign.write_text("[Unit]\n")  # not ours
+    data = _batch(
+        ["system-install", "igpu", "2700", "5"],
+        ["systemctl", "daemon-reload"],
+        ["system-install", "tuner", "alice", "/usr/bin/python3", "/opt/src", "0", "0"],
+    )
+    with pytest.raises(h.HelperError, match="not written by ZenWatt"):
+        h.cmd_batch(data, tmp_path, "alice", run=lambda *a, **k: ran.append(a))
+    assert ran == [] and not (tmp_path / h.IGPU_CONF).exists()
+    data = _batch(
+        ["system-install", "igpu", "2700", "5"],
+        ["system-install", "cpu-clock", "bob", "/usr/bin/python3", "/opt/src"],
+    )
+    with pytest.raises(h.HelperError, match="user who installs"):
+        h.cmd_batch(data, tmp_path, "alice", run=lambda *a, **k: ran.append(a))
+    assert ran == [] and not (tmp_path / h.IGPU_CONF).exists()
+
+
+@pytest.mark.parametrize("data", [b"[" * 100000 + b"\n", b"\xff\xfe\n", b"[1\n"])
+def test_batch_bad_json_is_a_one_line_error(tmp_path, data, capsys):
+    with pytest.raises(h.HelperError) as e:
+        h.cmd_batch(data, tmp_path, "alice", run=lambda *a, **k: None)
+    assert "\n" not in str(e.value)
+
+
+def test_pause_file_must_be_roots_own():
+    assert '[ -f "$PAUSE" ] && [ ! -L "$PAUSE" ] && [ -O "$PAUSE" ]' in h.IGPU_APPLY_SCRIPT
+
+
+# --- extreme zensmu writes in one run ------------------------------------------------
+
+
+def test_zensmu_batch_only_for_the_extreme_program(tmp_path):
+    for role in ("hw", "admin"):
+        with pytest.raises(h.HelperError):
+            h.dispatch(role, "zensmu-batch", [], tmp_path)
+
+
+def _zbatch(tmp_path, ops, codes, capsys):
+    ran = []
+
+    def run(argv, **_kw):
+        ran.append(argv)
+        code = codes[len(ran) - 1]
+        return subprocess.CompletedProcess(argv, code, "", "clamped" if code else "")
+
+    (tmp_path / "run").mkdir(exist_ok=True)
+    with patch.object(h, "find_tool", return_value="/usr/bin/zensmu"):
+        rc = h.cmd_zensmu_batch(_batch(*ops), tmp_path, extreme=True, run=run)
+    return rc, ran, [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+
+
+def test_zensmu_batch_runs_in_order_and_stops_at_the_first_failure(tmp_path, capsys):
+    ops = [
+        ["apu", "set", "--stapm", "60", "-y", "-q", "--allow-extreme"],
+        ["pbo", "set", "--ppt", "90", "-y", "-q", "--allow-extreme"],
+        ["apu", "set", "--apu-slow", "40", "-y", "-q", "--allow-extreme"],
+    ]
+    rc, ran, out = _zbatch(tmp_path, ops, [0, 0, 0], capsys)
+    assert rc == 0 and [a[1:] for a in ran] == ops and [c for c, _ in out] == [0, 0, 0]
+    rc, ran, out = _zbatch(tmp_path, ops, [0, 2, 0], capsys)
+    assert rc == 1 and len(ran) == 2 and out == [[0, ""], [2, "clamped"]]
+
+
+def test_zensmu_batch_checks_every_write_first(tmp_path, capsys):
+    ops = [["apu", "set", "--stapm", "60", "-y"], ["persist", "save", "-y"]]
+    with pytest.raises(h.HelperError):
+        _zbatch(tmp_path, ops, [0, 0], capsys)
+    ops = [["apu", "set", "--stapm", "60"]] * (h.ZENSMU_BATCH_MAX + 1)
+    with pytest.raises(h.HelperError):
+        _zbatch(tmp_path, ops, [0] * 20, capsys)

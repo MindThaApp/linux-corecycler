@@ -103,15 +103,15 @@ class TestContent:
             assert ".venv" not in text and "corecycler/main.py" not in text and "/home" not in text
         assert f"{HW} perms" in h.UDEV_RULE_TEXT and f"ExecStart={HW} perms" in h.PERMS_UNIT_TEXT
 
-    def test_three_polkit_actions_admin_ones_keep_the_password_briefly(self):
+    def test_three_polkit_actions_only_the_admin_one_keeps_the_password(self):
         policy = h.POLKIT_POLICY_TEXT
         blocks = {}
         for action, path in ((h.ACTION_HW, HW), (h.ACTION_EXTREME, EXTREME), (h.ACTION_ADMIN, ADMIN)):
             assert f'"{action}"' in policy and f">{path}<" in policy
             blocks[action] = policy.split(f'<action id="{action}">', 1)[1].split("</action>", 1)[0]
-        assert "auth_admin_keep" not in blocks[h.ACTION_HW] and "<allow_active>auth_admin<" in blocks[h.ACTION_HW]
-        for action in (h.ACTION_EXTREME, h.ACTION_ADMIN):
-            assert blocks[action].count("auth_admin_keep") == 3
+        for action in (h.ACTION_HW, h.ACTION_EXTREME):  # beyond-safe writes ask every time
+            assert "auth_admin_keep" not in blocks[action] and "<allow_active>auth_admin<" in blocks[action]
+        assert blocks[h.ACTION_ADMIN].count("auth_admin_keep") == 3
 
     def test_rules_free_only_the_hardware_action(self):
         rules = h.polkit_rules_text()
