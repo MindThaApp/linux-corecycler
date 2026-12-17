@@ -360,12 +360,9 @@ def _write_icon(folder: str | None, name: str, svg: str) -> str:
     path = os.path.join(folder or str(user_home() / ".cache" / "corecycler" / "style"), name)
     if folder is None:
         return path.replace(os.sep, "/")
-    try:
-        with open(path, encoding="utf-8") as f:
-            if f.read() == svg:
-                return path.replace(os.sep, "/")
-    except OSError:
-        pass
+    with contextlib.suppress(OSError), open(path, encoding="utf-8") as f:
+        if f.read() == svg:
+            return path.replace(os.sep, "/")
     tmp = os.path.join(folder, f".{name}.{os.getpid()}.tmp")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

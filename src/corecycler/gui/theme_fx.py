@@ -148,7 +148,7 @@ class _Stars(_Pattern):
             for _ in range(max(40, w * h // count_div)):
                 x, y = rng.uniform(0, w), rng.uniform(0, h)
                 r = size * rng.uniform(0.5, 1.2)
-                tint = QColor("#ffffff") if rng.random() < 0.65 else accent
+                tint = QColor(Qt.GlobalColor.white) if rng.random() < 0.65 else accent
                 tint.setAlphaF(rng.uniform(0.35, 0.95))
                 qp.setPen(Qt.PenStyle.NoPen)
                 qp.setBrush(tint)
