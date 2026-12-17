@@ -332,7 +332,6 @@ class TunerTab(QWidget):
         self._resume_proven: dict[int, int] = {}
         self._summary_session_id: int | None = None
         self._summary_panel.setVisible(False)
-        top_layout.addWidget(self._summary_panel)
 
         # Changes since the last tested setup (hidden unless a snapshot exists)
         self._retest_panel = QGroupBox("Changes since last tested setup")
@@ -408,6 +407,8 @@ class TunerTab(QWidget):
 
         # Fixed bar above the splitter so the main actions never scroll away.
         layout.addLayout(btn_layout)
+        # Unfinished-session panel at full height, outside the small settings pane.
+        layout.addWidget(self._summary_panel)
 
         settings_scroll = QScrollArea()
         settings_scroll.setWidgetResizable(True)

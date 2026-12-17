@@ -13,7 +13,7 @@ from corecycler.gui.style import phase_label, theme
 if TYPE_CHECKING:
     from corecycler.tuner.state import TunerPhase
 
-TILE_MIN_WIDTH = 150
+TILE_MIN_WIDTH = 140
 _MAX_COLUMNS = 8
 
 
@@ -39,46 +39,41 @@ class CoreTile(QFrame):
             " border-radius: 6px; }"
         )
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setContentsMargins(8, 5, 8, 5)
         lay.setSpacing(4)
 
         top = QHBoxLayout()
         self.title = QLabel(f"Core {data.core}")
         font = self.title.font()
-        font.setPointSizeF(font.pointSizeF() * 1.25)
         font.setBold(True)
         self.title.setFont(font)
         top.addWidget(self.title)
-        top.addStretch()
         self.note_marker = QLabel("ⓘ")
         self.note_marker.setStyleSheet(f"color: {theme.COLOR_WARN};")
         self.note_marker.setVisible(bool(data.note))
         top.addWidget(self.note_marker)
-        lay.addLayout(top)
-
-        mid = QHBoxLayout()
-        self.proven_label = QLabel(str(data.proven))
-        pf = self.proven_label.font()
-        pf.setPointSizeF(pf.pointSizeF() * 1.6)
-        pf.setBold(True)
-        self.proven_label.setFont(pf)
-        self.proven_label.setToolTip("Proven value")
-        mid.addWidget(self.proven_label)
-        mid.addStretch()
+        top.addStretch()
         color = theme.PHASE_COLORS[data.phase]
         self.chip = QLabel(phase_label(data.phase))
         self.chip.setStyleSheet(
             f"color: {color}; border: 1px solid {color}; border-radius: 8px; padding: 0px 7px; font-size: 11px;"
         )
-        mid.addWidget(self.chip)
-        lay.addLayout(mid)
+        top.addWidget(self.chip)
+        lay.addLayout(top)
 
         row = QHBoxLayout()
-        row.addWidget(QLabel("Resume"))
+        self.proven_label = QLabel(str(data.proven))
+        pf = self.proven_label.font()
+        pf.setPointSizeF(pf.pointSizeF() * 1.3)
+        pf.setBold(True)
+        self.proven_label.setFont(pf)
+        self.proven_label.setToolTip("Proven value")
+        row.addWidget(self.proven_label)
+        row.addStretch()
         self.spin = QSpinBox()
         self.spin.setRange(data.lo, data.hi)
         self.spin.setValue(max(data.lo, min(data.hi, data.proven)))
-        self.spin.setToolTip(f"Core {data.core} resumes from this value (proven {data.proven}).")
+        self.spin.setToolTip(f"Resume from: core {data.core} continues from this value (proven {data.proven}).")
         row.addWidget(self.spin, 1)
         lay.addLayout(row)
 
@@ -130,6 +125,9 @@ class CoreTileGrid(QWidget):
             self._grid.addWidget(t, i // cols, i % cols)
         for c in range(cols):
             self._grid.setColumnStretch(c, 1)
+        rows = -(-len(self._tiles) // cols) if self._tiles else 0
+        tile_h = max((t.sizeHint().height() for t in self._tiles), default=0)
+        self.setMinimumHeight(rows * tile_h + max(0, rows - 1) * self._grid.spacing())
         self.updateGeometry()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
