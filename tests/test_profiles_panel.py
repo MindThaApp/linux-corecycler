@@ -756,7 +756,9 @@ def test_window_close_asks_the_panel():
 
     for allowed in (False, True):
         panel = SimpleNamespace(confirm_close=lambda allowed=allowed: allowed)
-        fake = SimpleNamespace(_zensmu_tab=SimpleNamespace(_workload_panel=panel), _closing=False, _worker=None)
+        fake = SimpleNamespace(
+            _zensmu_tab=SimpleNamespace(_workload_panel=panel), _closing=False, _worker=None, _quitting=True, _tray=None
+        )
         ev = QCloseEvent()
         ev.accept()
         with contextlib.suppress(AttributeError):  # the rest of the close path needs a real window
