@@ -59,6 +59,7 @@ from corecycler.gui.style import PHASE_TO_GRID, button_qss, phase_label, status_
 from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.gui.widgets import limit_hint
 from corecycler.gui.widgets.columns import resizable_columns, valid_widths
+from corecycler.gui.widgets.core_tiles import CoreTileData, CoreTileGrid
 from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
@@ -309,18 +310,17 @@ class TunerTab(QWidget):
         summary_layout.addWidget(self._summary_service)
         self._summary_events = QPlainTextEdit()
         self._summary_events.setReadOnly(True)
-        self._summary_events.setMaximumHeight(110)
+        self._summary_events.setFixedHeight(
+            self._summary_events.fontMetrics().lineSpacing() * 4 + 2 * self._summary_events.frameWidth() + 12
+        )
         summary_layout.addWidget(self._summary_events)
-        self._resume_table = QTableWidget(0, 5)
-        self._resume_table.setHorizontalHeaderLabels(["Core", "Phase", "Proven", "Resume from", "Note"])
-        self._resume_table.verticalHeader().setVisible(False)
-        self._resume_table.setMaximumHeight(180)
-        self._resume_table.setToolTip(
+        self._resume_grid = CoreTileGrid()
+        self._resume_grid.setToolTip(
             "Resume from: closer to 0 than the proven value is taken as known good and the core\n"
             "searches further from there; more negative is untested, so the core confirms it\n"
             "first and backs off if it fails. Every edit is logged."
         )
-        summary_layout.addWidget(self._resume_table)
+        summary_layout.addWidget(self._resume_grid)
         edit_row = QHBoxLayout()
         self._resume_apply_btn = QPushButton("Apply resume values")
         self._resume_apply_btn.setToolTip("Store the edited Resume from values; Resume then continues from them.")
@@ -635,7 +635,6 @@ class TunerTab(QWidget):
         self._per_core_start_table = FoldedTable(len(core_ids), 2)
         self._per_core_start_table.setHorizontalHeaderLabels(["Core", "Start"])
         self._per_core_start_table.verticalHeader().setVisible(False)
-        self._per_core_start_table.setMaximumHeight(160)
         self._per_core_start_spins: dict[int, QSpinBox] = {}
         for row, core in enumerate(core_ids):
             item = QTableWidgetItem(str(core))
@@ -646,6 +645,10 @@ class TunerTab(QWidget):
             spin.setToolTip(f"Start value for core {core}")
             self._per_core_start_table.setCellWidget(row, 1, spin)
             self._per_core_start_spins[core] = spin
+        pct = self._per_core_start_table
+        pct.resizeRowsToContents()
+        pct.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        pct.setFixedHeight(pct.horizontalHeader().height() + pct.verticalHeader().length() + 2 * pct.frameWidth() + 2)
         self._per_core_start_table.setVisible(False)
         self._per_core_start_check.toggled.connect(self._per_core_start_table.setVisible)
         search_layout.addRow("", self._per_core_start_table)
@@ -2260,27 +2263,16 @@ class TunerTab(QWidget):
         self._summary_session_id = sid
         self._resume_spins = {}
         self._resume_proven = {}
-        self._resume_table.setRowCount(len(states))
-        for row, (core, cs) in enumerate(sorted(states.items())):
+        tiles = []
+        for core, cs in sorted(states.items()):
             proven = manual.proven_value(cs)
             self._resume_proven[core] = proven
             note = ""
             if cs.user_offset is not None:
                 untested = cs.phase == TunerPhase.CONFIRMING and cs.best_offset == cs.user_offset
                 note = f"user edit {cs.user_offset}" + (" (untested)" if untested else "")
-            for col, text in enumerate((str(core), phase_label(cs.phase), str(proven))):
-                item = QTableWidgetItem(text)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._resume_table.setItem(row, col, item)
-            spin = QSpinBox()
-            spin.setRange(lo, hi)
-            spin.setValue(max(lo, min(hi, proven)))
-            spin.setToolTip(f"Core {core} resumes from this value (proven {proven}).")
-            self._resume_table.setCellWidget(row, 3, spin)
-            self._resume_spins[core] = spin
-            note_item = QTableWidgetItem(note)
-            note_item.setFlags(note_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._resume_table.setItem(row, 4, note_item)
+            tiles.append(CoreTileData(core, cs.phase, proven, lo, hi, note))
+        self._resume_spins = self._resume_grid.set_tiles(tiles)
 
     def resume_edits(self) -> dict[int, int]:
         """Typed Resume from values that differ from the proven ones."""
