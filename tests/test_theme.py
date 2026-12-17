@@ -18,7 +18,7 @@ if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 
-from corecycler.gui import style
+from corecycler.gui import style, themes
 
 TEXT_MIN = 4.5
 DIM_MIN = 3.0
@@ -64,6 +64,8 @@ def _palette(
 BREEZE_DARK = _palette("#202326", "#141618", "#1d1f22", "#fcfcfc", "#45494d", "#3daee9", "#fcfcfc")
 BREEZE_LIGHT = _palette("#eff0f1", "#ffffff", "#f7f7f7", "#232629", "#c4c8cc", "#3daee9", "#ffffff")
 SCHEMES = [(style.DARK, BREEZE_DARK), (style.LIGHT, BREEZE_LIGHT)]
+# every named theme in gui/themes.py runs through all the readability tests above
+SCHEMES += [pytest.param(t["base"], style.theme_palette(k), id=k) for k, t in themes.THEMES.items()]
 
 
 class TestContrastHelper:
@@ -292,3 +294,65 @@ class TestFollowingTheDesktop:
             app.setPalette(original)
             probe.deleteLater()
             style.use_scheme(style.LIGHT, QPalette())
+
+
+@pytest.mark.parametrize("name", list(themes.THEMES))
+class TestEveryNamedTheme:
+    def test_has_exactly_the_documented_keys(self, name):
+        keys = set(themes.THEMES[name])
+        assert set(themes.THEME_KEYS) <= keys <= set(themes.THEME_KEYS) | set(themes.OPTIONAL_KEYS)
+        assert themes.THEMES[name]["base"] in (style.DARK, style.LIGHT)
+
+    def test_body_text_is_aa_on_every_surface(self, name):
+        t = themes.THEMES[name]
+        for surface in ("window", "base_bg", "alt"):
+            ratio = contrast(t["text"], t[surface])
+            assert ratio >= TEXT_MIN, f"{name}: text on {surface} at {ratio:.2f}:1"
+
+    def test_selection_text_is_aa(self, name):
+        t = themes.THEMES[name]
+        assert contrast(t["on_highlight"], t["highlight"]) >= TEXT_MIN
+
+    def test_accent_stands_out_from_the_surfaces(self, name):
+        t = themes.THEMES[name]
+        for surface in ("window", "base_bg", "alt"):
+            assert contrast(t["accent"], t[surface]) >= GRAPHIC_MIN, f"{name}: accent on {surface}"
+
+    def test_chart_lines_stand_out_from_the_chart_background(self, name):
+        t = themes.THEMES[name]
+        ground = t.get("chart_bg", t["base_bg"])
+        for color in t.get("chart", ()):
+            assert contrast(color, ground) >= GRAPHIC_MIN, f"{name}: chart {color} on {ground}"
+        assert len(t.get("chart", (0,) * 4)) == 4
+
+    def test_gradient_keeps_text_readable(self, name):
+        t = themes.THEMES[name]
+        for end in t["gradient"] or ():
+            assert contrast(t["text"], end) >= TEXT_MIN
+
+    def test_resolves_to_a_complete_color_set(self, name):
+        resolved = style.resolve_theme(name)
+        assert resolved["ACCENT"] == themes.THEMES[name]["accent"]
+        assert set(resolved) >= set(style.resolve(style.DARK, BREEZE_DARK))
+
+
+class TestSwitchingThemes:
+    def test_apply_theme_switches_colors_and_back_to_system(self):
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        original = QPalette(app.palette())
+        sheet = app.styleSheet()
+        try:
+            style.follow(app)
+            style.apply_theme(app, "space")
+            assert style.active_theme() == "space"
+            assert themes.THEMES["space"]["window"] == style.theme.BG_WINDOW
+            assert "qlineargradient" in app.styleSheet()
+            style.apply_theme(app, "no-such-theme")
+            assert style.active_theme() == themes.SYSTEM
+            assert "qlineargradient" not in app.styleSheet()
+        finally:
+            app.setPalette(original)
+            app.setStyleSheet(sheet)
+            style._state["name"] = themes.SYSTEM

@@ -400,14 +400,14 @@ class TestLoadToCOEnabledForHardened:
 
 
 class TestNoStrayDisplayConstants:
-    """The display standard lives in gui/style.py alone; a hex literal in any
+    """The display standard lives in gui/style.py and the theme data in gui/themes.py; a hex literal in any
     other GUI file is a stray that can drift from the palette."""
 
     def test_no_hex_colors_outside_style(self):
         gui = Path(__file__).parent.parent / "src" / "corecycler" / "gui"
         offenders = []
         for f in sorted(gui.rglob("*.py")):
-            if f.name == "style.py":
+            if f.name in ("style.py", "themes.py"):
                 continue
             for i, line in enumerate(f.read_text().splitlines(), 1):
                 if re.search(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", line):

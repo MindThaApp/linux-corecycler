@@ -8,11 +8,15 @@ value freezes it at import time and a scheme change is then never seen.
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 
+from corecycler.gui import themes
 from corecycler.tuner.state import TunerPhase
 
 DARK = "dark"
@@ -155,7 +159,7 @@ def _mix(a: QColor, b: QColor, t: float) -> str:
 
 
 _DIM_STEPS: dict[str, tuple[float, float, float, float]] = {
-    DARK: (0.28, 0.42, 0.52, 0.62),
+    DARK: (0.28, 0.40, 0.46, 0.52),
     LIGHT: (0.20, 0.30, 0.38, 0.45),
 }
 
@@ -172,6 +176,7 @@ def _neutrals(scheme: str, palette: QPalette) -> dict[str, str]:
         "COLOR_MUTED": _mix(text, window, muted),
         "COLOR_MUTED_DARK": _mix(text, window, muted_dark),
         "COLOR_MUTED_DARKER": _mix(text, window, muted_darker),
+        "BG_WINDOW": window.name(),
         "BG_PANEL_DARK": palette.color(role.Base).name(),
         "BG_PANEL": palette.color(role.AlternateBase).name(),
         "BG_DEFAULT": palette.color(role.AlternateBase).name(),
@@ -227,13 +232,23 @@ def _status_colors(c: dict[str, str]) -> dict[str, str]:
     }
 
 
-def resolve(scheme: str, palette: QPalette) -> dict[str, object]:
-    """Every display color for one scheme against one desktop palette."""
+def resolve(
+    scheme: str,
+    palette: QPalette,
+    accent: str | None = None,
+    chart: tuple[str, str, str, str] | None = None,
+    chart_bg: str | None = None,
+) -> dict[str, object]:
+    """Every display color for one scheme against one palette (the desktop's or a theme's)."""
     if scheme not in _SEMANTIC:
         raise ValueError(f"unknown color scheme {scheme!r}")
     colors: dict[str, str] = dict(_SEMANTIC[scheme])
     colors.update(_neutrals(scheme, palette))
     colors["CHART_FREQ"] = colors["COLOR_ACTIVE"]
+    if chart:
+        colors["CHART_FREQ"], colors["CHART_TEMP"], colors["CHART_POWER"], colors["CHART_VOLT"] = chart
+    colors["CHART_BG"] = chart_bg or colors["BG_PANEL_DARK"]
+    colors["ACCENT"] = accent or colors["BG_SELECTED"]
     values: dict[str, object] = dict(colors)
     values["STATE_COLORS"] = _state_colors(colors)
     values["PHASE_COLORS"] = _phase_colors(colors)
@@ -266,6 +281,87 @@ def use_scheme(scheme: str, palette: QPalette) -> None:
     vars(theme).update(resolved)
 
 
+_THEME_GROUPS = (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled)
+
+
+def theme_palette(name: str) -> QPalette:
+    """The Qt palette for a named theme (so native widgets and the neutrals follow it)."""
+    t = themes.THEMES[name]
+    role = QPalette.ColorRole
+    p = QPalette()
+    text, window = QColor(t["text"]), QColor(t["window"])
+    dim = QColor(_mix(text, window, 0.5))
+    pairs = {
+        role.Window: t["window"],
+        role.Base: t["base_bg"],
+        role.AlternateBase: t["alt"],
+        role.WindowText: t["text"],
+        role.Text: t["text"],
+        role.ButtonText: t["text"],
+        role.Button: t["alt"],
+        role.Mid: t["mid"],
+        role.Highlight: t["highlight"],
+        role.HighlightedText: t["on_highlight"],
+        role.Link: t["accent"],
+        role.ToolTipBase: t["alt"],
+        role.ToolTipText: t["text"],
+        role.PlaceholderText: _mix(text, window, 0.5),
+    }
+    pairs.update(
+        {
+            # bevel/frame roles: Fusion draws the tab-bar base and frames with these
+            role.Light: t["window"],
+            role.Midlight: _mix(window, text, 0.12),
+            role.Dark: _mix(window, QColor("#000000"), 0.4),
+            role.Shadow: _mix(window, QColor("#000000"), 0.7),
+        }
+    )
+    for group in _THEME_GROUPS:
+        for r, color in pairs.items():
+            p.setColor(group, r, QColor(color))
+    for r in (role.WindowText, role.Text, role.ButtonText):
+        p.setColor(QPalette.ColorGroup.Disabled, r, dim)
+    return p
+
+
+def resolve_theme(name: str) -> dict[str, object]:
+    """Every display color for a named theme."""
+    t = themes.THEMES[name]
+    return _resolve_entry(t, theme_palette(name))
+
+
+def _resolve_entry(t: dict, palette: QPalette) -> dict[str, object]:
+    return resolve(t["base"], palette, t["accent"], t.get("chart"), t.get("chart_bg"))
+
+
+def _arrow_files(color: str) -> tuple[str, str]:
+    """Up / down chevrons as SVG files: stylesheets can only take images from files."""
+    folder = os.path.join(tempfile.gettempdir(), f"corecycler-style-{os.getuid()}")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    out = []
+    for which, d in (("up", "M3 8l4-4 4 4"), ("down", "M3 5l4 4 4-4")):
+        path = os.path.join(folder, f"{which}-{color.lstrip('#')}.svg")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(
+                f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="{d}" fill="none" '
+                f'stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            )
+        out.append(path.replace(os.sep, "/"))
+    return out[0], out[1]
+
+
+def _tick_file(color: str) -> str:
+    folder = os.path.join(tempfile.gettempdir(), f"corecycler-style-{os.getuid()}")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, f"tick-{color.lstrip('#')}.svg")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="M3 7.5l3 3 5-6.5" fill="none" '
+            f'stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        )
+    return path.replace(os.sep, "/")
+
+
 def scrollbar_qss(colors) -> str:
     """Thick, rounded, arrow-less scrollbars in the scheme's neutrals."""
     c = colors if isinstance(colors, dict) else vars(colors)
@@ -286,19 +382,164 @@ def scrollbar_qss(colors) -> str:
     return "".join(out)
 
 
-def follow(app) -> None:
-    """Render in the desktop's color scheme, now and whenever the desktop changes it."""
+def app_qss(colors, gradient: tuple[str, str] | None = None) -> str:
+    """The shared look: 8px rhythm, 6-8px corners, one accent, calm borders, soft hover states."""
+    c = colors if isinstance(colors, dict) else vars(colors)
+    text, window = QColor(c["COLOR_TEXT_BRIGHT"]), QColor(c["BG_WINDOW"])
+    raised = c["BG_PANEL"]
+    hover = _mix(QColor(raised), text, 0.08)
+    pressed = _mix(QColor(raised), text, 0.16)
+    border = _mix(window, text, 0.18)
+    accent = c["ACCENT"]
+    tint = _mix(window, QColor(accent), 0.05)
+    tab_on = _mix(window, QColor(accent), 0.16)
+    up, down = _arrow_files(c["COLOR_MUTED"])
+    bg = ""
+    if gradient:
+        bg = (
+            "QMainWindow, QDialog { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+            f"stop:0 {gradient[0]}, stop:1 {gradient[1]}); }}"
+        )
+    return (
+        bg + f"QToolTip {{ background: {raised}; color: {c['COLOR_TEXT_BRIGHT']}; border: 1px solid {border}; "
+        f"border-radius: 6px; padding: 4px 8px; }}"
+        f"QGroupBox {{ border: 1px solid {border}; border-radius: 8px; margin-top: 16px; padding: 8px; "
+        f"background: {tint}; }}"
+        f"QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 12px; "
+        f"padding: 0 6px; color: {accent}; font-weight: bold; }}"
+        f"QPushButton, QToolButton {{ background: {raised}; border: 1px solid {border}; border-radius: 6px; "
+        f"padding: 5px 12px; }}"
+        f"QPushButton:hover, QToolButton:hover {{ background: {hover}; border-color: {accent}; }}"
+        f"QPushButton:pressed, QToolButton:pressed {{ background: {pressed}; }}"
+        f"QPushButton:checked, QToolButton:checked {{ border-color: {accent}; }}"
+        f"QPushButton:focus {{ border-color: {accent}; }}"
+        f"QPushButton:disabled, QToolButton:disabled {{ color: {c['COLOR_MUTED']}; border-color: {border}; }}"
+        f"QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{ "
+        f"background: {c['BG_PANEL_DARK']}; border: 1px solid {border}; border-radius: 6px; padding: 4px 8px; "
+        f"selection-background-color: {c['BG_SELECTED']}; selection-color: {c['COLOR_ON_SELECTED']}; }}"
+        f"QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, "
+        f"QComboBox:focus, QComboBox:on {{ border-color: {accent}; }}"
+        f"QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color: {accent}; }}"
+        f"QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{ "
+        f"color: {c['COLOR_MUTED']}; }}"
+        f"QComboBox::drop-down {{ border: none; width: 22px; }}"
+        f"QComboBox::down-arrow {{ image: url({down}); width: 12px; height: 12px; }}"
+        f"QComboBox QAbstractItemView {{ background: {c['BG_PANEL_DARK']}; border: 1px solid {border}; "
+        f"selection-background-color: {c['BG_SELECTED']}; selection-color: {c['COLOR_ON_SELECTED']}; outline: 0; }}"
+        f"QSpinBox, QDoubleSpinBox {{ padding-right: 22px; }}"
+        f"QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin: border; "
+        f"subcontrol-position: top right; width: 20px; border: none; background: transparent; }}"
+        f"QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-origin: border; "
+        f"subcontrol-position: bottom right; width: 20px; border: none; background: transparent; }}"
+        f"QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({up}); width: 10px; height: 10px; }}"
+        f"QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({down}); width: 10px; height: 10px; }}"
+        f"QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; "
+        f"border: 1px solid {_mix(window, text, 0.4)}; background: {c['BG_PANEL_DARK']}; }}"
+        f"QCheckBox::indicator {{ border-radius: 4px; }}"
+        f"QRadioButton::indicator {{ border-radius: 9px; }}"
+        f"QCheckBox::indicator:hover, QRadioButton::indicator:hover {{ border-color: {accent}; }}"
+        f"QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent}; "
+        f"image: url({_tick_file(c['BG_WINDOW'])}); }}"
+        f"QRadioButton::indicator:checked {{ border: 5px solid {accent}; background: {c['BG_PANEL_DARK']}; }}"
+        f"QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{ border-color: {border}; }}"
+        f"QTabWidget::pane {{ border: none; border-top: 1px solid {border}; }}"
+        f"QTabBar::tab {{ background: transparent; color: {c['COLOR_TEXT_DIM']}; padding: 8px 16px; "
+        f"border: none; border-bottom: 2px solid transparent; margin-right: 2px; "
+        f"border-top-left-radius: 6px; border-top-right-radius: 6px; }}"
+        f"QTabBar::tab:hover:!selected {{ background: {raised}; color: {c['COLOR_TEXT_BRIGHT']}; }}"
+        f"QTabBar::tab:selected {{ color: {c['COLOR_TEXT_BRIGHT']}; background: {tab_on}; "
+        f"border-bottom: 2px solid {accent}; font-weight: bold; }}"
+        f"QHeaderView::section {{ background: {raised}; color: {c['COLOR_TEXT_DIM']}; border: none; "
+        f"border-bottom: 1px solid {border}; border-right: 1px solid {border}; padding: 6px 8px; "
+        f"font-weight: bold; }}"
+        f"QTableView, QTreeView, QListView, QTableWidget, QTreeWidget, QListWidget {{ "
+        f"background: {c['BG_PANEL_DARK']}; alternate-background-color: {raised}; border: 1px solid {border}; "
+        f"border-radius: 6px; gridline-color: {border}; outline: 0; "
+        f"selection-background-color: {c['BG_SELECTED']}; selection-color: {c['COLOR_ON_SELECTED']}; }}"
+        f"QTableView::item, QTreeView::item, QListView::item {{ padding: 3px 4px; }}"
+        f"QMenu {{ background: {raised}; border: 1px solid {border}; border-radius: 8px; padding: 4px; }}"
+        f"QMenu::item {{ padding: 6px 18px; border-radius: 5px; }}"
+        f"QMenu::item:selected {{ background: {c['BG_SELECTED']}; color: {c['COLOR_ON_SELECTED']}; }}"
+        f"QMenu::separator {{ height: 1px; background: {border}; margin: 4px 6px; }}"
+        f"QProgressBar {{ background: {c['BG_PANEL_DARK']}; border: 1px solid {border}; border-radius: 6px; "
+        f"text-align: center; }}"
+        f"QProgressBar::chunk {{ background: {accent}; border-radius: 5px; }}"
+        f"QStatusBar {{ border-top: 1px solid {border}; }}"
+        f"QSplitter::handle {{ background: {border}; }}" + scrollbar_qss(c)
+    )
+
+
+_state: dict = {"name": themes.SYSTEM, "system_palette": None}
+
+
+def active_theme() -> str:
+    return _state["name"]
+
+
+def theme_choices() -> list[tuple[str, str, str]]:
+    """(id, label, tooltip) for the picker, System first."""
+    out = [(themes.SYSTEM, "System", "Follow the desktop's light or dark setting")]
+    out += [(k, t["label"], t["tooltip"]) for k, t in themes.THEMES.items()]
+    return out
+
+
+def apply_theme(app, name: str) -> None:
+    """Switch the whole app to a named theme (or back to System) right now."""
+    if name != themes.SYSTEM and name not in themes.THEMES:
+        name = themes.SYSTEM
+    _state["name"] = name
+    old = {k: v for k, v in vars(theme).items() if isinstance(v, str) and v.startswith("#")}
+    gradient = None
+    if name == themes.SYSTEM:
+        palette = _state["system_palette"] or QPalette(app.palette())
+        if app.palette() != palette:
+            app.setPalette(palette)
+        use_scheme(scheme_for(app.styleHints().colorScheme(), palette), palette)
+    else:
+        t = themes.THEMES[name]
+        palette = theme_palette(name)
+        app.setPalette(palette)
+        resolved = _resolve_entry(t, palette)
+        vars(theme).clear()
+        vars(theme).update(resolved)
+        gradient = t["gradient"]
+    app.setStyleSheet(app_qss(theme, gradient))
+    # several keys can share one hex (e.g. BTN_RED and COLOR_FAIL): the COLOR_* meaning wins
+    order = sorted(old, key=lambda k: k.startswith("COLOR_"))
+    swap = {old[k].lower(): vars(theme)[k] for k in order if k in vars(theme) and vars(theme)[k] != old[k]}
+    for widget in app.allWidgets():
+        _recolor(widget, swap)
+        widget.update()
+
+
+def _recolor(widget, swap: dict[str, str]) -> None:
+    """Widgets bake theme colors into their own stylesheets when built; carry those over."""
+    sheet = widget.styleSheet()
+    if not sheet or not swap:
+        return
+    fresh = _HEX.sub(lambda m: swap.get(m.group(0).lower(), m.group(0)), sheet)
+    if fresh != sheet:
+        widget.setStyleSheet(fresh)
+
+
+_HEX = re.compile(r"#[0-9a-fA-F]{6}\b")
+
+
+def follow(app, name: str = themes.SYSTEM) -> None:
+    """Render in the chosen theme; under System, follow the desktop's scheme as it changes."""
     hints = app.styleHints()
+    if _state["system_palette"] is None:
+        _state["system_palette"] = QPalette(app.palette())
 
-    def _resolve() -> None:
-        palette = app.palette()
-        use_scheme(scheme_for(hints.colorScheme(), palette), palette)
-        app.setStyleSheet(scrollbar_qss(theme))
-        for widget in app.allWidgets():
-            widget.update()
+    def _on_desktop_change() -> None:
+        if _state["name"] != themes.SYSTEM:
+            return
+        # the desktop repainted app.palette() itself: take it as the new system palette
+        _state["system_palette"] = QPalette(app.palette())
+        apply_theme(app, themes.SYSTEM)
 
-    hints.colorSchemeChanged.connect(lambda _scheme: _resolve())
-    _resolve()
+    hints.colorSchemeChanged.connect(lambda _scheme: _on_desktop_change())
+    apply_theme(app, name)
 
 
 use_scheme(LIGHT, QPalette())
@@ -309,9 +550,13 @@ def font_mono(size: int = 9, bold: bool = False) -> QFont:
 
 
 def button_qss(bg: str) -> str:
+    lift = QColor(bg).lighter(115).name()
+    sink = QColor(bg).darker(115).name()
     return (
-        f"QPushButton {{ background: {bg}; color: white; padding: 6px 14px; "
-        f"border-radius: 4px; font-weight: bold; }}"
+        f"QPushButton {{ background: {bg}; color: white; padding: 6px 14px; border: 1px solid {bg}; "
+        f"border-radius: 6px; font-weight: bold; }}"
+        f"QPushButton:hover {{ background: {lift}; border-color: {lift}; }}"
+        f"QPushButton:pressed {{ background: {sink}; border-color: {sink}; }}"
         f"QPushButton:disabled {{ background: {theme.COLOR_MUTED_DARKER}; "
         f"color: {theme.COLOR_MUTED}; }}"
     )
