@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPushButton,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -76,6 +78,51 @@ log = logging.getLogger(__name__)
 YES = QMessageBox.StandardButton.Yes
 RUN_ACTIVE = "A tuning, stress or check run is open (paused counts). Stop the run first."
 _btn = ZenSmuTab._button  # shared button helper
+
+
+def separate(row: QHBoxLayout) -> None:
+    """A thin vertical line between two groups of buttons."""
+    line = QFrame()
+    line.setFrameShape(QFrame.Shape.VLine)
+    line.setFrameShadow(QFrame.Shadow.Sunken)
+    row.addSpacing(6)
+    row.addWidget(line)
+    row.addSpacing(6)
+
+
+def equalize(row: QHBoxLayout) -> None:
+    """Give every button in the row the same width and left-align the row."""
+    btns = [row.itemAt(i).widget() for i in range(row.count())]
+    btns = [b for b in btns if isinstance(b, QPushButton)]
+    if btns:
+        w = max(b.sizeHint().width() for b in btns)
+        for b in btns:
+            b.setMinimumWidth(w)
+
+
+def _confirm_save_and_apply(parent, name: str) -> bool:
+    """Ask whether to save the editor's unsaved changes and apply (tests patch this)."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("Unsaved changes")
+    box.setText(f"{name} has unsaved changes. Save them and apply?")
+    go = box.addButton("Save && apply", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(go)
+    box.exec()
+    return box.clickedButton() is go
+
+
+def _log_apply(origin: str, name: str, rep) -> None:
+    """One INFO line for the outcome of an apply: applied, refused or failed (with the rollback)."""
+    if rep.ok:
+        log.info("%s: %s applied", origin, name)
+    elif rep.refused:
+        log.info("%s: %s refused: %s", origin, name, rep.message)
+    else:
+        rb = "rollback ran" if rep.rolled_back else "no rollback"
+        log.info("%s: %s failed: %s [%s]", origin, name, rep.message, rb)
+
 
 # Values the firmware does not report: their "now" shows what was applied this boot.
 _UNREADABLE = ("stapm_time", "slow_time", "tdc_soc", "edc_soc", "apu_skin", "dgpu_skin")
@@ -330,10 +377,24 @@ class ProfilesPanel(QGroupBox):
         self._apply_btn = _btn(
             "Apply",
             "Apply the selected profile now: shows the planned steps, asks, then writes them. "
-            "Settings the profile does not set stay as they are.",
+            "Unsaved edits are saved first (you are asked). Settings the profile does not set stay as they are.",
             self._apply,
             row,
         )
+        self._save_btn = _btn(
+            "Save",
+            "Save the editor values into the selected profile (nothing changes on the chip). A changed name "
+            "renames the profile.",
+            self._save,
+            row,
+        )
+        self._try_btn = _btn(
+            "Try now",
+            "Apply these values to the chip now without saving the profile",
+            self._try_now,
+            row,
+        )
+        separate(row)
         # The tab adds Use at boot, Stop at boot and the iGPU re-check here.
         self.boot_row = row
         v.addLayout(row)
@@ -354,9 +415,7 @@ class ProfilesPanel(QGroupBox):
             self._delete,
             row,
         )
-        self._export_btn = _btn(
-            "Export", "Write the selected profile and its settings file to one .zenwatt-profile.zip.", self._export, row
-        )
+        separate(row)
         self._import_btn = _btn(
             "Import",
             "Add a profile from a .zenwatt-profile.zip or a ZenSMU .toml. It is validated first, saved under a "
@@ -364,14 +423,19 @@ class ProfilesPanel(QGroupBox):
             self._import,
             row,
         )
+        self._export_btn = _btn(
+            "Export", "Write the selected profile and its settings file to one .zenwatt-profile.zip.", self._export, row
+        )
         _btn("Open folder", f"Open {self._dir} in the file manager.", self._open_folder, row)
+        equalize(row)
         row.addStretch()
         v.addLayout(row)
 
         self._editor_box = QGroupBox(EDITOR_TITLE)
         self._editor_box.setToolTip(
-            "Editing these values only changes the profile. Save stores them; Apply sends the saved profile "
-            "to the chip, Try now sends these values without saving. Not set leaves that setting on the chip "
+            "Editing these values only changes the profile. Save stores them; Apply sends the profile "
+            "to the chip (after saving any edits), Try now sends these values "
+            "without saving. Not set leaves that setting on the chip "
             'as it is. The grey "now" labels show what the chip runs right now.'
         )
         ev = QVBoxLayout(self._editor_box)
@@ -380,22 +444,6 @@ class ProfilesPanel(QGroupBox):
         fl.setContentsMargins(0, 0, 0, 0)
         self._build_editor(fl)
         ev.addWidget(self._fields)
-        row = QHBoxLayout()
-        self._save_btn = _btn(
-            "Save",
-            "Save the editor values into the selected profile (nothing changes on the chip). A changed name "
-            "renames the profile.",
-            self._save,
-            row,
-        )
-        self._try_btn = _btn(
-            "Try now",
-            "Apply these values to the chip now without saving the profile",
-            self._try_now,
-            row,
-        )
-        row.addStretch()
-        ev.addLayout(row)
         v.addWidget(self._editor_box)
 
         v.addWidget(QLabel("Auto-switch"))
@@ -1038,10 +1086,11 @@ class ProfilesPanel(QGroupBox):
             codename = ""
         return store.target_from(self._dir, codename if isinstance(codename, str) else "")
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """Save the editor into the selected profile; True when it was saved."""
         if self._is_stock():
             self._say(builtin.READ_ONLY_TIP)
-            return
+            return False
         prof = self._from_editor()
         if self._editing is not None and _has_comments(self._editing):
             ask = QMessageBox.question(
@@ -1052,7 +1101,7 @@ class ProfilesPanel(QGroupBox):
                 QMessageBox.StandardButton.No,
             )
             if ask != QMessageBox.StandardButton.Yes:
-                return
+                return False
         try:
             if self._editing is None:
                 path = store.create(self._dir, prof, self._results, self._target())
@@ -1060,7 +1109,7 @@ class ProfilesPanel(QGroupBox):
                 path = store.save(self._editing, prof, self._results, self._target(), self._boot_source())
         except (OSError, ValueError) as e:
             self._say(str(e))
-            return
+            return False
         msg = f"Saved {path.stem}"
         if self._editing is not None and path.stem != self._editing.stem:
             broken = store.load_autoswitch(self._dir).get("broken")
@@ -1070,6 +1119,7 @@ class ProfilesPanel(QGroupBox):
             msg += ". It is the profile used at boot: press Use at boot again to boot with the changes."
         self._say(msg)
         self.reload(path.stem)
+        return True
 
     def _new(self) -> None:
         taken = {e.name for e in self._entries}
@@ -1188,7 +1238,27 @@ class ProfilesPanel(QGroupBox):
 
     # --- apply -----------------------------------------------------------------
 
+    def _has_unsaved(self) -> bool:
+        """The editor holds changes to the selected (non-Stock) profile that are not in its file."""
+        loaded = getattr(self, "_loaded", None)
+        if self._is_stock() or self._editing is None or loaded is None:
+            return False
+        return bool(self._dirty or self._core_edits or self._core_cleared or self._name.text().strip() != loaded.name)
+
     def _apply(self) -> None:
+        if self._has_unsaved():
+            name = self._name.text().strip() or self._current_name() or "This profile"
+            if not _confirm_save_and_apply(self, name):
+                log.info("apply: %s cancelled by user (unsaved changes)", name)
+                return
+            if not self._save():  # the save error is on the status line
+                log.info("save & apply: %s not applied: save failed", name)
+                return
+            self._apply_selected("save & apply")
+            return
+        self._apply_selected("apply")
+
+    def _apply_selected(self, origin: str) -> None:
         e = self._entry()
         if e is not None and e.profile is None:
             self._say(f"{e.name} cannot be read: {e.error}")
@@ -1196,7 +1266,7 @@ class ProfilesPanel(QGroupBox):
         if self._is_stock() and (why := self.stock_refusal()):
             self._say(why)
             return
-        self._apply_profile(e.profile if e else None)
+        self._apply_profile(e.profile if e else None, origin=origin)
 
     def _try_now(self) -> None:
         """Apply the editor values as they are, saved or not; nothing is written to the profile file."""
@@ -1204,13 +1274,15 @@ class ProfilesPanel(QGroupBox):
             if why := self.stock_refusal():
                 self._say(why)
                 return
-            self._apply_profile(copy.deepcopy(self._builtin.profile), "try these values")
+            self._apply_profile(copy.deepcopy(self._builtin.profile), "try these values", "try now")
             return
         prof = self._from_editor()
         prof.name = prof.name or "These values"
-        self._apply_profile(prof, "try these values")
+        self._apply_profile(prof, "try these values", "try now")
 
-    def _apply_profile(self, prof: wl.WorkloadProfile | None, what: str = "apply a profile") -> None:
+    def _apply_profile(
+        self, prof: wl.WorkloadProfile | None, what: str = "apply a profile", origin: str = "apply"
+    ) -> None:
         if not access_dialog.ensure_access(self, what):
             return
         if prof is None or self._busy:
@@ -1223,15 +1295,16 @@ class ProfilesPanel(QGroupBox):
             cur, card = wl.current_state(self._zen, self._igpu)
             return cur, card, wl.plan_apply(prof, self._results, cur, True, card, capper=self._capper())
 
-        self._bg(work, lambda out: self._confirm_apply(prof, *out))
+        self._bg(work, lambda out: self._confirm_apply(prof, *out, origin=origin))
 
-    def _confirm_apply(self, prof: wl.WorkloadProfile, cur, card, plan: wl.Plan | None) -> None:
+    def _confirm_apply(self, prof: wl.WorkloadProfile, cur, card, plan: wl.Plan | None, origin: str = "apply") -> None:
         if plan is None:
             self._busy = False
             self._say(RUN_ACTIVE)
             return
         if plan.refused:
             self._busy = False
+            log.info("%s: %s refused: %s", origin, prof.name, plan.refused)
             self._say(f"Not applied: {plan.refused}")
             return
         if not plan.steps:
@@ -1240,7 +1313,7 @@ class ProfilesPanel(QGroupBox):
             return
         if self._clock_guard is not None:
             handled = self._clock_guard(
-                lambda backed: self._apply_now(prof, cur, card, backed),
+                lambda backed: self._apply_now(prof, cur, card, backed, origin),
                 new_fmax=prof.fmax_mhz,
                 new_igpu=prof.igpu_max_mhz if prof.igpu_set else None,
                 cpu_result=prof.cpu_result,
@@ -1264,6 +1337,7 @@ class ProfilesPanel(QGroupBox):
             text, title = f"Planned steps:\n{steps}\n\nApply {prof.name}?", "Apply profile"
         if QMessageBox.question(self, title, text) != YES:
             self._busy = False
+            log.info("%s: %s cancelled by user", origin, prof.name)
             return
         extreme = self._allow_extreme()
 
@@ -1283,11 +1357,13 @@ class ProfilesPanel(QGroupBox):
 
         def done(rep) -> None:
             self._busy = False
-            self._after_apply(prof, rep)
+            self._after_apply(prof, rep, origin)
 
         self._bg(work, done)
 
-    def _apply_now(self, prof: wl.WorkloadProfile, cur, card, backed: dict[int, int] | None) -> bool:
+    def _apply_now(
+        self, prof: wl.WorkloadProfile, cur, card, backed: dict[int, int] | None, origin: str = "apply"
+    ) -> bool:
         """Apply in this thread (the clock-raise path), with backed-off CPU
         offsets in place of the result's own when given."""
         results = self._results
@@ -1306,10 +1382,11 @@ class ProfilesPanel(QGroupBox):
             card_max_mhz=card,
             capper=self._capper(),
         )
-        self._after_apply(prof, rep)
+        self._after_apply(prof, rep, origin)
         return rep.ok
 
-    def _after_apply(self, prof: wl.WorkloadProfile, rep: wl.ApplyReport) -> None:
+    def _after_apply(self, prof: wl.WorkloadProfile, rep: wl.ApplyReport, origin: str = "apply") -> None:
+        _log_apply(origin, prof.name, rep)
         left = builtin.left_note(prof) if rep.ok and prof.factory else ""
         self._say(f"{rep.message}; {left}" if left else rep.message)
         if rep.ok:
@@ -1461,8 +1538,7 @@ class ProfilesPanel(QGroupBox):
                 capper=self._capper(),
             )
             left = f"; {builtin.left_note(p)}" if rep.ok and p.factory and builtin.left_note(p) else ""
-            if left:
-                log.info("auto-switch: %s%s", rep.message, left)
+            _log_apply("auto-switch", p.name, rep)
             self._call.emit(lambda: self._say(f"Auto-switch: {rep.message}{left}"))
             return rep.ok
 

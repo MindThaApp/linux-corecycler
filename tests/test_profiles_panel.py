@@ -536,3 +536,119 @@ def test_a_not_copied_notice_from_an_earlier_copy_is_shown_when_the_panel_opens(
     p._status.setText("")
     p.reload()
     assert "Bad" not in p._status.text()  # shown once per opening
+
+
+# --- one action row, Apply uses what is on screen, apply log ------------------------------
+
+SAVE_APPLY = "corecycler.gui.profiles_panel._confirm_save_and_apply"
+
+
+def _row_texts(layout):
+    from PySide6.QtWidgets import QFrame, QPushButton
+
+    out = []
+    for i in range(layout.count()):
+        w = layout.itemAt(i).widget()
+        if isinstance(w, QPushButton):
+            out.append(w.text())
+        elif isinstance(w, QFrame):
+            out.append("|")
+    return out
+
+
+def test_button_rows_and_no_bottom_save(panel):
+    assert _row_texts(panel.boot_row) == ["Apply", "Save", "Try now", "|"]
+    box = panel._editor_box
+    assert not box.isAncestorOf(panel._save_btn) and not box.isAncestorOf(panel._try_btn)
+    texts = [b.text() for b in box.findChildren(__import__("PySide6.QtWidgets").QtWidgets.QPushButton)]
+    assert "Save" not in texts and "Try now" not in texts
+
+
+def test_manage_row_order(panel):
+    from PySide6.QtWidgets import QPushButton
+
+    btns = [b.text() for b in panel.findChildren(QPushButton)]
+    i = btns.index("New")
+    assert btns[i : i + 7] == ["New", "Duplicate", "Rename", "Delete", "Import", "Export", "Open folder"]
+
+
+def test_save_and_apply_saves_then_applies(panel, tmp_path):
+    _select(panel, "Quiet")
+    panel._igpu_mhz.setValue(1500)
+    with patch(SAVE_APPLY, return_value=True) as ask, patch(Q, return_value=YES):
+        panel._apply()
+    assert "Quiet" in ask.call_args.args[1]
+    assert _get(tmp_path, "Quiet").igpu_max_mhz == 1500
+    panel._igpu_mock.set_max.assert_called_with(1500)
+
+
+def test_save_failure_does_not_apply(panel, tmp_path):
+    _select(panel, "Quiet")
+    panel._igpu_mhz.setValue(1500)
+    with (
+        patch(SAVE_APPLY, return_value=True),
+        patch("corecycler.gui.profiles_panel.store.save", side_effect=OSError("disk full")),
+        patch(Q, return_value=YES) as q,
+    ):
+        panel._apply()
+    assert not q.called
+    panel._zen_mock.run_write.assert_not_called()
+    assert "disk full" in panel._status.text()
+
+
+def test_cancel_does_nothing(panel, tmp_path, caplog):
+    _select(panel, "Quiet")
+    panel._igpu_mhz.setValue(1500)
+    before = _get(tmp_path, "Quiet").igpu_max_mhz
+    with caplog.at_level("INFO"), patch(SAVE_APPLY, return_value=False), patch(Q) as q:
+        panel._apply()
+    assert not q.called
+    panel._zen_mock.run_write.assert_not_called()
+    assert _get(tmp_path, "Quiet").igpu_max_mhz == before
+    assert "cancelled by user" in caplog.text
+
+
+def test_no_dialog_without_edits(panel):
+    _select(panel, "Quiet")
+    with patch(SAVE_APPLY) as ask, patch(Q, return_value=YES):
+        panel._apply()
+    assert not ask.called
+    assert panel._status.text().startswith("Applied")
+
+
+def test_stock_apply_skips_save_dialog(panel):
+    from corecycler.profiles import builtin
+
+    panel._list.setCurrentRow(0)
+    for i in range(panel._list.count()):
+        if panel._list.item(i).data(0x0100) == builtin.STOCK_KEY:
+            panel._list.setCurrentRow(i)
+    assert not panel._has_unsaved()
+
+
+def test_log_applied_and_declined(panel, caplog):
+    _select(panel, "Quiet")
+    with caplog.at_level("INFO"), patch(Q, return_value=YES):
+        panel._apply()
+    assert "apply: Quiet applied" in caplog.text
+    caplog.clear()
+    panel._igpu_mock.set_max.return_value = (True, "ok")
+    _select(panel, "Quiet")
+    panel._igpu_mhz.setValue(1500)
+    with caplog.at_level("INFO"), patch(Q, return_value=NO):
+        panel._try_now()
+    assert "try now: Quiet cancelled by user" in caplog.text
+
+
+def test_log_refused_and_failed(panel, caplog):
+    _select(panel, "Quiet")
+    panel._is_tuning = lambda: True
+    with caplog.at_level("INFO"), patch(Q):
+        panel._apply()
+    panel._is_tuning = lambda: False
+    caplog.clear()
+    panel._igpu_mock.set_max.return_value = (False, "card said no")
+    with caplog.at_level("INFO"), patch(Q, return_value=YES):
+        panel._apply()
+    assert "failed" in caplog.text and "card said no" in caplog.text
+    assert "card said no" in panel._status.text()

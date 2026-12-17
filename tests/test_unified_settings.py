@@ -98,7 +98,7 @@ def test_one_profile_editor_and_no_live_or_boot_profile_sections(qapp):
     assert panel._sections["pbo"].body.isAncestorOf(panel._spins["ppt"])
     assert panel._sections["time"].body.isAncestorOf(panel._spins["stapm_time"])
     # Use at boot and its re-check sit with the profile actions.
-    assert panel.isAncestorOf(tab._prof_boot_btn) and panel.isAncestorOf(tab._igpu_check)
+    assert panel.isAncestorOf(tab._prof_boot_btn) and not panel.isAncestorOf(tab._igpu_check)
     assert not tab._groups["live"].isHidden()
 
 

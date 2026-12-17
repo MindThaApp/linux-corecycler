@@ -402,6 +402,18 @@ class ZenSmuTab(QWidget):
             "(Profiles > Use at boot); the iGPU re-check is the corecycler-igpu-clock-check timer."
         )
         summary.addWidget(self._boot_summary, stretch=1)
+        self._igpu_check = QSpinBox()
+        self._igpu_check.setRange(0, 1440)
+        self._igpu_check.setValue(5)
+        self._igpu_check.setPrefix("iGPU re-check ")
+        self._igpu_check.setSuffix(" min")
+        self._igpu_check.setSpecialValueText("iGPU re-check off")
+        self._igpu_check.setToolTip(
+            "How often the iGPU startup cap is checked and put back if something reset it "
+            "(corecycler-igpu-clock-check timer). 0 turns the check off. Saved by Use at boot."
+        )
+        self._igpu_check.setAccessibleName("iGPU re-check interval")
+        summary.addWidget(self._igpu_check)
         self._summary_change_btn = self._button(
             "Change",
             "Go to Profiles, where the profile used at boot and the iGPU re-check are set.",
@@ -510,7 +522,7 @@ class ZenSmuTab(QWidget):
         QMessageBox.information(self, "Panic shortcut", ps.shortcut_help())
 
     def _build_workload_profiles(self) -> None:
-        from corecycler.gui.profiles_panel import ProfilesPanel
+        from corecycler.gui.profiles_panel import ProfilesPanel, equalize
 
         self._profile_dir = store.default_dir()
         self._workload_panel = ProfilesPanel(
@@ -541,18 +553,7 @@ class ZenSmuTab(QWidget):
             self._stop_at_boot,
             row,
         )
-        self._igpu_check = QSpinBox()
-        self._igpu_check.setRange(0, 1440)
-        self._igpu_check.setValue(5)
-        self._igpu_check.setPrefix("iGPU re-check ")
-        self._igpu_check.setSuffix(" min")
-        self._igpu_check.setSpecialValueText("iGPU re-check off")
-        self._igpu_check.setToolTip(
-            "How often the iGPU startup cap is checked and put back if something reset it "
-            "(corecycler-igpu-clock-check timer). 0 turns the check off. Saved by Use at boot."
-        )
-        self._igpu_check.setAccessibleName("iGPU re-check interval")
-        row.addWidget(self._igpu_check)
+        equalize(row)
         row.addStretch()
         self._body.addWidget(self._workload_panel)
 
@@ -663,10 +664,10 @@ class ZenSmuTab(QWidget):
         self._summary_stop_btn.setEnabled(bool(self._boot.enabled and self._boot.check_minutes))
 
     def _goto_boot(self) -> None:
-        self._scroll.ensureWidgetVisible(self._igpu_check)
+        self._scroll.ensureWidgetVisible(self._prof_boot_btn)
         if self._boot_prof.source:
             self._workload_panel.select_path(self._boot_prof.source)
-        self._igpu_check.setFocus()
+        self._prof_boot_btn.setFocus()
 
     def _stop_igpu_recheck(self) -> None:
         if not access_dialog.ensure_access(self, "change a boot service"):

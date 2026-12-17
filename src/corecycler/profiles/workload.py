@@ -484,6 +484,7 @@ class ApplyReport:
     done: list[str] = field(default_factory=list)
     previews: list[str] = field(default_factory=list)
     rolled_back: bool = False
+    refused: bool = False  # nothing was tried: a rule of the plan or a running tuning session said no
 
 
 def default_is_tuning() -> bool:
@@ -548,12 +549,12 @@ def apply(
 ) -> ApplyReport:
     """Preview (optional) then write each step; on the first failure roll back."""
     if (is_tuning or default_is_tuning)():
-        return ApplyReport(False, "A tuning session is running; profiles cannot be applied now")
+        return ApplyReport(False, "A tuning session is running; profiles cannot be applied now", refused=True)
     results = list_results() if results is None else list(results)
     plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base, capper)
     escalated: set[int] = set()  # steps zensmu's soft-limit guard refused; only these use --allow-extreme
     if plan.refused:
-        return ApplyReport(False, plan.refused)
+        return ApplyReport(False, plan.refused, refused=True)
     report = ApplyReport(True, "")
     if preview:
         for i, s in enumerate(plan.steps):
