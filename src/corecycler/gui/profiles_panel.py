@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from corecycler.engine.freq_cap import FreqCapper
+    from corecycler.smu.driver import RyzenSMU
 
 NOW_UNKNOWN = "now ?"
 NOT_SET = os_power_mode.NOT_SET
@@ -301,8 +302,10 @@ class ProfilesPanel(QGroupBox):
         capper: Callable[[], FreqCapper | None] | None = None,
         cpu_sysfs: Path | None = None,
         defaults_base: Path | None = None,
+        smu: Callable[[], RyzenSMU | None] | None = None,
     ) -> None:
         super().__init__("Profiles")
+        self._smu = smu or (lambda: None)  # the app's own SMU driver: per-core CO goes through it
         self._cpu_sysfs = cpu_sysfs  # None: the real /sys (tests give a fake tree)
         self._clock_guard = clock_guard
         self._zen = zen or ZenSmu()
@@ -1465,6 +1468,7 @@ class ProfilesPanel(QGroupBox):
                     current=cur,
                     card_max_mhz=card,
                     capper=self._capper(),
+                    smu=self._smu(),
                 )
 
             def done(rep) -> None:
@@ -1484,10 +1488,11 @@ class ProfilesPanel(QGroupBox):
     def _ask_extreme(self, prof: wl.WorkloadProfile, rep: wl.ApplyReport, origin: str) -> bool:
         """Values past ZenSMU's soft limits: one question, in plain words. False (logged) on cancel."""
         lines = "\n".join(f"- {words}" for _label, words in rep.needs_extreme)
+        ask = " Your password will be asked." if rep.extreme_password else ""
         box = QMessageBox(
             QMessageBox.Icon.Warning,
             "Values past the safe limits",
-            f"These values go past ZenSMU's safe limits:\n{lines}\n\nApply anyway? Your password will be asked.",
+            f"These values go past the safe limits:\n{lines}\n\nApply anyway?{ask}",
             parent=self,
         )
         go = box.addButton("Apply anyway", QMessageBox.ButtonRole.AcceptRole)
@@ -1514,6 +1519,7 @@ class ProfilesPanel(QGroupBox):
             "current": cur,
             "card_max_mhz": card,
             "capper": self._capper(),
+            "smu": self._smu(),
         }
         rep = wl.apply(prof, self._zen, self._igpu, results, **kw)
         if rep.needs_extreme:
@@ -1686,6 +1692,7 @@ class ProfilesPanel(QGroupBox):
                 current=cur,
                 card_max_mhz=card,
                 capper=self._capper(),
+                smu=self._smu(),
             )
             left = f"; {builtin.left_note(p)}" if rep.ok and p.factory and builtin.left_note(p) else ""
             if rep.ok and (note := igpu_boot.follow(p.igpu_set, p.igpu_max_mhz)):

@@ -65,6 +65,8 @@ from corecycler.profiles import board_defaults, store
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from corecycler.smu.driver import RyzenSMU
+
 log = logging.getLogger(__name__)
 
 _BOOT_NOTE = (
@@ -328,9 +330,11 @@ class ZenSmuTab(QWidget):
         is_tuning: Callable[[], bool] | None = None,
         clock_guard: Callable[..., bool | None] | None = None,
         capper: FreqCapper | None = None,
+        smu: Callable[[], RyzenSMU | None] | None = None,
     ) -> None:
         super().__init__()
         self._is_tuning = is_tuning
+        self._smu = smu  # the app's own SMU driver: profiles send per-core CO through it
         # Holds an Fmax below the firmware floor as a Linux clock limit.
         self._capper = capper
         # Asked before a clock goes above the proven one (gui.clock_raise_dialog).
@@ -543,6 +547,7 @@ class ZenSmuTab(QWidget):
             boot_source=self._boot_source,
             allow_extreme=lambda: self._extreme.isChecked(),
             capper=self._clock_capper,
+            smu=self._smu,
         )
         self._groups["profiles"] = self._workload_panel
         self._workload_panel.applied.connect(self._after_profile_apply)

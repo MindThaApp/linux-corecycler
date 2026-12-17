@@ -633,6 +633,23 @@ class RyzenSMU:
         with self._smu_lock:
             return dict(self._shadow)
 
+    @property
+    def known_core_ids(self) -> list[int]:
+        """The core ids of the loaded topology ([] before set_topology)."""
+        return list(self._known_core_ids or [])
+
+    def remember_co(self, offsets: dict[int, int]) -> None:
+        """Make the trust-mode shadow hold exactly ``offsets`` (core -> value):
+        CO that ZenSMU wrote, or what a rollback put back, so the re-applier
+        re-sends what the chip holds, never older values. Writes nothing to
+        the SMU; does nothing outside trust mode (reads see the chip there)."""
+        if not self._trust_writes:
+            return
+        with self._smu_lock:
+            self._shadow = {int(c): int(v) for c, v in offsets.items()}
+            self._shadow_loaded = True
+            self._save_shadow()
+
     def reapply_shadow(self) -> bool:
         """Re-send every non-zero shadow value with the per-core command.
 

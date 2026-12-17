@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     from corecycler.engine.freq_cap import FreqCapper
     from corecycler.power.igpu_clock import IgpuClock
+    from corecycler.smu.driver import RyzenSMU
 
 log = logging.getLogger(__name__)
 
@@ -294,6 +295,10 @@ class Step:
     fmax_limit: int | None = None  # the profile's stored clock limit (decides without floor or read-back)
     core_mhz: tuple[tuple[int, int], ...] | None = None  # per-core clock limits (core, MHz)
     extreme: bool = False  # factory values: written without zensmu's soft-limit guard
+    # The CPU Curve Optimizer this step sets: per core (sent through the app's own
+    # SMU driver when the chip supports it), or one value for every core (0 = reset).
+    co_cores: tuple[tuple[int, int], ...] | None = None
+    co_all: int | None = None
 
 
 @dataclass(frozen=True)
@@ -328,13 +333,16 @@ def _cpu_co_step(profile: WorkloadProfile, cpu: TuningResult | None) -> Step | N
     if cpu is not None:
         offsets = {int(k): v for k, v in cpu.offsets.items() if k.lstrip("-").isdigit()}
         if cpu.stock or not offsets:
-            return Step("Reset core offsets to stock", tuple(CO_RESET))
-        return Step(f"Set {len(offsets)} core offsets", tuple(co_set_args(per_core=offsets)))
+            return Step("Reset core offsets to stock", tuple(CO_RESET), co_all=0)
+        label = f"Set {len(offsets)} core offsets"
+        return Step(label, tuple(co_set_args(per_core=offsets)), co_cores=tuple(sorted(offsets.items())))
     if profile.co_per_core:
         per = profile.co_per_core
-        return Step(f"Set {len(per)} core offsets from the profile file", tuple(co_set_args(per_core=per)))
+        label = f"Set {len(per)} core offsets from the profile file"
+        return Step(label, tuple(co_set_args(per_core=per)), co_cores=tuple(sorted(per.items())))
     if profile.co_all is not None:
-        return Step(f"Set all-core offset to {profile.co_all}", tuple(co_set_args(all_core=profile.co_all)))
+        label = f"Set all-core offset to {profile.co_all}"
+        return Step(label, tuple(co_set_args(all_core=profile.co_all)), co_all=profile.co_all)
     return None
 
 
@@ -486,9 +494,12 @@ class ApplyReport:
     previews: list[str] = field(default_factory=list)
     rolled_back: bool = False
     refused: bool = False  # nothing was tried: a rule of the plan or a running tuning session said no
-    # (step label, plain words) for values past zensmu's soft limits; nothing was written, the
+    # (step label, plain words) for values past the safe limits; nothing was written, the
     # caller asks the user and calls apply again with confirm_extreme=True
     needs_extreme: list[tuple[str, str]] = field(default_factory=list)
+    # Confirming needs_extreme asks for the administrator password (a ZenSMU write past its
+    # soft limits); False when only CO sent through the app's own SMU driver goes past them.
+    extreme_password: bool = False
 
 
 def default_is_tuning() -> bool:
@@ -504,6 +515,11 @@ def default_is_tuning() -> bool:
 
 _POWER_FLAGS = frozenset({"--stapm", "--slow", "--fast", "--mode"})
 
+# ZenSMU's soft limit for a Curve Optimizer margin. Per-core CO sent through the app's own
+# SMU driver keeps the same "apply anyway?" question below it; the hard bound is the
+# chip's CO range in the driver's command table.
+CO_SOFT_MIN = -35
+
 
 def _extreme(argv, allow_extreme: bool) -> bool:
     """STAPM/Slow/Fast pass zensmu's generic 100 W guard: the app bounds those
@@ -514,6 +530,71 @@ def _extreme(argv, allow_extreme: bool) -> bool:
     if len(argv) < 2 or argv[0] != "apu" or argv[1] != "set":
         return False
     return {a for a in argv[2:] if a.startswith("--")} <= _POWER_FLAGS
+
+
+def _uses_flag(s: Step, i: int, allow_extreme: bool, escalated: set[int]) -> bool:
+    """Whether this zensmu write goes with ``--allow-extreme`` (the administrator password).
+    An Fmax takes it only past zensmu's soft range (the preview finds that out), so a ticked
+    "Allow extreme values" costs no second password for an ordinary Fmax."""
+    return i in escalated or _extreme(s.argv, allow_extreme and s.fmax is None)
+
+
+def app_co(smu) -> bool:
+    """True when per-core CO can go through the app's own SMU driver: the chip's
+    command table has a per-core set and the core map is usable."""
+    from corecycler.smu.driver import core_map_blocked
+
+    cmds = getattr(smu, "commands", None)
+    return (
+        cmds is not None
+        and getattr(cmds, "set_co_cmd", None) is not None
+        and getattr(cmds, "has_co", False) is True
+        and core_map_blocked(smu) is None
+    )
+
+
+def _co_check(s: Step, smu) -> tuple[str | None, str | None]:
+    """(refusal, words past the safe limit) for per-core CO sent through the app's driver."""
+    lo, hi = smu.commands.co_range
+    values = [v for _, v in s.co_cores or ()]
+    bad = [v for v in values if not lo <= v <= hi]
+    if bad:
+        return f"Curve optimizer {bad[0]} is not allowed (allowed range {lo} to {hi})", None
+    low = min(values, default=0)
+    if low < CO_SOFT_MIN:
+        return None, f"Curve optimizer {low} (safe limit {CO_SOFT_MIN})".replace("-", "−")
+    return None, None
+
+
+def _write_co(smu, values: dict[int, int]) -> tuple[bool, str]:
+    """Per-core CO through the app's own SMU driver (no ZenSMU, no password). The driver
+    reads each value back where the chip can; in trust mode it records them in the
+    shadow, so the periodic re-apply holds these values."""
+    try:
+        failed = smu.set_co_offsets(values)
+    except ValueError as e:
+        return False, str(e)
+    if failed:
+        return False, "the SMU did not take the offset of core " + ", ".join(str(c) for c in sorted(failed))
+    return True, "Done"
+
+
+def _co_now(smu, cores: Iterable[int]) -> dict[int, int]:
+    """What these cores hold now (trust mode: the shadow), to put back on a rollback.
+    An unreadable core counts as stock (0)."""
+    got = smu.get_co_offsets(sorted(set(cores)))
+    return {c: v if isinstance(v, int) else 0 for c, v in got.items()}
+
+
+def _follow_shadow(smu, s: Step) -> None:
+    """After ZenSMU wrote CPU CO, the app's trust-mode shadow follows it, so the
+    re-applier never puts older values back."""
+    if smu is None or not hasattr(smu, "remember_co"):
+        return
+    if s.co_all is not None:
+        smu.remember_co(dict.fromkeys(smu.known_core_ids, s.co_all))
+    elif s.co_cores is not None:
+        smu.remember_co({**smu.shadow_offsets(), **dict(s.co_cores)})
 
 
 def _guard_refused(text: str) -> bool:
@@ -536,7 +617,7 @@ def _plain(text: str) -> str:
     """zensmu's refusal in plain words (the original text when it is not a known form)."""
     soft = [f"{_nice(k)} {v} (safe limit {lim})" for v, k, lim in _SOFT_RE.findall(text)]
     if soft:
-        return ", ".join(x.replace("-", "\u2212") for x in soft)
+        return ", ".join(x.replace("-", "−") for x in soft)
     hard = [f"{_nice(k)} {v} is not allowed (allowed range {lo} to {hi})" for k, v, lo, hi in _HARD_RE.findall(text)]
     return "; ".join(hard) if hard else text
 
@@ -547,7 +628,7 @@ def _write_step(
     """One zensmu write. A factory-valued step goes without ``--allow-extreme`` first (no admin
     password); only a refusal by the soft-limit guard retries it with the flag, for that step alone."""
     kw = {"preview": True} if preview else {}
-    use = _extreme(s.argv, allow_extreme) or i in escalated
+    use = _uses_flag(s, i, allow_extreme, escalated)
     ok, text = zensmu.run_write(list(s.argv), allow_extreme=use, **kw)
     if not ok and s.extreme and not use and _guard_refused(text):
         escalated.add(i)
@@ -558,21 +639,21 @@ def _write_step(
 def _write_extreme_batch(
     zensmu: ZenSmu, steps: tuple[Step, ...], allow_extreme: bool, escalated: set[int]
 ) -> tuple[list[int], int | None, str] | None:
-    """Send every zensmu write of this apply that needs ``--allow-extreme`` in
-    ONE privileged run (one administrator password), at the first of them.
-    None when fewer than two need it (each then goes as before). Else
-    (indices sent and done, index that failed or None, its message)."""
+    """Send every zensmu write of this apply that needs ``--allow-extreme``
+    (an Fmax past zensmu's soft range included) in ONE privileged run (one
+    administrator password), at the first of them. None when fewer than two
+    need it (each then goes as before). Else (indices sent and done, index
+    that failed or None, its message)."""
     if getattr(type(zensmu), "run_extreme_batch", None) is None:  # a stand-in without batches
         return None
     idx = [
         i
         for i, s in enumerate(steps)
         if s.argv is not None
-        and s.fmax is None
         and s.core_mhz is None
         and s.cores is None
         and s.os_mode is None
-        and (_extreme(s.argv, allow_extreme) or i in escalated)
+        and _uses_flag(s, i, allow_extreme, escalated)
     ]
     if len(idx) < 2:
         return None
@@ -600,19 +681,41 @@ def apply(
     card_max_mhz: int | None = None,
     cpu_base: Path | None = None,
     capper: FreqCapper | None = None,
+    smu: RyzenSMU | None = None,
 ) -> ApplyReport:
-    """Preview (optional) then write each step; on the first failure roll back."""
+    """Preview (optional) then write each step; on the first failure roll back.
+
+    Per-core CPU offsets go through the app's own SMU driver (``smu``) when the
+    chip supports a per-core set (app_co): no ZenSMU, no password, and the CO
+    shadow follows. Values below CO_SOFT_MIN are still asked about first. Every
+    ZenSMU write that needs ``--allow-extreme`` goes in one privileged run."""
     if (is_tuning or default_is_tuning)():
         return ApplyReport(False, "A tuning session is running; profiles cannot be applied now", refused=True)
     results = list_results() if results is None else list(results)
     plan = plan_apply(profile, results, current, allow_unproven, card_max_mhz, cpu_base, capper)
-    escalated: set[int] = set()  # steps zensmu's soft-limit guard refused; only these use --allow-extreme
     if plan.refused:
         return ApplyReport(False, plan.refused, refused=True)
+    direct = smu if app_co(smu) else None
+    # argv None: the step is not a ZenSMU write (no dry run, no batch); the driver sends it.
+    steps = tuple(replace(s, argv=None) if direct is not None and s.co_cores else s for s in plan.steps)
+    escalated: set[int] = set()  # steps zensmu's soft-limit guard refused; only these use --allow-extreme
+    if allow_extreme and not preview:  # no dry run to find out: an Fmax takes the flag as before
+        escalated |= {i for i, s in enumerate(steps) if s.fmax is not None}
     report = ApplyReport(True, "")
     soft: list[tuple[str, str]] = []
+    for s in steps:
+        if s.co_cores is None or s.argv is not None:
+            continue
+        refusal, words = _co_check(s, direct)
+        if refusal:
+            report.ok = False
+            report.message = f"Preview failed ({s.label}): {refusal}; nothing was changed"
+            return report
+        if words and not allow_extreme:  # a ticked "Allow extreme values" already said yes
+            soft.append((s.label, words))
+        report.previews.append(f"{s.label}: through the app's own SMU driver")
     if preview:
-        for i, s in enumerate(plan.steps):
+        for i, s in enumerate(steps):
             if s.argv is None:
                 continue
             ok, text = _write_step(zensmu, s, i, allow_extreme, escalated, True)
@@ -621,7 +724,9 @@ def apply(
                 ok2, text2 = zensmu.run_write(list(s.argv), allow_extreme=True, preview=True)
                 if ok2:
                     escalated.add(i)
-                    soft.append((s.label, _plain(text)))
+                    if not allow_extreme:  # a ticked box already said yes (an Fmax gets here)
+                        soft.append((s.label, _plain(text)))
+                        report.extreme_password = True
                     report.previews.append(f"{s.label}: {text2}")
                     continue
                 text = text2
@@ -630,18 +735,19 @@ def apply(
                 report.ok = False
                 report.message = f"Preview failed ({s.label}): {_plain(text)}; nothing was changed"
                 return report
-        if soft and not confirm_extreme:
-            report.ok = False
-            report.needs_extreme = soft
-            report.message = "Values go past ZenSMU's safe limits; nothing was changed"
-            return report
-    before_cores = core_limits.current(capper) if any(s.core_mhz is not None for s in plan.steps) else {}
-    smu_written = igpu_written = limits_written = False
+    if soft and not confirm_extreme:
+        report.ok = False
+        report.needs_extreme = soft
+        report.message = "Values go past the safe limits; nothing was changed"
+        return report
+    before_cores = core_limits.current(capper) if any(s.core_mhz is not None for s in steps) else {}
+    co_cores = {c for s in steps if s.co_cores is not None and s.argv is None for c, _ in s.co_cores}
+    co_before = _co_now(direct, co_cores) if co_cores else {}
+    zen_co = any(s.argv is not None and (s.co_all is not None or s.co_cores is not None) for s in steps)
+    shadow_before = smu.shadow_offsets() if zen_co and hasattr(smu, "remember_co") else None
+    smu_written = igpu_written = limits_written = co_written = False
     sent: set[int] = set()  # the extreme writes already sent as one batch
-    for i, s in enumerate(plan.steps):
-        if i in sent:
-            report.done.append(s.label)
-            continue
+    for i, s in enumerate(steps):
         if s.os_mode is not None:  # last step; no firmware rollback for a failed OS mode
             ok, text = os_power_mode.set_mode(s.os_mode)
             if not ok:
@@ -662,26 +768,43 @@ def apply(
             if not synced:
                 log.warning("after %s: %s", s.label, sync_text)
             continue
-        if s.core_mhz is not None:
+        ok, text = True, ""
+        if s.argv is not None and not sent and _uses_flag(s, i, allow_extreme, escalated):
+            batch = _write_extreme_batch(zensmu, steps, allow_extreme, escalated)
+            if batch is not None:
+                done, failed, text = batch
+                sent = set(done) | {-1}  # -1: the batch ran, even when it wrote nothing
+                smu_written = True
+                for j in done:
+                    _follow_shadow(smu, steps[j])
+                if failed is not None:
+                    report.done += [steps[j].label for j in done]
+                    ok, s = False, steps[failed]
+        if not ok:
+            pass  # the batch failed: roll back below
+        elif s.core_mhz is not None:
             ok, text = core_limits.apply(dict(s.core_mhz), capper)
             limits_written = limits_written or ok
         elif s.fmax is not None:
             smu_written = True
-            r = fmax_floor.apply_fmax(zensmu, s.fmax, capper, allow_extreme=allow_extreme, stored_limit=s.fmax_limit)
+            r = fmax_floor.apply_fmax(
+                zensmu,
+                s.fmax,
+                capper,
+                allow_extreme=_uses_flag(s, i, allow_extreme, escalated),
+                stored_limit=s.fmax_limit,
+                written=(True, "Done") if i in sent else None,
+            )
             ok, text = r.ok, r.message
+        elif s.co_cores is not None and s.argv is None:
+            co_written = True
+            ok, text = _write_co(direct, dict(s.co_cores))
         elif s.argv is not None:
             smu_written = True
-            needs = _extreme(s.argv, allow_extreme) or i in escalated
-            batch = _write_extreme_batch(zensmu, plan.steps, allow_extreme, escalated) if needs and not sent else None
-            if batch is None:
+            if i not in sent:
                 ok, text = _write_step(zensmu, s, i, allow_extreme, escalated, False)
-            else:
-                done, failed, text = batch
-                sent = set(done) | {-1}  # -1: the batch ran, even when it wrote nothing
-                ok = failed is None
-                if not ok:
-                    report.done += [plan.steps[j].label for j in done]
-                    s = plan.steps[failed]
+                if ok:
+                    _follow_shadow(smu, s)
         elif s.igpu and s.igpu[0] == "set_max":
             igpu_written = True
             ok, text = igpu.set_max(s.igpu[1])
@@ -691,7 +814,15 @@ def apply(
         if not ok:
             report.ok = False
             report.rolled_back, notes = _roll_back(
-                zensmu, igpu, capper, allow_extreme, smu_written, igpu_written, limits_written, before_cores
+                zensmu,
+                igpu,
+                capper,
+                smu_written,
+                igpu_written,
+                limits_written,
+                before_cores,
+                co=(direct, co_before) if co_written else None,
+                shadow=(smu, shadow_before) if shadow_before is not None else None,
             )
             report.message = f"{s.label} failed: {text}. " + notes
             return report
@@ -704,22 +835,38 @@ def _roll_back(
     zensmu: ZenSmu,
     igpu: IgpuClock,
     capper: FreqCapper | None,
-    allow_extreme: bool,
     smu: bool,
     gpu: bool,
     limits: bool,
     before_cores: dict[int, int],
+    co: tuple[RyzenSMU, dict[int, int]] | None = None,
+    shadow: tuple[RyzenSMU, dict[int, int]] | None = None,
 ) -> tuple[bool, str]:
     """Undo only what this apply wrote: the firmware (ZenSMU rollback, and the
-    Linux limit that stood for its Fmax), the iGPU clock, then, once the CO is
-    back, the per-core set that was in force before. (complete, message)."""
-    if not (smu or gpu or limits):
+    Linux limit that stood for its Fmax), the CO sent through the app's own
+    driver (``co``: driver and previous values, put back the same way), the
+    iGPU clock, then, once the CO is back, the per-core set that was in force
+    before. (complete, message).
+
+    The ZenSMU rollback goes without ``--allow-extreme`` first (no password);
+    only a refusal by its soft-limit guard retries it with the flag. After it,
+    the CO shadow goes back to what it held (``shadow``)."""
+    if not (smu or gpu or limits or co):
         return True, "Nothing else was changed."
     ok = True
     if smu:
-        rb_ok, _ = zensmu.run_write(list(ROLLBACK), allow_extreme=allow_extreme)
+        rb_ok, text = zensmu.run_write(list(ROLLBACK))
+        if not rb_ok and _guard_refused(text):
+            rb_ok, _ = zensmu.run_write(list(ROLLBACK), allow_extreme=True)
+        if rb_ok and shadow is not None:
+            shadow[0].remember_co(shadow[1])
         # A Linux clock limit set by this apply must not outlive its Fmax.
         ok = fmax_floor.sync(zensmu, capper) and rb_ok
+    if co is not None:
+        co_ok, text = _write_co(co[0], co[1])
+        if not co_ok:
+            log.warning("CO rollback through the app's driver failed: %s", text)
+        ok = ok and co_ok
     if gpu:
         ig_ok, _ = igpu.reset()
         ok = ok and ig_ok

@@ -862,6 +862,33 @@ def test_soft_limit_dialog_yes_applies_with_the_flag(panel, tmp_path, entry):
     assert (("co", "set"), False, True) in [(a[:2], pv, e) for a, pv, e in seen]
 
 
+@pytest.mark.parametrize("entry", ["_apply", "_try_now"])
+def test_per_core_co_goes_through_the_app_driver(panel, tmp_path, entry):
+    from tests.test_profiles_workload import FakeSmu
+
+    seen = []
+
+    def run_write(args, allow_extreme=False, preview=False, **_kw):
+        seen.append((tuple(args), preview, allow_extreme))
+        return (False, _SOFT) if "--core" in args and not allow_extreme else (True, "ok")
+
+    panel._zen_mock.run_write.side_effect = run_write
+    _co50(panel, tmp_path)
+    smu = FakeSmu()
+    panel._smu = lambda: smu
+    asked = []
+
+    def ask(self, prof, rep, origin):
+        asked.append(rep.extreme_password)
+        return True
+
+    with patch(Q, return_value=YES), patch.object(type(panel), "_ask_extreme", ask):
+        getattr(panel, entry)()
+    # -20 is inside the safe limit: no question; zensmu would have refused it (see run_write).
+    assert asked == [] and smu.sets == [{0: -20}]
+    assert seen and not [a for a, _pv, _e in seen if "--core" in a]
+
+
 def test_editor_fields_stop_at_zensmu_hard_bounds(panel):
     assert panel._spins["tdc_soc"].maximum() == 100
     assert panel._spins["edc_soc"].maximum() == 150
