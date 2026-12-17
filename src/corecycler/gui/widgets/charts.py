@@ -7,6 +7,7 @@ from collections import deque
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from corecycler.gui import theme_fx
 from corecycler.gui.style import theme
 
 MAX_POINTS = 120  # 2 minutes at 1s interval
@@ -63,9 +64,12 @@ class LiveChart(QWidget):
 
         # background
         ground = QColor(theme.CHART_BG)
+        low = _blend(ground, QColor(theme.ACCENT), 0.10)
+        ground.setAlphaF(theme_fx.panel_alpha())
+        low.setAlphaF(theme_fx.panel_alpha())
         wash = QLinearGradient(0, 0, 0, h)
         wash.setColorAt(0, ground)
-        wash.setColorAt(1, _blend(ground, QColor(theme.ACCENT), 0.10))
+        wash.setColorAt(1, low)
         painter.fillRect(0, 0, w, h, wash)
 
         # border

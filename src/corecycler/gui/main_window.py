@@ -10,7 +10,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -163,6 +163,7 @@ class MainWindow(QMainWindow):
 
         self._detect_cpu()
         self._setup_ui()
+        self._setup_background_fx()
         self._setup_toolbar()
         self._setup_status_bar()
         self._init_trust_mode()
@@ -330,11 +331,64 @@ class MainWindow(QMainWindow):
         self._tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._update_safety_buttons()
 
+    def _setup_background_fx(self) -> None:
+        """The faint theme pattern behind the content (only when Settings > Background asks)."""
+        from corecycler.gui import theme_fx
+
+        theme_fx.set_mode(self._settings.background_fx)
+        self._fx = theme_fx.BackgroundFx(self, busy=self._fx_busy)
+        self._fx.setGeometry(self.rect())
+        self._fx.lower()
+
+    def _fx_busy(self) -> bool:
+        """True while any stress test, tuner or memory test runs: the animation stands still."""
+        worker = getattr(self, "_worker", None)
+        if worker is not None and worker.isRunning():
+            return True
+        for name in ("_tuner_tab", "_igpu_tab"):
+            tab = getattr(self, name, None)
+            if tab is not None and tab.is_running:
+                return True
+        mem = getattr(getattr(self, "_memory_tab", None), "_stress_worker", None)
+        return mem is not None and mem.isRunning()
+
+    def _on_background_picked(self, choice: str) -> None:
+        from corecycler.gui import theme_fx
+
+        theme_fx.set_mode(choice)
+        self._settings.background_fx = choice
+        current = load_settings()
+        current.background_fx = choice
+        save_settings(current)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        fx = getattr(self, "_fx", None)
+        if fx is not None:
+            fx.setGeometry(self.rect())
+            fx.lower()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if getattr(self, "_fx", None) is not None:
+            self._fx.refresh()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if getattr(self, "_fx", None) is not None:
+            self._fx.refresh()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange):
+            if getattr(self, "_fx", None) is not None:
+                self._fx.refresh()
+
     def _build_settings_menu(self, row: QHBoxLayout) -> None:
         from corecycler.gui import style
 
         button = QPushButton(QIcon.fromTheme("preferences-system"), "Settings")
-        button.setToolTip("Colour theme and top-bar behaviour")
+        button.setToolTip("Colour theme, background and top-bar behaviour")
         menu = QMenu(button)
         menu.setToolTipsVisible(True)
         themes_menu = menu.addMenu("Theme")
@@ -349,6 +403,21 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _c=False, tid=theme_id: self._on_theme_picked(tid))
             group.addAction(act)
             self._theme_actions[theme_id] = act
+        from corecycler.gui import theme_fx
+
+        bg_menu = menu.addMenu("Background")
+        bg_group = QActionGroup(bg_menu)
+        bg_group.setExclusive(True)
+        self._background_actions: dict[str, QAction] = {}
+        for choice in theme_fx.MODES:
+            act = bg_menu.addAction(theme_fx.MODE_LABELS[choice])
+            act.setCheckable(True)
+            act.setToolTip(theme_fx.MODE_TIPS[choice])
+            act.setChecked(choice == theme_fx.mode())
+            act.triggered.connect(lambda _c=False, ch=choice: self._on_background_picked(ch))
+            bg_group.addAction(act)
+            self._background_actions[choice] = act
+        bg_menu.setToolTipsVisible(True)
         self._tray_action = menu.addAction("Keep running in top bar")
         self._tray_action.setCheckable(True)
         self._tray_action.setToolTip(

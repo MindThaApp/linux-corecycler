@@ -22,6 +22,9 @@ Optional keys (``OPTIONAL_KEYS``); leave them out and the defaults apply:
   chart         four line colours (frequency, temperature, power, voltage);
                 default: the standard series colours of the "base" family
   chart_bg      chart background; default: base_bg
+  pattern       decorative window background drawn faintly behind the content when the
+                Background setting is Pattern or Animated: "stars", "synthgrid",
+                "code_rain", "circuit", "waves", "aurora"; default: None (plain)
 
 Surfaces (window, base_bg, alt, mid) are best hand-tinted toward the accent so each
 theme has its own mood rather than neutral grey. Chart fills are the line colour at
@@ -49,7 +52,7 @@ THEME_KEYS = (
     "gradient",
 )
 
-OPTIONAL_KEYS = ("chart", "chart_bg")
+OPTIONAL_KEYS = ("chart", "chart_bg", "pattern")
 
 SYSTEM = "system"
 DEFAULT_DARK = "zen"
@@ -116,6 +119,7 @@ THEMES: dict[str, dict] = {
         "gradient": ("#2e0e11", "#0b0405"),
         "chart": ("#ff3b3b", "#ff8a3d", "#f4e9e9", "#ff6fa5"),
         "chart_bg": "#0f0607",
+        "pattern": "waves",
     },
     "team_blue": {
         "label": "Team Blue",
@@ -132,6 +136,7 @@ THEMES: dict[str, dict] = {
         "gradient": ("#12295a", "#07101e"),
         "chart": ("#45a6ff", "#56e0ff", "#9ec2ff", "#a395ff"),
         "chart_bg": "#091428",
+        "pattern": "circuit",
     },
     "space": {
         "label": "Space",
@@ -148,6 +153,7 @@ THEMES: dict[str, dict] = {
         "gradient": ("#2a1675", "#050412"),
         "chart": ("#22d3ee", "#ff4fd8", "#a78bfa", "#5eead4"),
         "chart_bg": "#0a0720",
+        "pattern": "stars",
     },
     "ubuntu": {
         "label": "Ubuntu",
@@ -209,6 +215,7 @@ THEMES: dict[str, dict] = {
         "accent": "#89e0a8",
         "gradient": ("#2a302b", "#151815"),
         "chart": ("#89e0a8", "#5ec8e5", "#f0b849", "#d98cc0"),
+        "pattern": "aurora",
     },
     "nord": {
         "label": "Nord",
@@ -224,6 +231,7 @@ THEMES: dict[str, dict] = {
         "accent": "#88c0d0",
         "gradient": ("#2e3440", "#171b23"),
         "chart": ("#88c0d0", "#a3be8c", "#d08770", "#b48ead"),
+        "pattern": "aurora",
     },
     "dracula": {
         "label": "Dracula",
@@ -240,6 +248,7 @@ THEMES: dict[str, dict] = {
         "gradient": ("#323442", "#181921"),
         "chart": ("#8be9fd", "#50fa7b", "#ffb86c", "#ff79c6"),
         "chart_bg": "#1b1c24",
+        "pattern": "stars",
     },
     "synthwave": {
         "label": "Synthwave",
@@ -255,6 +264,7 @@ THEMES: dict[str, dict] = {
         "accent": "#00f0ff",
         "gradient": ("#3b0a6b", "#12062a"),
         "chart": ("#00f0ff", "#ff2e97", "#ffde5c", "#7df9a8"),
+        "pattern": "synthgrid",
     },
     "matrix": {
         "label": "Matrix",
@@ -271,5 +281,6 @@ THEMES: dict[str, dict] = {
         "gradient": ("#0d140d", "#030603"),
         "chart": ("#00ff41", "#39ff14", "#b6ff8a", "#00d4aa"),
         "chart_bg": "#060906",
+        "pattern": "code_rain",
     },
 }
