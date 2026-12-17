@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, Signal
@@ -24,7 +25,7 @@ SIZE_NAMES = (("S", "Small"), ("M", "Normal"), ("L", "Large"), ("XL", "Extra lar
 ICON_CHOICES = (("auto", "Automatic"), ("none", "None"),
                 (DeviceKind.CPU, "Processor"), (DeviceKind.GPU, "Graphics card"), (DeviceKind.MEMORY, "Memory"),
                 (DeviceKind.STORAGE, "Drive"), (DeviceKind.NETWORK, "Network"), (DeviceKind.BOARD, "Motherboard"),
-                (DeviceKind.BATTERY, "Battery"), (Kind.TEMP, "Temperature"), (Kind.FAN, "Fan"),
+                (DeviceKind.BATTERY, "Battery"), ("psu", "Power supply"), (Kind.TEMP, "Temperature"), (Kind.FAN, "Fan"),
                 (Kind.LOAD, "Load"), (Kind.CLOCK, "Clock"), (Kind.POWER, "Power"), (Kind.VOLT, "Voltage"),
                 (Kind.DATA, "Data"), (Kind.RATE, "Transfer"))
 BACKGROUND_FILE = "widget-background.png"                       # copied into the config folder
@@ -53,6 +54,32 @@ _ICON_NAMES = {k for k, _ in ICON_CHOICES}
 # readings whose kind says more than their device does
 _KIND_ICON = {Kind.TEMP: Kind.TEMP, Kind.FAN: Kind.FAN, Kind.FAN_PCT: Kind.FAN, Kind.POWER: Kind.POWER,
               Kind.CLOCK: Kind.CLOCK, Kind.VOLT: Kind.VOLT, Kind.CURRENT: Kind.CURRENT, Kind.RATE: Kind.RATE}
+
+# device families found by driver / chip / reading name, most specific first
+_DEVICE_WORDS = (
+    (DeviceKind.MEMORY, r"spd5118|jc42|dimm|memory|\bram\b|ddr"),
+    (DeviceKind.STORAGE, r"nvme|composite|drivetemp|drive|\bssd\b|\bhdd\b|\bdisk"),
+    (DeviceKind.GPU, r"amdgpu|nouveau|nvidia|radeon|i915|\bxe\b|\bedge\b|junction|\bgpu"),
+    (DeviceKind.CPU, r"k10temp|zenpower|coretemp|tctl|tccd|tdie|package|\bcpu|\bcore\b"),
+    (DeviceKind.NETWORK, r"iwlwifi|mt79\d+|mt76|ath\d+k?|rtw\d+|wifi|wlan|wireless|ethernet|\bnet\b"),
+    (DeviceKind.BATTERY, r"battery|\bbat\d"),
+    ("psu", r"\bpsu|power supply|corsairpsu|\bpmbus"),
+    (DeviceKind.BOARD, r"acpitz|nct\d+|it87|motherboard|chipset|\bsys"),
+)
+_DEVICE_RX = [(icon, re.compile(rx)) for icon, rx in _DEVICE_WORDS]
+
+
+def auto_icon(device_kind: str, device_id: str, device_name: str, detail: str, label: str, kind: str) -> str:
+    """The icon "Automatic" draws: the device first, so values of different devices differ, else the kind."""
+    if kind in (Kind.FAN, Kind.FAN_PCT):
+        return Kind.FAN
+    if device_kind not in (DeviceKind.SYSTEM, DeviceKind.BOARD):
+        return device_kind
+    for text in (f"{device_id} {device_name} {detail}".lower(), label.lower()):
+        for icon, rx in _DEVICE_RX:
+            if rx.search(text):
+                return icon
+    return device_kind if device_kind == DeviceKind.BOARD else _KIND_ICON.get(kind, device_kind)
 
 
 def normalize_style(raw, legacy_opacity: float = 0.92) -> dict:
@@ -126,7 +153,7 @@ def entries_from(snap: Snapshot | None, ids: list[str], names: dict[str, str]) -
         color = theme.level_color(r.kind, r.value, r.id)
         pct = max(0.0, min(100.0, r.value or 0.0)) if r.kind in (Kind.LOAD, Kind.FAN_PCT) else None
         out.append(Entry(rid, name, format_value(r.kind, r.value, r.text), color, pct, r.kind,
-                         _KIND_ICON.get(r.kind, dev.kind)))
+                         auto_icon(dev.kind, dev.id, dev.name, dev.detail, r.label, r.kind)))
     return out
 
 
@@ -400,7 +427,7 @@ class Overlay(QWidget):
         self._drag: QPoint | None = None
         self._keys = QTimer(self, interval=120)              # Ctrl pressed while the mouse is over us?
         self._keys.timeout.connect(self._update_cursor)
-        self.setToolTip("Ctrl + drag to move · double-click to open the Monitor tab · right-click for options")
+        self._refresh_tip()
         self.relayout()
 
     # -- window flags ------------------------------------------------------
@@ -470,6 +497,20 @@ class Overlay(QWidget):
         p = QPainter(self)
         self.art.paint(p, self._rects, QSizeF(self.size()))
 
+    LOCKED_HINT = "Position locked · right-click › Unlock position"
+
+    def hint_text(self) -> str:
+        if self.art.style["locked"]:
+            return self.LOCKED_HINT
+        return "Hold Ctrl and drag to move the widget"
+
+    def _refresh_tip(self) -> None:
+        if self.art.style["locked"]:
+            tip = self.LOCKED_HINT + " · double-click to open the Monitor tab"
+        else:
+            tip = "Ctrl + drag to move · double-click to open the Monitor tab · right-click for options"
+        self.setToolTip(tip)
+
     def _movable(self, modifiers) -> bool:
         return bool(modifiers & Qt.KeyboardModifier.ControlModifier) and not self.art.style["locked"]
 
@@ -480,6 +521,7 @@ class Overlay(QWidget):
             self.unsetCursor()
 
     def enterEvent(self, e):
+        self._refresh_tip()
         self._keys.start()
         self._update_cursor()
 
@@ -498,9 +540,7 @@ class Overlay(QWidget):
             self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
-            hint = ("Position locked · right-click › Unlock position" if self.art.style["locked"] else
-                    "Hold Ctrl and drag to move the widget")
-            QToolTip.showText(e.globalPosition().toPoint(), hint, self)
+            QToolTip.showText(e.globalPosition().toPoint(), self.hint_text(), self)
 
     def mouseMoveEvent(self, e):
         if self._drag is not None and e.buttons() & Qt.MouseButton.LeftButton:
@@ -548,6 +588,7 @@ class Overlay(QWidget):
 
     def _set_locked(self, on: bool) -> None:
         self.art.style["locked"] = on
+        self._refresh_tip()
         self.style_changed.emit()
 
 
