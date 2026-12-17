@@ -141,6 +141,7 @@ class HistoryTab(QWidget):
 
         # Context table (hidden in "All Runs" mode, auto-sized to rows)
         self._context_table = QTableWidget()
+        self._context_table.setProperty("copyable_keep_selection", True)  # selection drives the runs list
         self._context_table.setColumnCount(6)
         self._context_table.setHorizontalHeaderLabels(
             ["BIOS", "CO Profile", "PBO Scalar", "Runs", "Best Result", "Notes"]
@@ -164,6 +165,7 @@ class HistoryTab(QWidget):
 
         # Runs table (stretches to fill remaining top space)
         self._runs_table = QTableWidget()
+        self._runs_table.setProperty("copyable_keep_selection", True)  # selection drives delete, compare and detail
         self._runs_table.setSortingEnabled(True)
         self._runs_table.setColumnCount(8)
         self._runs_table.setHorizontalHeaderLabels(

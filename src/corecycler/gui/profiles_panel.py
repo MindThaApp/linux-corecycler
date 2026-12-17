@@ -349,6 +349,7 @@ class ProfilesPanel(QGroupBox):
         )
         v.addWidget(QLabel("Tuning results"))
         self._res_table = QTableWidget(0, 4)
+        self._res_table.setProperty("copyable_keep_selection", True)
         self._res_table.setHorizontalHeaderLabels(["Name", "Type", "Proven clock", "Date"])
         self._res_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._res_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -372,6 +373,7 @@ class ProfilesPanel(QGroupBox):
 
         v.addWidget(QLabel("Profiles"))
         self._list = QListWidget()
+        self._list.setProperty("copyable_keep_selection", True)
         self._list.setMaximumHeight(170)
         self._list.currentItemChanged.connect(lambda *_: self._load_editor())
         v.addWidget(self._list)
@@ -455,6 +457,7 @@ class ProfilesPanel(QGroupBox):
         self._auto.clicked.connect(self._toggle_auto)
         v.addWidget(self._auto)
         self._rules = QTableWidget(0, 2)
+        self._rules.setProperty("copyable_keep_selection", True)
         self._rules.setHorizontalHeaderLabels(["Process pattern", "Profile"])
         self._rules.horizontalHeader().setStretchLastSection(True)
         self._rules.setMaximumHeight(130)
