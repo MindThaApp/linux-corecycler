@@ -144,8 +144,12 @@ def floor_from_refusal(requested: float, msg: str) -> int | None:
     return round(got) if got > requested + SLACK_MHZ else None
 
 
-def write_fmax(zen, mhz: int, allow_extreme: bool = False) -> tuple[bool, str, float | None]:
+def write_fmax(
+    zen, mhz: int, allow_extreme: bool = False, written: tuple[bool, str] | None = None
+) -> tuple[bool, str, float | None]:
     """The SMU half only: write, read back, learn the floor. (ok, msg, read-back).
+    ``written``: the (ok, message) of this write already sent elsewhere (a
+    profile's one privileged batch); it is not sent again.
 
     zensmu checks every write by reading it back: below the floor the SMU
     takes the floor, zensmu reports the mismatch, puts the old value back
@@ -153,7 +157,10 @@ def write_fmax(zen, mhz: int, allow_extreme: bool = False) -> tuple[bool, str, f
     set to the floor instead (the caller's Linux limit holds the request)."""
     from corecycler.power.zensmu import pbo_set_args
 
-    ok, msg = zen.run_write(pbo_set_args({"fmax": int(mhz)}), allow_extreme=allow_extreme)
+    if written is None:
+        ok, msg = zen.run_write(pbo_set_args({"fmax": int(mhz)}), allow_extreme=allow_extreme)
+    else:
+        ok, msg = written
     floor = None if ok else floor_from_refusal(mhz, msg)
     if not ok and floor is None:
         return False, msg, None
@@ -184,15 +191,17 @@ def apply_fmax(
     capper: FreqCapper | None = None,
     allow_extreme: bool = False,
     stored_limit: int | None = None,
+    written: tuple[bool, str] | None = None,
 ) -> FmaxResult:
     """Set Fmax to ``requested``: below the floor, SMU at the floor plus the
     Linux clock limit; at or above it, the SMU alone and no Linux limit.
     ``stored_limit`` is the limit a profile stores (what Use at boot sets);
-    it decides when neither the floor nor the read-back is known."""
+    it decides when neither the floor nor the read-back is known. ``written``:
+    the SMU write was already sent (see write_fmax)."""
     requested = round(requested)
     floor = floor_mhz()
     smu, _limit = split(requested, floor)
-    ok, msg, back = write_fmax(zen, smu, allow_extreme)
+    ok, msg, back = write_fmax(zen, smu, allow_extreme, written)
     if not ok:
         return FmaxResult(False, msg)
     return finish(zen, requested, smu, back, capper, stored_limit if floor is None else None)

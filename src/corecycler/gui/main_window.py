@@ -267,7 +267,11 @@ class MainWindow(QMainWindow):
             tuner_fn=lambda: self._tuner_tab,
             results_fn=lambda: tuning_results.list_results(self._history_db),
         )
-        self._zensmu_tab = ZenSmuTab(is_tuning=self._tuning_active, clock_guard=self._clock_guard)
+        self._zensmu_tab = ZenSmuTab(
+            is_tuning=self._tuning_active,
+            clock_guard=self._clock_guard,
+            smu=lambda: getattr(self._smu_tab, "smu", None),
+        )
         self._tabs.addTab(self._zensmu_tab, "Power && Clocks")
         self._tabs.setTabToolTip(
             self._tabs.indexOf(self._zensmu_tab),
