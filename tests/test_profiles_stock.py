@@ -472,7 +472,8 @@ def test_a_user_profile_never_escalates_by_itself(tmp_path):
     user = copy.deepcopy(builtin.stock_profile(REC))
     user.factory = False
     rep, calls = _run_apply(user, results, "exceeds the soft limit; use --allow-extreme")
-    assert not rep.ok and _ppt_ext(calls) == [False]
+    # not by itself: it asks first, and nothing is written
+    assert not rep.ok and rep.needs_extreme and all(pv for _a, _e, pv in calls)
 
 
 def test_stock_copy_is_an_ordinary_profile(panel, tmp_path):

@@ -796,3 +796,73 @@ def test_power_limits_sit_together_in_order(panel):
     assert labels["apu_slow"] == "APU slow PPT" and labels["ppt"] == "PBO PPT"
     for k in order:
         assert not any(sec.body.isAncestorOf(panel._rows_w[k]) for sec in panel._sections.values())
+
+
+# --- values past zensmu's soft limits: one question, same path for apply and Try now ----
+
+_SOFT = (
+    "error: value -50 for co_margin exceeds conservative safety threshold (>= -35); pass --allow-extreme to override"
+)
+
+
+def _soft_zen(panel):
+    seen = []
+
+    def run_write(args, allow_extreme=False, preview=False, **_kw):
+        seen.append((tuple(args), preview, allow_extreme))
+        if args[:2] == ["co", "set"] and not allow_extreme:
+            return False, _SOFT
+        return True, "ok"
+
+    panel._zen_mock.run_write.side_effect = run_write
+    return seen
+
+
+def _co50(panel, tmp_path):
+    """Quiet, with a CPU result and no Fmax step (the firmware floor is not under test)."""
+    rid = next(r.id for r in panel._results if not r.stock)
+    e = store.find("Quiet", tmp_path / "profiles")
+    e.profile.cpu_result, e.profile.fmax_mhz = rid, None
+    store.save(e.path, e.profile)
+    panel.reload("Quiet")
+    _select(panel, "Quiet")
+
+
+def _ask(clicked_apply):
+    """Stand-in for the soft-limit dialog: records the text, answers apply anyway or cancel."""
+    texts = []
+
+    def ask(self, prof, rep, origin):
+        texts.append([w for _l, w in rep.needs_extreme])
+        return clicked_apply
+
+    return texts, ask
+
+
+@pytest.mark.parametrize("entry", ["_apply", "_try_now"])
+def test_soft_limit_dialog_cancel_writes_nothing(panel, tmp_path, entry):
+    seen = _soft_zen(panel)
+    _co50(panel, tmp_path)
+    texts, ask = _ask(False)
+    with patch(Q, return_value=YES), patch.object(type(panel), "_ask_extreme", ask):
+        getattr(panel, entry)()
+    assert texts and "Curve optimizer" in texts[0][0]
+    assert all(pv for _a, pv, _e in seen)  # dry runs only
+    assert "cancelled" in panel._status.text()
+
+
+@pytest.mark.parametrize("entry", ["_apply", "_try_now"])
+def test_soft_limit_dialog_yes_applies_with_the_flag(panel, tmp_path, entry):
+    seen = _soft_zen(panel)
+    _co50(panel, tmp_path)
+    texts, ask = _ask(True)
+    with patch(Q, return_value=YES), patch.object(type(panel), "_ask_extreme", ask):
+        getattr(panel, entry)()
+    assert texts
+    assert (("co", "set"), False, True) in [(a[:2], pv, e) for a, pv, e in seen]
+
+
+def test_editor_fields_stop_at_zensmu_hard_bounds(panel):
+    assert panel._spins["tdc_soc"].maximum() == 100
+    assert panel._spins["edc_soc"].maximum() == 150
+    assert panel._spins["tdc"].minimum() == 9  # one step below 10 is "Not set"

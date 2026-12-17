@@ -253,3 +253,57 @@ def test_unproven_file_offsets_are_never_applied_without_allow(tmp_path):
     p = _p(cpu_result=None, gpu_result=None, co_all=-15)
     plan = wl.plan_apply(p, RESULTS, None, False, 2900, cpu_base=tmp_path)
     assert plan.refused and "unproven" in plan.refused.lower()
+
+
+# --- soft limit guard: asked once, then written only for the refused steps -----------
+
+SOFT = "error: value -50 for co_margin exceeds conservative safety threshold (>= -35); pass --allow-extreme to override"
+HARD = "error: value out of safe bounds for apu.tdc_soc_a: 225A (allowed: 5A..=100A)"
+CPU50 = res.TuningResult("cpu-50", "cpu", "T50", offsets={"0": -50, "1": -50}, proven_fmax_mhz=4500.0)
+
+
+def _guarded(hard=False):
+    zen, igpu, calls = _hw()
+
+    def run_write(args, allow_extreme=False, preview=False):
+        calls.append((tuple(args), preview, allow_extreme))
+        if tuple(args)[:2] == ("co", "set") and not allow_extreme:
+            return False, SOFT
+        if hard and "--tdc-soc" in args:
+            return False, HARD
+        return True, "ok"
+
+    zen.run_write.side_effect = run_write
+    return zen, igpu, calls
+
+
+def _go(zen, igpu, **kw):
+    prof = _p(cpu_result=CPU50.id, fmax_mhz=None, gpu_result=None, igpu_max_mhz=None, **kw.pop("prof", {}))
+    return wl.apply(prof, zen, igpu, [*RESULTS, CPU50], is_tuning=lambda: False, allow_unproven=True, **kw)
+
+
+def test_soft_guard_refusal_asks_and_writes_nothing():
+    zen, igpu, calls = _guarded()
+    rep = _go(zen, igpu)
+    assert not rep.ok and len(rep.needs_extreme) == 1
+    label, words = rep.needs_extreme[0]
+    assert "core offsets" in label and "Curve optimizer" in words and "50" in words and "35" in words
+    assert all(pv for _, pv, _ in calls)  # only dry runs
+    igpu.set_max.assert_not_called()
+
+
+def test_confirmed_soft_guard_escalates_only_the_refused_steps():
+    zen, igpu, calls = _guarded()
+    rep = _go(zen, igpu, confirm_extreme=True, prof={"tdc_soc_a": 50})
+    assert rep.ok and not rep.needs_extreme
+    writes = [(a, ext) for a, pv, ext in calls if not pv]
+    assert (("co", "set"), True) in [(a[:2], ext) for a, ext in writes]
+    assert (("apu", "set", "--tdc-soc", "50"), False) in writes  # not refused, so no flag
+
+
+def test_hard_bound_refusal_stays_a_failure():
+    zen, igpu, calls = _guarded(hard=True)
+    rep = _go(zen, igpu, confirm_extreme=True, prof={"tdc_soc_a": 225})
+    assert not rep.ok and not rep.needs_extreme
+    assert "SoC tdc" in rep.message or "225A" in rep.message
+    assert "5A to 100A" in rep.message and not any(not pv for _, pv, _ in calls)

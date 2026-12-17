@@ -148,6 +148,16 @@ _FIELDS = (
     ("scalar", "scalar", "pbo", "pbo_scalar"),
 )
 _SPEC = {f[0]: f[1:] for f in _APU_FIELDS} | {f[0]: f[1:6] for f in _PBO_FIELDS}  # key -> label, lo, hi, unit, tip
+# zensmu's hard bounds (key -> lo, hi): never overridable, so the editor refuses values outside them
+_HARD = {
+    "stapm": (5, 500), "slow": (5, 500), "fast": (5, 500), "apu_slow": (5, 500), "ppt": (5, 500),
+    "tdc_soc": (5, 100), "edc_soc": (5, 150), "tdc": (10, 500), "edc": (10, 500),
+    "stapm_time": (1, 600), "slow_time": (1, 600), "apu_skin": (30, 105), "dgpu_skin": (30, 105),
+    "tctl": (40, 105), "scalar": (1, 10),
+}  # fmt: skip
+_SPEC = {
+    k: (v[0], max(v[1], _HARD[k][0]), min(v[2], _HARD[k][1]), *v[3:]) if k in _HARD else v for k, v in _SPEC.items()
+}
 _LABELS = {"tctl": "Tjmax", "fmax": "Fmax", "apu_slow": "APU slow PPT", "ppt": "PBO PPT"}
 _EXTRA_TIP = {
     "ppt": " On this chip PPT is the same limit as Fast PPT; set one of them, or both to the same value.",
@@ -1441,25 +1451,52 @@ class ProfilesPanel(QGroupBox):
             return
         extreme = self._allow_extreme()
 
-        def work():
-            return wl.apply(
-                prof,
-                self._zen,
-                self._igpu,
-                self._results,
-                allow_unproven=unproven,
-                allow_extreme=extreme,
-                is_tuning=self._is_tuning,
-                current=cur,
-                card_max_mhz=card,
-                capper=self._capper(),
-            )
+        def run(confirm: bool):
+            def work():
+                return wl.apply(
+                    prof,
+                    self._zen,
+                    self._igpu,
+                    self._results,
+                    allow_unproven=unproven,
+                    allow_extreme=extreme,
+                    confirm_extreme=confirm,
+                    is_tuning=self._is_tuning,
+                    current=cur,
+                    card_max_mhz=card,
+                    capper=self._capper(),
+                )
 
-        def done(rep) -> None:
-            self._busy = False
-            self._after_apply(prof, rep, origin)
+            def done(rep) -> None:
+                if rep.needs_extreme and not confirm and self._ask_extreme(prof, rep, origin):
+                    run(True)
+                    return
+                self._busy = False
+                if rep.needs_extreme:
+                    self._say(f"{prof.name}: cancelled; nothing was changed")
+                else:
+                    self._after_apply(prof, rep, origin)
 
-        self._bg(work, done)
+            self._bg(work, done)
+
+        run(False)
+
+    def _ask_extreme(self, prof: wl.WorkloadProfile, rep: wl.ApplyReport, origin: str) -> bool:
+        """Values past ZenSMU's soft limits: one question, in plain words. False (logged) on cancel."""
+        lines = "\n".join(f"- {words}" for _label, words in rep.needs_extreme)
+        box = QMessageBox(
+            QMessageBox.Icon.Warning,
+            "Values past the safe limits",
+            f"These values go past ZenSMU's safe limits:\n{lines}\n\nApply anyway? Your password will be asked.",
+            parent=self,
+        )
+        go = box.addButton("Apply anyway", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is go:
+            return True
+        log.info("%s: %s cancelled (values past the safe limits)", origin, prof.name)
+        return False
 
     def _apply_now(
         self, prof: wl.WorkloadProfile, cur, card, backed: dict[int, int] | None, origin: str = "apply"
@@ -1470,18 +1507,20 @@ class ProfilesPanel(QGroupBox):
         if backed is not None:
             offsets = {str(c): v for c, v in sorted(backed.items())}
             results = [replace(r, offsets=offsets) if r.id == prof.cpu_result else r for r in results]
-        rep = wl.apply(
-            prof,
-            self._zen,
-            self._igpu,
-            results,
-            allow_unproven=True,
-            allow_extreme=self._allow_extreme(),
-            is_tuning=self._is_tuning,
-            current=cur,
-            card_max_mhz=card,
-            capper=self._capper(),
-        )
+        kw = {
+            "allow_unproven": True,
+            "allow_extreme": self._allow_extreme(),
+            "is_tuning": self._is_tuning,
+            "current": cur,
+            "card_max_mhz": card,
+            "capper": self._capper(),
+        }
+        rep = wl.apply(prof, self._zen, self._igpu, results, **kw)
+        if rep.needs_extreme:
+            if not self._ask_extreme(prof, rep, origin):
+                self._say(f"{prof.name}: cancelled; nothing was changed")
+                return False
+            rep = wl.apply(prof, self._zen, self._igpu, results, confirm_extreme=True, **kw)
         self._after_apply(prof, rep, origin)
         return rep.ok
 
