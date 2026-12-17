@@ -176,7 +176,7 @@ def test_rubber_band_diagonal_and_group_drag(app):
     _ev(c, "release", p0 + P(30, 0))
     da, db = c.art.opts("a")["x"] - x0[0], c.art.opts("b")["x"] - x0[1]
     assert da == db and da > 0  # moved together (edges may stick to guides)
-    assert c.art.opts("c")["x"] == 20
+    assert c.art.opts("d")["x"] - c.art.opts("c")["x"] == 180  # unselected items kept their spacing
 
 
 def test_options_apply_to_whole_selection(app):
