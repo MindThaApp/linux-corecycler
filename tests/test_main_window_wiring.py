@@ -713,3 +713,87 @@ def test_read_only_status_offers_the_access_setup(window, monkeypatch):
     monkeypatch.setattr(acc, "detect", lambda: acc.AccessState(is_root=True, **base))
     window._refresh_access_status()
     assert not window._access_btn.isVisibleTo(window)
+
+
+class TestAccessBanner:
+    @staticmethod
+    def _state(**over):
+        from corecycler.access import AccessState
+
+        base = dict(
+            is_root=False,
+            helper_installed=True,
+            helper_current=True,
+            group_exists=True,
+            user_listed=True,
+            process_in_group=True,
+            smu_present=True,
+            cpufreq_writable=True,
+            msr_readable=True,
+        )
+        base.update(over)
+        return AccessState(**base)
+
+    def _win(self, monkeypatch, tmp_path, db, state):
+        from corecycler import access
+
+        current = {"st": state}
+        monkeypatch.setattr(access, "detect", lambda *a, **k: current["st"])
+        win = _build(monkeypatch, tmp_path, db=db)
+        win._state = current
+        return win
+
+    def test_shown_for_outdated_helper(self, monkeypatch, tmp_path, db):
+        win = self._win(monkeypatch, tmp_path, db, self._state(helper_current=False))
+        assert not win._access_banner.isHidden()
+        assert "needs an update" in win._access_banner_text.text()
+        assert win._access_banner_btn.text() == "Update hardware access"
+        assert win._access_banner_btn.toolTip()
+
+    def test_shown_for_missing_helper(self, monkeypatch, tmp_path, db):
+        win = self._win(
+            monkeypatch,
+            tmp_path,
+            db,
+            self._state(helper_installed=False, helper_current=False, user_listed=False, process_in_group=False),
+        )
+        assert not win._access_banner.isHidden()
+        assert "isn't set up" in win._access_banner_text.text()
+        assert win._access_banner_btn.text() == "Set up hardware access"
+
+    def test_hidden_when_current(self, monkeypatch, tmp_path, db):
+        win = self._win(monkeypatch, tmp_path, db, self._state())
+        assert win._access_banner.isHidden()
+
+    def test_button_runs_existing_action_and_hides_after_success(self, monkeypatch, tmp_path, db):
+        win = self._win(monkeypatch, tmp_path, db, self._state(helper_current=False))
+        calls = []
+
+        def fake_dialog():
+            calls.append(1)
+            win._state["st"] = self._state()
+            win._refresh_access_status()
+
+        monkeypatch.setattr(win, "_open_access_dialog", fake_dialog)
+        win._access_banner_btn.clicked.disconnect()
+        win._access_banner_btn.clicked.connect(win._open_access_dialog)
+        win._access_banner_btn.click()
+        assert calls == [1]
+        assert win._access_banner.isHidden()
+
+    def test_button_is_wired_to_access_dialog_and_stays_after_cancel(self, monkeypatch, tmp_path, db):
+        win = self._win(monkeypatch, tmp_path, db, self._state(helper_current=False))
+        import corecycler.gui.access_dialog as ad
+
+        dlg = MagicMock()
+        monkeypatch.setattr(ad, "AccessSetupDialog", dlg)
+        win._access_banner_btn.click()
+        dlg.assert_called_once()
+        assert not win._access_banner.isHidden()
+
+    def test_close_hides_for_the_session(self, monkeypatch, tmp_path, db):
+        win = self._win(monkeypatch, tmp_path, db, self._state(helper_current=False))
+        win._access_banner_close.click()
+        assert win._access_banner.isHidden()
+        win._refresh_access_status()
+        assert win._access_banner.isHidden()
