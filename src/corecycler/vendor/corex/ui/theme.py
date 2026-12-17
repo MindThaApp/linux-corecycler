@@ -167,6 +167,7 @@ _SVG = {
                       '<path d="M16 7h2M16 10h2M7 16h11"/>',
     DeviceKind.SYSTEM: '<path d="M12 3v10"/><circle cx="12" cy="17" r="4"/><path d="M9 5h6"/>',
     DeviceKind.BATTERY: '<rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 11v2M6 10v4M10 10v4"/>',
+    "psu": '<rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="3"/><path d="M15 10h3M15 14h3"/>',
     "overview": '<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="5" rx="1.5"/>'
                 '<rect x="13" y="10" width="8" height="11" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/>',
     "pin": '<path d="M9 3h6l-1 6 4 4H6l4-4z"/><path d="M12 13v8"/>',
