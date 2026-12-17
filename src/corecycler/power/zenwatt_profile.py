@@ -223,12 +223,13 @@ def _load_toml(toml: Path) -> dict | None:
     return data
 
 
-def boot_co(toml: Path, smu) -> tuple[dict[int, int], str | None]:
+def boot_co(toml: Path, smu, allow_extreme: bool = False) -> tuple[dict[int, int], str | None]:
     """(per-core CO the app's own SMU driver applies at boot, refusal).
 
     Empty when the profile sets no per-core CO or the driver cannot set it on
     this chip (workload.app_co): ZenSMU's boot profile then keeps it as before.
-    Every offset must be a whole number inside the chip's CO range."""
+    Every offset must be a whole number inside the chip's CO range, and not
+    below CO_SOFT_MIN unless ``allow_extreme`` (the user said yes)."""
     from corecycler.profiles.workload import app_co
 
     data = _load_toml(toml) or {}
@@ -244,7 +245,17 @@ def boot_co(toml: Path, smu) -> tuple[dict[int, int], str | None]:
         if not lo <= v <= hi:
             return {}, f"Curve optimizer {v} is not allowed (allowed range {lo} to {hi})"
         out[int(k)] = v
+    if not allow_extreme and (words := co_past_safe(out)):
+        return {}, f"{words}: needs Allow extreme values"
     return out, None
+
+
+def co_past_safe(co: dict[int, int]) -> str | None:
+    """The words for per-core CO below the safe limit (CO_SOFT_MIN), else None."""
+    from corecycler.profiles.workload import CO_SOFT_MIN
+
+    low = min(co.values(), default=0)
+    return f"Curve optimizer {low} (safe limit {CO_SOFT_MIN})".replace("-", "\u2212") if low < CO_SOFT_MIN else None
 
 
 def zensmu_boot_copy(toml: Path, folder: Path) -> Path:
@@ -273,6 +284,7 @@ def set_boot(
     spec,
     keep_minutes: int = 5,
     smu=None,
+    allow_extreme: bool = False,
 ) -> Steps:
     """Make ``toml`` the profile used at boot and after sleep, in order:
     ZenSMU's active profile (``persist``: zensmu persist save --from --enable),
@@ -282,7 +294,10 @@ def set_boot(
     Per-core CO the app's own SMU driver (``smu``) can set on this chip is
     left out of ZenSMU's profile: ``persist`` is then called with a copy
     without it, and the boot record keeps the offsets for the clock units,
-    which apply them through the app's driver."""
+    which apply them through the app's driver. Offsets past the safe limit
+    need ``allow_extreme``; their record then goes through the extreme
+    program. The boot files go first (one batch) and ZenSMU's profile last,
+    so a failed batch leaves ZenSMU's boot profile as it was."""
     extras, err = load_sidecar(toml)
     res = Steps()
     steps = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
@@ -290,7 +305,7 @@ def set_boot(
         res.failed = ("ZenWatt settings file", err)
         res.skipped = steps
         return res
-    co, co_err = boot_co(toml, smu)
+    co, co_err = boot_co(toml, smu, allow_extreme)
     if co_err:
         res.failed, res.skipped = ("Curve Optimizer", co_err), steps
         return res
@@ -336,7 +351,11 @@ def _set_boot(toml, persist, igpu_boot, boot_profile, spec, keep_minutes, extras
             owner=spec.owner,
             core_mhz=dict(extras.core_max_mhz),
             has_co=_sets_cpu_co(toml),
-            **({"core_co": co, "co_range": tuple(smu.commands.co_range)} if co else {}),
+            **(
+                {"core_co": co, "co_range": tuple(smu.commands.co_range), "extreme": co_past_safe(co) is not None}
+                if co
+                else {}
+            ),
         )
 
     if not extras.igpu_set:
@@ -359,7 +378,16 @@ def _set_boot(toml, persist, igpu_boot, boot_profile, spec, keep_minutes, extras
     if co:
         clock += f", Curve Optimizer on {len(co)} core(s) through the app's driver"
     zen = "ZenSMU boot profile" + (" (without per-core Curve Optimizer)" if co else "")
-    return run_steps_batched([(zen, persist), (igpu, igpu_step), (clock, clock_step)], unbatched=(zen,))
+    res = run_steps_batched([(igpu, igpu_step), (clock, clock_step)])
+    if not res.ok:
+        res.skipped.append(zen)
+        return res
+    res = run_steps([(zen, persist)], res)
+    if res.ok and co:
+        from corecycler.power.boot_profile import clear_co_guard
+
+        clear_co_guard()  # chosen again: a guard tripped by an earlier set is cleared
+    return res
 
 
 # --- file management ------------------------------------------------------------

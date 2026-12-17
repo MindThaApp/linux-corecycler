@@ -16,6 +16,8 @@ only its role's commands (the name it is started as decides nothing):
                      zensmu-batch (one JSON argv per line on stdin: one password)
                      zensmu-persist-save [--enable] --allow-extreme
                        (the boot profile TOML on stdin)
+                     system-install boot-conf FIELDS... (per-core CO past
+                       the safe limit; the admin program refuses it)
   zenwatt-admin    system changes (admin password, kept for a few minutes)
                      install | uninstall | perms
                      system-install KIND FIELDS... | system-remove REL
@@ -294,6 +296,7 @@ IGPU_MHZ_MIN, IGPU_MHZ_MAX = 100, 10000
 MINUTES_MAX = 1440
 USER_UNIT_KINDS = ("tuner", "cpu-clock")
 _CO_INT = re.compile(r"-?[0-9]{1,3}")
+CO_SOFT_MIN = -35  # per-core CO below this needs the extreme program (the app's CO_SOFT_MIN)
 OWNER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 PIN_KEY = re.compile(r"CORECYCLER_[A-Z0-9_]{1,40}_BIN")
 _FIELD_INT = re.compile(r"[0-9]{1,6}")
@@ -527,11 +530,12 @@ def core_mhz_field(text: str) -> str:
     return text
 
 
-def core_co_field(text: str, co_range: tuple[int, int] | None) -> str:
+def core_co_field(text: str, co_range: tuple[int, int] | None, extreme: bool = False) -> str:
     """Per-core Curve Optimizer offsets as ``CORE:OFFSET`` pairs joined by
     commas, e.g. ``0:-10,3:-5``: each core once, at most CORES_MAX, every
-    offset a whole number inside ``co_range`` (the chip's). Returned in the
-    canonical form written to the boot conf."""
+    offset a whole number inside ``co_range`` (the chip's) and, unless
+    ``extreme``, not below CO_SOFT_MIN. Returned in the canonical form written
+    to the boot conf."""
     if text == "":
         return text
     if co_range is None:
@@ -543,6 +547,8 @@ def core_co_field(text: str, co_range: tuple[int, int] | None) -> str:
         ok = sep and _FIELD_INT.fullmatch(core) and int(core) < CORES_MAX and int(core) not in pairs
         if not ok or not _CO_INT.fullmatch(value) or not lo <= int(value) <= hi:
             raise HelperError(f"invalid per-core Curve Optimizer {text[:80]!r} (allowed {lo} to {hi})")
+        if not extreme and int(value) < CO_SOFT_MIN:
+            raise HelperError(f"Curve Optimizer {value} is past the safe limit {CO_SOFT_MIN} (needs zenwatt-extreme)")
         pairs[int(core)] = int(value)
     return ",".join(f"{c}:{v}" for c, v in sorted(pairs.items()))
 
@@ -563,6 +569,7 @@ def boot_conf_text(
     core_mhz: str | None = None,
     core_co: str | None = None,
     co_range: tuple[int, int] | None = None,
+    extreme: bool = False,
 ) -> str:
     def n(v: int | None) -> str:
         return "" if v is None else str(v)
@@ -574,7 +581,7 @@ def boot_conf_text(
     if core_mhz is not None:  # the per-core set kept for boot (empty: none)
         text += f"CORE_MAX_MHZ={core_mhz_field(core_mhz)}\n"
     if core_co:  # per-core CO the app's own driver applies at boot (cpu-clock units)
-        text += f"CORE_CO={core_co_field(core_co, co_range)}\n"
+        text += f"CORE_CO={core_co_field(core_co, co_range, extreme)}\n"
     return text
 
 
@@ -624,7 +631,7 @@ def igpu_target_text(value: str) -> str:
     return f"{APP_MARKER}\nTARGET={value}\n"
 
 
-def render(kind: str, fields: list[str], root: Path = Path("/")) -> list[tuple[str, str, int]]:
+def render(kind: str, fields: list[str], root: Path = Path("/"), extreme: bool = False) -> list[tuple[str, str, int]]:
     """The files (relative path, text, mode) for one installable kind:
 
     tuner OWNER PYTHON PYTHONPATH TRUST(0|1) REAPPLY_MIN [KEY=PATH ...]
@@ -632,7 +639,8 @@ def render(kind: str, fields: list[str], root: Path = Path("/")) -> list[tuple[s
     boot-conf NAME SOURCE CPU_MHZ|"" IGPU_MHZ|"" [CORE:MHZ,...|"" [CORE:CO,...|""]]
     igpu MHZ CHECK_MIN
 
-    Per-core CO offsets are checked against this CPU's own CO range (``root``).
+    Per-core CO offsets are checked against this CPU's own CO range (``root``)
+    and, unless ``extreme`` (the extreme program), against CO_SOFT_MIN.
     """
 
     def mhz(text: str, lo: int, hi: int) -> int | None:
@@ -653,7 +661,8 @@ def render(kind: str, fields: list[str], root: Path = Path("/")) -> list[tuple[s
         cores = fields[4] if len(fields) >= 5 else None
         co = fields[5] if len(fields) == 6 else None
         co_range = chip_co_range(root) if co else None
-        return [(BOOT_CONF, boot_conf_text(fields[0], fields[1], cpu, igpu, cores, co, co_range), 0o644)]
+        text = boot_conf_text(fields[0], fields[1], cpu, igpu, cores, co, co_range, extreme)
+        return [(BOOT_CONF, text, 0o644)]
     if kind == "igpu" and len(fields) == 2:
         clock, check = int_field(fields[0], IGPU_MHZ_MIN, IGPU_MHZ_MAX), int_field(fields[1], 0, MINUTES_MAX)
         files = [
@@ -1110,11 +1119,13 @@ def _app_file_ours(path: Path) -> bool:
         return False
 
 
-def _install_files(kind: str, fields: list[str], root: Path, caller_name: str) -> list[tuple[str, str, int]]:
+def _install_files(
+    kind: str, fields: list[str], root: Path, caller_name: str, extreme: bool = False
+) -> list[tuple[str, str, int]]:
     """The files of one install, after every check that could refuse it:
     valid fields, a user unit runs as the caller, no foreign file or link in
     the way. Writes nothing."""
-    files = render(kind, fields, root)
+    files = render(kind, fields, root, extreme)
     owner = fields[0] if kind in USER_UNIT_KINDS else None
     if owner is not None and owner != caller_name:
         raise HelperError("a service runs as the user who installs it")
@@ -1125,10 +1136,10 @@ def _install_files(kind: str, fields: list[str], root: Path, caller_name: str) -
     return files
 
 
-def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -> list[str]:
+def system_install(kind: str, fields: list[str], root: Path, caller_name: str, extreme: bool = False) -> list[str]:
     """Install one boot-service kind, built here from validated fields. Units
     that run the app's own (user-writable) code always run as the caller."""
-    files = _install_files(kind, fields, root, caller_name)
+    files = _install_files(kind, fields, root, caller_name, extreme)
     for rel, text, mode in files:
         _atomic_write(root / rel, text.encode(), mode)
     return ["/" + rel for rel, _, _ in files]
@@ -1683,6 +1694,9 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
         return _exec_smu([find_tool("zensmu", root), *validate_zensmu_args(rest, extreme=role == "extreme")], root)
     if cmd == "zensmu-batch" and role == "extreme" and not rest:
         return cmd_zensmu_batch(read_stdin(), root, extreme=True)
+    if cmd == "system-install" and role == "extreme" and rest[:1] == ["boot-conf"]:
+        print("\n".join(system_install(rest[0], rest[1:], root, caller().pw_name, extreme=True)))
+        return 0
     if cmd == "zensmu-persist-save" and role == "extreme":
         return cmd_zensmu_persist_save(rest, read_stdin(), root, extreme=True)
     if cmd == "zensmu-profile-apply" and hw:

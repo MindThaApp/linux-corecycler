@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +37,16 @@ igpu = -5
 """
 
 
+@pytest.fixture(autouse=True)
+def guard(tmp_path, monkeypatch):
+    """The boot-loop guard's files under tmp_path, and no real settle wait."""
+    waits: list[float] = []
+    monkeypatch.setattr(boot_profile, "GUARD", tmp_path / "guard" / "boot-co-guard.json")
+    monkeypatch.setattr(boot_profile, "ZENSMU_GUARD", tmp_path / "zensmu" / "applying.lock")
+    monkeypatch.setattr(boot_profile, "_sleep", waits.append)
+    return SimpleNamespace(path=tmp_path / "guard" / "boot-co-guard.json", waits=waits)
+
+
 class FakeSmu:
     """The app's SMU driver as Use at boot sees it: a per-core set on a Strix Halo."""
 
@@ -62,12 +73,27 @@ def _profile(tmp_path: Path, text: str = PROFILE) -> Path:
     return toml
 
 
-def _use_at_boot(tmp_path, smu=None, text: str = PROFILE):
+class PkexecExtreme(Pkexec):
+    """Also runs the extreme program's boot-record install on the fake root."""
+
+    def __call__(self, argv, **kw):
+        if argv[:3] == ["pkexec", h.EXTREME_PATH, "system-install"]:
+            self.calls.append(list(argv))
+            with patch.object(h, "caller", return_value=SimpleNamespace(pw_name="alice")):
+                try:
+                    h.dispatch("extreme", argv[2], argv[3:], self.root)
+                except h.HelperError as e:
+                    return subprocess.CompletedProcess(argv, 1, "", f"zenwatt-helper: {e}")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return super().__call__(argv, **kw)
+
+
+def _use_at_boot(tmp_path, smu=None, text: str = PROFILE, allow_extreme=False, fail=()):
     root = tmp_path / "root"
     root.mkdir()
     _strix_halo(root)
     toml = _profile(tmp_path, text)
-    run = Pkexec(root)
+    run = PkexecExtreme(root, fail_systemctl=fail)
     ig, bp = IgpuBoot(root, run), boot_profile.BootProfile(root, run)
     bp.helper_too_old = lambda: False
     persisted: list[str] = []
@@ -76,7 +102,8 @@ def _use_at_boot(tmp_path, smu=None, text: str = PROFILE):
         persisted.append(Path(src or toml).read_text())
         return True, "saved"
 
-    res = zenwatt_profile.set_boot(toml, persist, ig, bp, SPEC, smu=smu if smu is not None else FakeSmu())
+    smu = smu if smu is not None else FakeSmu()
+    res = zenwatt_profile.set_boot(toml, persist, ig, bp, SPEC, smu=smu, allow_extreme=allow_extreme)
     return res, root, run, bp, persisted
 
 
@@ -164,9 +191,9 @@ def test_the_helper_refuses_co_on_an_unknown_cpu(tmp_path):
 
 def test_the_helper_writes_checked_offsets(tmp_path):
     _strix_halo(tmp_path)
-    [(rel, text, mode)] = h.render("boot-conf", ["Daily", "/x.toml", "", "", "", "1:-15,0:-50"], tmp_path)
-    assert rel == h.BOOT_CONF and mode == 0o644 and "CORE_CO=0:-50,1:-15\n" in text
-    assert boot_profile.parse_conf(text).core_co == {0: -50, 1: -15}
+    [(rel, text, mode)] = h.render("boot-conf", ["Daily", "/x.toml", "", "", "", "1:-15,0:-35"], tmp_path)
+    assert rel == h.BOOT_CONF and mode == 0o644 and "CORE_CO=0:-35,1:-15\n" in text
+    assert boot_profile.parse_conf(text).core_co == {0: -35, 1: -15}
 
 
 def test_the_app_refuses_non_integer_offsets(tmp_path):
@@ -351,3 +378,112 @@ def test_tab_use_at_boot_hands_zensmu_a_copy_without_per_core_co(no_profile_copy
     for args, text in seen:
         assert args[3] != str(toml) and "per_core" not in text and "stapm_w = 60" in text
     assert tab._boot_profile.status().core_co == {0: -20, 1: -15}
+
+
+# --- past the safe limit -------------------------------------------------------------------------
+
+DEEP = PROFILE.replace("0 = -20", "0 = -45")
+
+
+def test_use_at_boot_refuses_co_past_the_safe_limit_without_extreme(tmp_path, as_user):  # noqa: F811
+    res, root, run, _bp, persisted = _use_at_boot(tmp_path, text=DEEP)
+    assert not res.ok and "safe limit" in res.message() and "Allow extreme" in res.message()
+    assert persisted == [] and run.calls == [] and not (root / h.BOOT_CONF).exists()
+
+
+def test_extreme_co_for_boot_goes_through_the_extreme_program(tmp_path, as_user):  # noqa: F811
+    res, root, run, bp, persisted = _use_at_boot(tmp_path, text=DEEP, allow_extreme=True)
+    assert res.ok, res.message()
+    priv = run.privileged()
+    assert priv[0][:4] == ["pkexec", h.EXTREME_PATH, "system-install", "boot-conf"]
+    assert priv[1:] == [["pkexec", ADMIN, "batch"]]  # units and systemctl: one admin batch, no boot-conf
+    assert bp.status().core_co == {0: -45, 1: -15} and len(persisted) == 1
+
+
+def test_admin_refuses_minus_45_for_boot_and_extreme_takes_it(tmp_path, monkeypatch):
+    _strix_halo(tmp_path)
+    fields = ["boot-conf", "Daily", "/x.toml", "", "", "", "0:-45"]
+    monkeypatch.setattr(h, "caller", lambda: SimpleNamespace(pw_name="alice"))
+    with pytest.raises(h.HelperError, match="safe limit"):
+        h.dispatch("admin", "system-install", fields, tmp_path)
+    with pytest.raises(h.HelperError, match="safe limit"):
+        h.cmd_batch(json.dumps(["system-install", *fields]).encode() + b"\n", tmp_path, "alice", run=MagicMock())
+    assert not (tmp_path / h.BOOT_CONF).exists()
+    with pytest.raises(h.HelperError):  # the extreme program installs nothing else
+        h.dispatch("extreme", "system-install", ["cpu-clock", "alice", "/p", "/s"], tmp_path)
+    with pytest.raises(h.HelperError):  # and keeps the chip's hard range
+        h.dispatch("extreme", "system-install", [*fields[:-1], "0:-51"], tmp_path)
+    assert h.dispatch("extreme", "system-install", fields, tmp_path) == 0
+    assert "CORE_CO=0:-45\n" in (tmp_path / h.BOOT_CONF).read_text()
+    assert h.CO_SOFT_MIN == wl.CO_SOFT_MIN
+
+
+# --- order: boot files first, ZenSMU last ---------------------------------------------------------
+
+
+def test_a_failed_batch_leaves_zensmu_as_it_was(tmp_path, as_user):  # noqa: F811
+    res, _root, _run, _bp, persisted = _use_at_boot(tmp_path, fail=("enable",))
+    assert not res.ok and persisted == []
+    assert any("ZenSMU boot profile" in n for n in res.skipped)
+
+
+# --- boot-loop guard --------------------------------------------------------------------------------
+
+BOOT = BootProfileStatus("Daily", "/x.toml", None, None, None, False, {0: -20, 1: -15})
+
+
+def test_the_guard_is_armed_while_the_co_settles(guard):
+    smu = MagicMock(trust_writes=True)
+    smu.shadow_offsets.return_value = {}
+    smu.set_co_offsets.side_effect = lambda v: [] if guard.path.exists() else pytest.fail("guard not armed")
+    assert boot_profile.apply_co("apply", BOOT, lambda: smu) == 0
+    assert guard.waits == [boot_profile.CO_SETTLE_S] and not guard.path.exists()
+
+
+def test_a_guard_left_by_an_earlier_boot_skips_the_co_and_shows_a_note(guard):
+    guard.path.parent.mkdir(parents=True)
+    guard.path.write_text(json.dumps({"boot_id": "an-earlier-boot"}))
+    factory = MagicMock()
+    assert boot_profile.apply_co("apply", BOOT, factory) == 1
+    factory.assert_not_called()
+    assert guard.path.exists()  # stays tripped until the profile is used at boot again
+    note = boot_profile.co_skip_note(BOOT)
+    assert note == boot_profile.GUARD_NOTE
+    assert "skipped after a crash at last boot" in boot_profile.summary_text(BOOT, co_note=note)
+    assert boot_profile.co_skip_note(BootProfileStatus("Daily")) is None  # no CO at boot: no note
+
+
+def test_a_guard_from_this_boot_is_a_run_still_settling(guard):
+    from corecycler.smu.driver import _read_boot_id
+
+    guard.path.parent.mkdir(parents=True)
+    guard.path.write_text(json.dumps({"boot_id": _read_boot_id()}))
+    assert not boot_profile.co_guard_tripped()
+
+
+def test_a_tripped_zensmu_guard_skips_the_co(guard, tmp_path):
+    lock = tmp_path / "zensmu" / "applying.lock"
+    lock.parent.mkdir()
+    lock.write_text("")
+    factory = MagicMock()
+    assert boot_profile.apply_co("apply", BOOT, factory) == 1
+    factory.assert_not_called()
+    assert boot_profile.co_skip_note(BOOT) == boot_profile.ZENSMU_GUARD_NOTE
+    lock.unlink()
+    assert boot_profile.co_skip_note(BOOT, {"boot_guard_tripped": True}) == boot_profile.ZENSMU_GUARD_NOTE
+
+
+def test_use_at_boot_clears_a_tripped_guard(tmp_path, as_user, guard):  # noqa: F811
+    guard.path.parent.mkdir(parents=True)
+    guard.path.write_text(json.dumps({"boot_id": "an-earlier-boot"}))
+    res, *_ = _use_at_boot(tmp_path)
+    assert res.ok and not guard.path.exists()
+
+
+def test_resume_without_trust_mode_sends_the_boot_offsets_again():
+    smu = MagicMock(trust_writes=False)
+    smu.set_co_offsets.return_value = []
+    smu.shadow_offsets.return_value = {}
+    assert boot_profile.apply_co("resume", BOOT, lambda: smu) == 0
+    smu.set_co_offsets.assert_called_once_with({0: -20, 1: -15})
+    smu.reapply_shadow.assert_not_called()

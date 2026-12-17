@@ -40,7 +40,13 @@ from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
 from corecycler.power import fmax_floor, os_power_mode, power_writes, stock_values, zenwatt_profile
-from corecycler.power.boot_profile import HELPER_TOO_OLD, BootProfile, BootProfileStatus, summary_text
+from corecycler.power.boot_profile import (
+    HELPER_TOO_OLD,
+    BootProfile,
+    BootProfileStatus,
+    co_skip_note,
+    summary_text,
+)
 from corecycler.power.igpu_boot import BootStatus, IgpuBoot, enforced_text
 from corecycler.power.igpu_clock import IgpuClock, IgpuClockState
 from corecycler.power.limits_ranges import FMAX_MAX_MHZ, FMAX_MIN_MHZ, WATTS_MAX, WATTS_MIN
@@ -687,7 +693,8 @@ class ZenSmuTab(QWidget):
         self._show_boot_summary()
 
     def _show_boot_summary(self) -> None:
-        self._boot_summary.setText(summary_text(self._boot_prof, self._boot, self._zensmu_on))
+        note = co_skip_note(self._boot_prof, self._last_persist)
+        self._boot_summary.setText(summary_text(self._boot_prof, self._boot, self._zensmu_on, note))
         self._summary_stop_btn.setEnabled(bool(self._boot.enabled and self._boot.check_minutes))
 
     def _goto_boot(self) -> None:
@@ -1058,11 +1065,22 @@ class ZenSmuTab(QWidget):
             self._say(f"Not set: {err}")
             return
         smu = self._smu() if self._smu is not None else None
-        co, co_err = zenwatt_profile.boot_co(path, smu)
+        co, co_err = zenwatt_profile.boot_co(path, smu, allow_extreme=True)  # the safe limit is asked about below
         if co_err:
             self._say(f"Not set: {co_err}")
             return
         extreme = self._extreme.isChecked()
+        past = zenwatt_profile.co_past_safe(co)
+        if past and not extreme:
+            ask = QMessageBox.question(
+                self,
+                "Values past the safe limits",
+                f"These values go past the safe limits:\n- {past}\n\nUse at boot anyway? "
+                "The administrator password will be asked.",
+            )
+            if ask != QMessageBox.StandardButton.Yes:
+                self._say("Not set: values past the safe limits")
+                return
         with tempfile.TemporaryDirectory(prefix="zenwatt-boot-") as tmp:
             # Per-core CO the app's own driver applies at boot stays out of ZenSMU's profile.
             zen_path = zenwatt_profile.zensmu_boot_copy(path, Path(tmp)) if co else path
@@ -1127,6 +1145,7 @@ class ZenSmuTab(QWidget):
                 spec,
                 keep,
                 smu=smu,
+                allow_extreme=past is not None,
             )
             if res.failed and res.failed[1] == HELPER_TOO_OLD:
                 self._offer_access_update(HELPER_TOO_OLD)
