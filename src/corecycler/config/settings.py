@@ -98,6 +98,8 @@ class AppSettings:
     # Closing the window keeps ZenWatt running in the top bar (tray) with the desktop widget
     keep_running_in_tray: bool = True
     tray_notice_shown: bool = False
+    # Decorative theme background: "plain", "pattern" (static) or "animated"
+    background_fx: str = "plain"
 
     @property
     def active_profile(self) -> TestProfile:

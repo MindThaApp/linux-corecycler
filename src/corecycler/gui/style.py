@@ -18,7 +18,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 
 from corecycler.config.paths import user_home
-from corecycler.gui import themes
+from corecycler.gui import theme_fx, themes
 from corecycler.tuner.state import TunerPhase
 
 DARK = "dark"
@@ -429,6 +429,9 @@ def app_qss(colors, gradient: tuple[str, str] | None = None) -> str:
     border = _mix(window, text, 0.18)
     accent = c["ACCENT"]
     tint = _mix(window, QColor(accent), 0.05)
+    if (alpha := theme_fx.panel_alpha()) < 1.0:  # let a background pattern show faintly through
+        t = QColor(tint)
+        tint = f"rgba({t.red()}, {t.green()}, {t.blue()}, {round(alpha * 255)})"
     tab_on = _mix(window, QColor(accent), 0.16)
     up, down = _arrow_files(c["COLOR_MUTED"])
     bg = ""
@@ -547,6 +550,7 @@ def apply_theme(app, name: str) -> None:
     for widget in app.allWidgets():
         _recolor(widget, swap)
         widget.update()
+    theme_fx.theme_changed()
 
 
 def _recolor(widget, swap: dict[str, str]) -> None:
