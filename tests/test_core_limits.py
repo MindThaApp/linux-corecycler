@@ -878,7 +878,8 @@ def test_an_unreadable_profile_resets_the_core_boxes(panel, tmp_path):
     panel.reload("Mine")
     _row(panel, 2).setValue(3000)
     assert panel._core_edits == {2: 3000}
-    _select(panel, "Broken")
+    with patch("corecycler.gui.profiles_panel._confirm_unsaved", return_value="discard"):  # leaving asks first
+        _select(panel, "Broken")
     assert panel._core_edits == {} and _row(panel, 1).value() == 5187 and _row(panel, 2).value() == 5187
 
 

@@ -89,13 +89,13 @@ def test_one_profile_editor_and_no_live_or_boot_profile_sections(qapp):
     assert tab._groups["profiles"] is tab._workload_panel
     panel = tab._workload_panel
     # Common settings in view, the rest in folded sections.
-    for key in ("stapm", "slow", "fast", "fmax"):
+    for key in ("stapm", "slow", "apu_slow", "fast", "ppt", "fmax"):
         assert not any(sec.body.isAncestorOf(panel._rows_w[key]) for sec in panel._sections.values()), key
     for w in (panel._igpu_mhz, panel._os_mode):
         assert not any(sec.body.isAncestorOf(w) for sec in panel._sections.values())
     for key, sec in panel._sections.items():
         assert sec.body.isHidden(), key
-    assert panel._sections["pbo"].body.isAncestorOf(panel._spins["ppt"])
+    assert panel._sections["pbo"].body.isAncestorOf(panel._spins["tdc"])
     assert panel._sections["time"].body.isAncestorOf(panel._spins["stapm_time"])
     # Use at boot and its re-check sit with the profile actions.
     assert panel.isAncestorOf(tab._prof_boot_btn) and not panel.isAncestorOf(tab._igpu_check)

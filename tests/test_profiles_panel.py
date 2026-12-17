@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from unittest.mock import MagicMock, patch
 
 import pytest
 from PySide6.QtWidgets import QMessageBox
 
-from corecycler.gui.profiles_panel import ProfilesPanel
+from corecycler.gui.profiles_panel import _FIELDS, ProfilesPanel
 from corecycler.profiles import store
 
 Q = "corecycler.gui.profiles_panel.QMessageBox.question"
@@ -660,3 +661,138 @@ def test_every_button_and_checkbox_has_a_tooltip(panel):
     kinds = (QPushButton, QCheckBox, QToolButton)
     missing = [w.text() for k in kinds for w in panel.findChildren(k) if not w.toolTip().strip()]
     assert missing == []
+
+
+# --- unsaved changes ---------------------------------------------------------------
+
+DIALOG = "corecycler.gui.profiles_panel._confirm_unsaved"
+
+
+def _edited(panel, name="Quiet"):
+    _select(panel, name)
+    panel._fmax.setValue(3111)
+    assert panel._has_unsaved()
+
+
+def test_switching_with_edits_save(panel, tmp_path):
+    _edited(panel)
+    with patch(DIALOG, return_value="save") as ask:
+        _select(panel, "Max")
+    assert ask.call_args.args[1] == "Quiet"
+    assert _get(tmp_path, "Quiet").fmax_mhz == 3111
+    assert panel._current_name() == "Max"
+    assert not panel._has_unsaved()
+
+
+def test_switching_with_edits_discard_writes_nothing(panel, tmp_path):
+    before = _get(tmp_path, "Quiet").fmax_mhz
+    files = _profile_files(tmp_path)
+    _edited(panel)
+    with patch(DIALOG, return_value="discard"):
+        _select(panel, "Max")
+    assert panel._current_name() == "Max"
+    assert _get(tmp_path, "Quiet").fmax_mhz == before
+    assert _profile_files(tmp_path) == files
+    _select(panel, "Quiet")  # back: the file's value, not the edit
+    assert panel._fmax.value() != 3111
+
+
+def test_switching_with_edits_cancel_stays_and_keeps_edits(panel):
+    _edited(panel)
+    with patch(DIALOG, return_value="cancel"):
+        _select(panel, "Max")
+    assert panel._current_name() == "Quiet"
+    assert panel._fmax.value() == 3111
+    assert panel._has_unsaved()
+
+
+def test_failed_save_stays_on_the_profile(panel):
+    _edited(panel)
+    panel._name.setText("Max")  # taken: the save is refused
+    with patch(DIALOG, return_value="save"):
+        _select(panel, "Max")
+    assert panel._current_name() == "Quiet"
+    assert "already exists" in panel._status.text()
+
+
+def test_no_prompt_without_edits_or_for_stock(panel):
+    with patch(DIALOG) as ask:
+        _select(panel, "Quiet")
+        _select(panel, "Max")
+        _select(panel, "/builtin/stock")
+        _select(panel, "Quiet")
+    ask.assert_not_called()
+    _edited(panel)
+    with patch(DIALOG, return_value="discard"):
+        _select(panel, "/builtin/stock")
+    with patch(DIALOG) as ask:  # Stock has nothing to save
+        assert panel.confirm_close()
+        _select(panel, "Quiet")
+    ask.assert_not_called()
+
+
+def test_confirm_close_save_discard_cancel(panel, tmp_path):
+    _edited(panel)
+    with patch(DIALOG, return_value="cancel"):
+        assert not panel.confirm_close()
+    assert panel._fmax.value() == 3111
+    with patch(DIALOG, return_value="save"):
+        assert panel.confirm_close()
+    assert _get(tmp_path, "Quiet").fmax_mhz == 3111
+    panel._fmax.setValue(3222)
+    with patch(DIALOG, return_value="discard"):
+        assert panel.confirm_close()
+    assert _get(tmp_path, "Quiet").fmax_mhz == 3111
+
+
+def test_window_close_asks_the_panel():
+    from types import SimpleNamespace
+
+    from PySide6.QtGui import QCloseEvent
+
+    from corecycler.gui.main_window import MainWindow
+
+    for allowed in (False, True):
+        panel = SimpleNamespace(confirm_close=lambda allowed=allowed: allowed)
+        fake = SimpleNamespace(_zensmu_tab=SimpleNamespace(_workload_panel=panel), _closing=False, _worker=None)
+        ev = QCloseEvent()
+        ev.accept()
+        with contextlib.suppress(AttributeError):  # the rest of the close path needs a real window
+            MainWindow.closeEvent(fake, ev)
+        assert (not allowed) == (not ev.isAccepted())
+
+
+def test_unsaved_edits_survive_a_tab_switch(panel):
+    _edited(panel)
+    panel.hide()
+    panel.show()
+    assert panel._fmax.value() == 3111
+
+
+# --- frozen action bar and field order ---------------------------------------------
+
+
+def test_action_bar_and_list_are_outside_the_settings_scroll(panel):
+    from PySide6.QtWidgets import QPushButton
+
+    scroll = panel._settings_scroll
+    for btn in panel.findChildren(QPushButton):
+        if btn.text() in ("Apply", "Save", "Try now", "New", "Duplicate", "Rename", "Delete", "Import", "Export"):
+            assert not scroll.isAncestorOf(btn), btn.text()
+    assert not scroll.isAncestorOf(panel._list)
+    assert scroll.isAncestorOf(panel._fields)
+    assert scroll.isAncestorOf(panel._rules)  # auto-switch stays reachable
+
+
+def test_power_limits_sit_together_in_order(panel):
+    main = panel._fields.layout().itemAt(0).layout()  # the unfolded part of the editor
+    keys = [k for k, _a, _s, _c in _FIELDS]
+    order = ["stapm", "slow", "apu_slow", "fast", "ppt"]
+    assert keys[:5] == order
+    rows = [main.itemAt(i, main.ItemRole.FieldRole).widget() for i in range(main.rowCount())]
+    pos = [rows.index(panel._rows_w[k]) for k in order]
+    assert pos == sorted(pos) and pos[-1] - pos[0] <= 5  # only the Flat power box in between
+    labels = {k: main.labelForField(panel._rows_w[k]).text() for k in order}
+    assert labels["apu_slow"] == "APU slow PPT" and labels["ppt"] == "PBO PPT"
+    for k in order:
+        assert not any(sec.body.isAncestorOf(panel._rows_w[k]) for sec in panel._sections.values())
