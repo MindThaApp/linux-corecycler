@@ -64,6 +64,11 @@ def batched[T](fn: Callable[[], T]) -> tuple[T, str | None]:
     return out, None
 
 
+def in_batch() -> bool:
+    """True inside batched(): admin-helper commands are queued, not yet sent."""
+    return getattr(_batch, "ops", None) is not None
+
+
 class SystemdManaged:
     def __init__(
         self,

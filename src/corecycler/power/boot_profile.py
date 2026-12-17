@@ -317,8 +317,13 @@ class BootProfile(SystemdManaged):
         co_range: tuple[int, int] | None = None,
         extreme: bool = False,
     ) -> tuple[bool, str]:
-        """Record the boot profile and install its clock units: one helper run (one password)."""
-        return self._batched(
+        """Record the boot profile and install its clock units: one helper run
+        (one password). A record with CO past the safe limit goes through the
+        extreme program only once that run went through (finish_pending; inside
+        an outer batch the caller does it after that batch)."""
+        from corecycler.systemd_files import in_batch
+
+        ok, msg = self._batched(
             lambda: self._enable(
                 name,
                 source,
@@ -334,6 +339,29 @@ class BootProfile(SystemdManaged):
                 extreme=extreme,
             )
         )
+        if not ok:
+            self.discard_pending()
+        elif not in_batch():
+            done, err = self.finish_pending()
+            if not done:
+                return False, err
+        return ok, msg
+
+    def finish_pending(self) -> tuple[bool, str]:
+        """Write the boot record held back by _enable (CO past the safe limit)
+        through the extreme program, now that the boot units are in place."""
+        conf, self._pending = getattr(self, "_pending", None), None
+        if conf is None:
+            return True, ""
+        try:
+            self._install("boot-conf", *conf, extreme=True)
+        except OSError as e:
+            return False, f"Could not write the boot record: {e}"
+        return True, "Boot record written"
+
+    def discard_pending(self) -> None:
+        """Drop a held-back record (the batch before it did not go through)."""
+        self._pending = None
 
     def _enable(
         self,
@@ -359,6 +387,7 @@ class BootProfile(SystemdManaged):
         range; the root helper checks them against its own). Offsets below
         CO_SOFT_MIN need ``extreme``: the record then goes through the extreme
         program (its password every time), outside the batch."""
+        self._pending: tuple[str, ...] | None = None
         if not name or "\n" in name or "\n" in str(source):
             return False, "Invalid profile name"
         if cpu_mhz is not None and (
@@ -383,7 +412,10 @@ class BootProfile(SystemdManaged):
         except ValueError as e:
             return False, str(e)
         try:
-            self._install("boot-conf", *conf, **({"extreme": True} if extreme and co else {}))
+            if extreme and co:
+                self._pending = conf  # written after the batch (finish_pending): a failed batch leaves the old record
+            else:
+                self._install("boot-conf", *conf)
             if clock_units:
                 self._install("cpu-clock", owner, python, pythonpath)
         except OSError as e:
@@ -488,13 +520,22 @@ def apply_co(mode: str, boot: BootProfileStatus, smu_factory=_boot_smu) -> int:
     if smu is None:
         log.error("Per-core Curve Optimizer not applied: the app's SMU driver cannot set it on this machine")
         return 1
-    if mode == "apply":
+    if mode == "apply" and not _settle_installed():
+        log.warning("CO boot guard not armed: the settle timer is not installed (use the profile at boot again)")
+    elif mode == "apply":
         try:
             _arm()
         except OSError as e:  # no guard, no undervolt at boot
             log.error("Per-core Curve Optimizer not applied: the boot guard cannot be armed (%s)", e)
             return 1
     return _send_co(mode, boot, smu)
+
+
+def _settle_installed() -> bool:
+    """The settle timer is ours and in place: only then can an armed sentinel
+    be disarmed this boot (older units would leave it tripped for good)."""
+    bp = BootProfile()
+    return bp._ours(bp._unit_p(_SETTLE_TIMER))
 
 
 def settle() -> int:
