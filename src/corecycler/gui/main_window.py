@@ -11,11 +11,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -327,30 +325,40 @@ class MainWindow(QMainWindow):
         self._panic_btn.clicked.connect(self._panic)
         row.addWidget(self._panic_btn)
 
-        self._build_theme_picker(row)
-        self._tray_check = QCheckBox("Keep in top bar")
-        self._tray_check.setToolTip(
-            "Keep running in the top bar when the window is closed,\nso the desktop widget and alerts stay on"
-        )
-        self._tray_check.setChecked(self._settings.keep_running_in_tray)
-        self._tray_check.toggled.connect(self._set_keep_in_tray)
-        row.addWidget(self._tray_check)
+        self._build_settings_menu(row)
 
         self._tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._update_safety_buttons()
 
-    def _build_theme_picker(self, row: QHBoxLayout) -> None:
+    def _build_settings_menu(self, row: QHBoxLayout) -> None:
         from corecycler.gui import style
 
-        picker = QComboBox()
-        picker.setToolTip("Colour theme")
+        button = QPushButton(QIcon.fromTheme("preferences-system"), "Settings")
+        button.setToolTip("Colour theme and top-bar behaviour")
+        menu = QMenu(button)
+        menu.setToolTipsVisible(True)
+        themes_menu = menu.addMenu("Theme")
+        group = QActionGroup(themes_menu)
+        group.setExclusive(True)
+        self._theme_actions: dict[str, QAction] = {}
         for theme_id, label, tip in style.theme_choices():
-            picker.addItem(label, theme_id)
-            picker.setItemData(picker.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
-        picker.setCurrentIndex(max(0, picker.findData(style.active_theme())))
-        picker.currentIndexChanged.connect(lambda _i: self._on_theme_picked(picker.currentData()))
-        row.addWidget(picker)
-        self._theme_picker = picker
+            act = themes_menu.addAction(label)
+            act.setCheckable(True)
+            act.setToolTip(tip)
+            act.setChecked(theme_id == style.active_theme())
+            act.triggered.connect(lambda _c=False, tid=theme_id: self._on_theme_picked(tid))
+            group.addAction(act)
+            self._theme_actions[theme_id] = act
+        self._tray_action = menu.addAction("Keep running in top bar")
+        self._tray_action.setCheckable(True)
+        self._tray_action.setToolTip(
+            "Keep running in the top bar when the window is closed,\nso the desktop widget and alerts stay on"
+        )
+        self._tray_action.setChecked(self._settings.keep_running_in_tray)
+        self._tray_action.toggled.connect(self._set_keep_in_tray)
+        button.setMenu(menu)
+        row.addWidget(button)
+        self._settings_btn = button
 
     def _on_theme_picked(self, theme_id: str) -> None:
         from corecycler.gui import style

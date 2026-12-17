@@ -111,3 +111,15 @@ def test_menu_widget_toggle_syncs(monkeypatch, tmp_path, db):
     win._sync_tray_menu()
     assert act.text() == "Hide widget" and act.isChecked()
     ctl.set_widget_visible(False)
+
+
+def test_settings_menu_holds_theme_and_tray_choices(monkeypatch, tmp_path, db):
+    from corecycler.gui import themes
+
+    win, stored = _win(monkeypatch, tmp_path, db, keep=False)
+    assert win._tray_action.isCheckable()
+    assert not win._tray_action.isChecked()
+    win._tray_action.setChecked(True)
+    assert stored.keep_running_in_tray
+    assert set(win._theme_actions) == {"system", *themes.THEMES}
+    assert sum(a.isChecked() for a in win._theme_actions.values()) == 1
