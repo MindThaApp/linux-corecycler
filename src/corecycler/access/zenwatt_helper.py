@@ -283,6 +283,9 @@ BOOT_CONF = "etc/corecycler/boot-profile.conf"
 TUNER_UNIT = "corecycler-tuner.service"
 CPU_CLOCK_UNIT = "corecycler-cpu-clock.service"
 CPU_CLOCK_RESUME_UNIT = "corecycler-cpu-clock-resume.service"
+CO_SETTLE_UNIT = "corecycler-co-settle.service"
+CO_SETTLE_TIMER = "corecycler-co-settle.timer"
+CO_SETTLE_S = 90  # the boot CO's crash-guard sentinel stays armed this long after the CO unit
 IGPU_UNIT = "corecycler-igpu-clock.service"
 IGPU_RESUME_UNIT = "corecycler-igpu-clock-resume.service"
 IGPU_CHECK_UNIT = "corecycler-igpu-clock-check.service"
@@ -511,6 +514,21 @@ def cpu_clock_units(owner: str, python: str, pythonpath: str) -> dict[str, str]:
             owner,
             python,
             pythonpath,
+        ),
+        # The boot CO's settle window ends here, outside the boot: the timer
+        # starts once the CO unit is done (no wait in it) and the service
+        # removes the crash-guard sentinel only when this boot armed it.
+        CO_SETTLE_UNIT: (
+            f"{APP_MARKER}\n[Unit]\nDescription=End the settle window of the ZenWatt boot Curve Optimizer\n\n"
+            f"[Service]\nType=oneshot\nUser={owner_field(owner)}\nSupplementaryGroups=zenwatt\n"
+            f'Environment="PYTHONPATH={pythonpath_field(pythonpath)}"\nEnvironment="PYTHONUNBUFFERED=1"\n'
+            f'ExecStart="{path_field(python)}" -m corecycler.power.boot_profile settle\n'
+        ),
+        CO_SETTLE_TIMER: (
+            f"{APP_MARKER}\n[Unit]\nDescription=Settle window of the ZenWatt boot Curve Optimizer\n"
+            f"DefaultDependencies=no\nAfter={CPU_CLOCK_UNIT}\nConflicts=shutdown.target\nBefore=shutdown.target\n\n"
+            f"[Timer]\nOnActiveSec={CO_SETTLE_S}\nAccuracySec=5s\nUnit={CO_SETTLE_UNIT}\n\n"
+            "[Install]\nWantedBy=multi-user.target\n"
         ),
     }
 

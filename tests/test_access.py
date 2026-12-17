@@ -661,8 +661,11 @@ class TestTemplates:
         [(rel, text, mode)] = h.render("tuner", self.TUNER)
         assert rel == "etc/systemd/system/corecycler-tuner.service" and mode == 0o644
         assert "User=alice\nSupplementaryGroups=zenwatt\n" in text and text.count("User=") == 1
-        for _rel, text, _mode in h.render("cpu-clock", self.TUNER[:3]):
-            assert "User=alice\nSupplementaryGroups=zenwatt\n" in text
+        for rel, text, _mode in h.render("cpu-clock", self.TUNER[:3]):
+            if rel.endswith(".service"):  # the settle timer only starts the settle service
+                assert "User=alice\nSupplementaryGroups=zenwatt\n" in text
+            else:
+                assert "ExecStart" not in text and f"Unit={h.CO_SETTLE_UNIT}" in text
 
     def test_root_units_run_only_the_fixed_igpu_script(self):
         files = {rel: text for rel, text, _ in h.render("igpu", ["2400", "5"])}
@@ -696,7 +699,7 @@ class TestTemplates:
 
     def test_install_builds_files_for_the_caller_only(self, tmp_path):
         done = h.system_install("cpu-clock", self.TUNER[:3], tmp_path, caller_name="alice")
-        assert len(done) == 2 and "User=alice" in (tmp_path / h.UNIT_DIR / h.CPU_CLOCK_UNIT).read_text()
+        assert len(done) == 4 and "User=alice" in (tmp_path / h.UNIT_DIR / h.CPU_CLOCK_UNIT).read_text()
         with pytest.raises(h.HelperError, match="runs as the user who installs it"):
             h.system_install("tuner", self.TUNER, tmp_path, caller_name="bob")
         foreign = tmp_path / h.IGPU_CONF

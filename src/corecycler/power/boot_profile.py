@@ -30,10 +30,13 @@
   safe limit (CO_SOFT_MIN) are kept only through the extreme program.
 
   A boot-loop guard, as ZenSMU's: a sentinel in the user's data folder is
-  armed before the CO is sent and disarmed after CO_SETTLE_S seconds. One left
-  from an earlier boot (the machine went down while it was armed), or ZenSMU's
-  own tripped guard, skips the CO; the app shows a note. Using a profile at
-  boot again, or Stop at boot, clears it.
+  armed before the CO is sent at boot. The CO unit ends right after the send;
+  ``corecycler-co-settle.timer`` starts once it is done and, CO_SETTLE_S
+  seconds later, ``python -m corecycler.power.boot_profile settle`` removes
+  the sentinel only when this boot armed it. One left from an earlier boot
+  (the machine went down while it was armed), or ZenSMU's own tripped guard,
+  skips the CO; the app shows a note. Using a profile at boot again, or Stop
+  at boot, clears it.
 
 Every file carries the CoreCycler marker; foreign files are never touched.
 """
@@ -44,7 +47,6 @@ import json
 import logging
 import re
 import sys
-import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -60,6 +62,10 @@ _CONF = templates.BOOT_CONF
 _UNIT_DIR = templates.UNIT_DIR
 _SVC = templates.CPU_CLOCK_UNIT
 _RESUME = templates.CPU_CLOCK_RESUME_UNIT
+_SETTLE = templates.CO_SETTLE_UNIT
+_SETTLE_TIMER = templates.CO_SETTLE_TIMER
+_UNITS = (_SVC, _RESUME, _SETTLE, _SETTLE_TIMER)
+_ENABLED = (_SVC, _RESUME, _SETTLE_TIMER)  # the settle service runs from its timer
 MIN_MHZ, MAX_MHZ = templates.CPU_MHZ_MIN, templates.CPU_MHZ_MAX
 
 
@@ -160,10 +166,9 @@ def parse_conf(text: str) -> BootProfileStatus:
 
 # --- boot-loop guard for the per-core CO ------------------------------------------
 
-CO_SETTLE_S = 60  # the sentinel stays armed this long after the CO is sent
+CO_SETTLE_S = templates.CO_SETTLE_S  # the settle timer removes the sentinel this long after the CO unit
 GUARD: Path | None = None  # tests point this elsewhere; None: the user's data folder
 ZENSMU_GUARD = Path("/var/lib/zensmu/applying.lock")  # ZenSMU's own crash-guard sentinel
-_sleep = time.sleep
 GUARD_NOTE = "per-core CO at boot skipped after a crash at last boot (use the profile at boot again to retry)"
 ZENSMU_GUARD_NOTE = "per-core CO at boot skipped: ZenSMU's boot guard is tripped"
 
@@ -272,7 +277,7 @@ class BootProfile(SystemdManaged):
         return self._p(f"{_UNIT_DIR}/{name}")
 
     def _all_paths(self) -> list[Path]:
-        return [self._p(_CONF), self._unit_p(_SVC), self._unit_p(_RESUME)]
+        return [self._p(_CONF), *(self._unit_p(u) for u in _UNITS)]
 
     def helper_too_old(self) -> bool:
         """True when boot files go through an installed helper older than this
@@ -384,12 +389,12 @@ class BootProfile(SystemdManaged):
         except OSError as e:
             return False, f"Could not write startup files: {e}"
         if not clock_units:
-            self._systemctl("disable", _SVC, _RESUME)  # absent when no limit was set before
-            for unit in (_SVC, _RESUME):
+            self._systemctl("disable", *_ENABLED)  # absent when no limit was set before
+            for unit in _UNITS:
                 self._remove_ours(self._unit_p(unit))
             ok, err = self._systemctl("daemon-reload")
             return (True, "No CPU clock limit at boot") if ok else (False, f"systemctl daemon-reload failed: {err}")
-        for args in (("daemon-reload",), ("enable", _SVC, _RESUME)):
+        for args in (("daemon-reload",), ("enable", *_ENABLED)):
             ok, err = self._systemctl(*args)
             if not ok:
                 return False, f"systemctl {args[0]} failed: {err}"
@@ -403,7 +408,7 @@ class BootProfile(SystemdManaged):
         return self._batched(self._disable)
 
     def _disable(self) -> tuple[bool, str]:
-        self._systemctl("disable", _SVC, _RESUME)  # absent when no limit was set
+        self._systemctl("disable", *_ENABLED)  # absent when no limit was set
         try:
             for p in self._all_paths():
                 self._remove_ours(p)
@@ -465,8 +470,9 @@ def apply_co(mode: str, boot: BootProfileStatus, smu_factory=_boot_smu) -> int:
     so the app's periodic re-apply holds the same values. After sleep the
     shadow (what was in force before sleep) is sent again; outside trust mode
     the conf's offsets. Guarded like ZenSMU's boot apply: skipped when a
-    sentinel from an earlier boot or ZenSMU's tripped guard shows a crash, and
-    the sentinel stays armed CO_SETTLE_S seconds after the send. 0, else 1."""
+    sentinel from an earlier boot or ZenSMU's tripped guard shows a crash. At
+    boot the sentinel is armed before the send and left armed: the settle
+    timer removes it (settle), so this unit never waits. 0, else 1."""
     if boot.co_invalid:
         log.error("The per-core Curve Optimizer line of the boot profile cannot be read; CO left as it is.")
         return 1
@@ -482,16 +488,34 @@ def apply_co(mode: str, boot: BootProfileStatus, smu_factory=_boot_smu) -> int:
     if smu is None:
         log.error("Per-core Curve Optimizer not applied: the app's SMU driver cannot set it on this machine")
         return 1
+    if mode == "apply":
+        try:
+            _arm()
+        except OSError as e:  # no guard, no undervolt at boot
+            log.error("Per-core Curve Optimizer not applied: the boot guard cannot be armed (%s)", e)
+            return 1
+    return _send_co(mode, boot, smu)
+
+
+def settle() -> int:
+    """End of the settle window (corecycler-co-settle.timer): remove the
+    sentinel only when this boot armed it. One from an earlier boot stays (a
+    crash then), and so does one that cannot be read. 0, else 1."""
+    path = guard_path()
     try:
-        _arm()
-    except OSError as e:  # no guard, no undervolt at boot
-        log.error("Per-core Curve Optimizer not applied: the boot guard cannot be armed (%s)", e)
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as e:
+        log.error("CO boot guard unreadable, left armed: %s", e)
         return 1
-    try:
-        return _send_co(mode, boot, smu)
-    finally:
-        _sleep(CO_SETTLE_S)  # still up after the settle window: disarm
-        clear_co_guard()
+    armed = data.get("boot_id") if isinstance(data, dict) else None
+    if not armed or armed != _boot_id():
+        log.info("CO boot guard is from an earlier boot: it stays tripped")
+        return 0
+    path.unlink(missing_ok=True)
+    log.info("Per-core Curve Optimizer settled: boot guard disarmed")
+    return 0
 
 
 def _send_co(mode: str, boot: BootProfileStatus, smu) -> int:
@@ -519,13 +543,16 @@ def _send_co(mode: str, boot: BootProfileStatus, smu) -> int:
 
 def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None, smu_factory=_boot_smu) -> int:
     """``apply`` (boot) or ``resume``: hold the boot profile's CPU clock limits
-    and its per-core Curve Optimizer (apply_co).
+    and its per-core Curve Optimizer (apply_co). ``settle``: end the boot
+    CO's settle window (settle).
 
     At boot the per-core set is the copy kept in the conf at "Use at boot";
     after sleep it is the set that was in force before sleep (the record).
     A conf whose per-core line cannot be read leaves per-core limits alone."""
+    if argv == ["settle"]:
+        return settle()
     if len(argv) != 1 or argv[0] not in ("apply", "resume"):
-        print("usage: python -m corecycler.power.boot_profile apply|resume", file=sys.stderr)
+        print("usage: python -m corecycler.power.boot_profile apply|resume|settle", file=sys.stderr)
         return 2
     boot = boot or BootProfile().status()
     if boot.name is None:

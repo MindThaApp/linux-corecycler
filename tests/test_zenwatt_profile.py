@@ -96,7 +96,13 @@ def test_boot_apply_writes_expected_config(tmp_path):
     assert "User=alice\nSupplementaryGroups=zenwatt" in unit and "Before=corecycler-tuner.service" in unit
     resume = (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock-resume.service").read_text()
     assert "boot_profile resume" in resume and "WantedBy=suspend.target" in resume
-    assert ["systemctl", "enable", "corecycler-cpu-clock.service", "corecycler-cpu-clock-resume.service"] in run.calls
+    enable = [
+        "enable",
+        "corecycler-cpu-clock.service",
+        "corecycler-cpu-clock-resume.service",
+        "corecycler-co-settle.timer",
+    ]
+    assert ["systemctl", *enable] in run.calls
     assert bp.status() == BootProfileStatus("daily", str(toml), 3550, 2600)
 
 

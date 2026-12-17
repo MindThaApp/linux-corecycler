@@ -39,12 +39,10 @@ igpu = -5
 
 @pytest.fixture(autouse=True)
 def guard(tmp_path, monkeypatch):
-    """The boot-loop guard's files under tmp_path, and no real settle wait."""
-    waits: list[float] = []
+    """The boot-loop guard's files under tmp_path."""
     monkeypatch.setattr(boot_profile, "GUARD", tmp_path / "guard" / "boot-co-guard.json")
     monkeypatch.setattr(boot_profile, "ZENSMU_GUARD", tmp_path / "zensmu" / "applying.lock")
-    monkeypatch.setattr(boot_profile, "_sleep", waits.append)
-    return SimpleNamespace(path=tmp_path / "guard" / "boot-co-guard.json", waits=waits)
+    return SimpleNamespace(path=tmp_path / "guard" / "boot-co-guard.json")
 
 
 class FakeSmu:
@@ -122,7 +120,8 @@ def test_use_at_boot_keeps_per_core_co_out_of_zensmu_and_in_one_batch(tmp_path, 
     assert "CORE_CO=0:-20,1:-15\n" in (root / h.BOOT_CONF).read_text()
     assert bp.status().core_co == {0: -20, 1: -15}
     assert (root / h.UNIT_DIR / h.CPU_CLOCK_UNIT).exists() and (root / h.UNIT_DIR / h.CPU_CLOCK_RESUME_UNIT).exists()
-    assert ["enable", h.CPU_CLOCK_UNIT, h.CPU_CLOCK_RESUME_UNIT] in run.systemctl
+    assert ["enable", h.CPU_CLOCK_UNIT, h.CPU_CLOCK_RESUME_UNIT, h.CO_SETTLE_TIMER] in run.systemctl
+    assert (root / h.UNIT_DIR / h.CO_SETTLE_TIMER).exists() and (root / h.UNIT_DIR / h.CO_SETTLE_UNIT).exists()
     assert "zensmu-apply.service" in (root / h.UNIT_DIR / h.CPU_CLOCK_UNIT).read_text()
 
 
@@ -150,7 +149,8 @@ def test_stop_at_boot_removes_the_co_record_in_one_batch(tmp_path, as_user):  # 
     assert stop.ok, stop.message()
     assert run.privileged() == [["pkexec", ADMIN, "batch"]]
     assert not (root / h.BOOT_CONF).exists()
-    assert not (root / h.UNIT_DIR / h.CPU_CLOCK_UNIT).exists()
+    for unit in (h.CPU_CLOCK_UNIT, h.CO_SETTLE_UNIT, h.CO_SETTLE_TIMER):
+        assert not (root / h.UNIT_DIR / unit).exists()
     assert bp.status() == BootProfileStatus()
 
 
@@ -432,12 +432,44 @@ def test_a_failed_batch_leaves_zensmu_as_it_was(tmp_path, as_user):  # noqa: F81
 BOOT = BootProfileStatus("Daily", "/x.toml", None, None, None, False, {0: -20, 1: -15})
 
 
-def test_the_guard_is_armed_while_the_co_settles(guard):
+def test_the_co_unit_arms_the_guard_and_ends_without_waiting(guard, monkeypatch):
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda *_: pytest.fail("the CO unit must not wait"))
     smu = MagicMock(trust_writes=True)
     smu.shadow_offsets.return_value = {}
     smu.set_co_offsets.side_effect = lambda v: [] if guard.path.exists() else pytest.fail("guard not armed")
     assert boot_profile.apply_co("apply", BOOT, lambda: smu) == 0
-    assert guard.waits == [boot_profile.CO_SETTLE_S] and not guard.path.exists()
+    assert guard.path.exists()  # still armed: the settle timer ends the window
+    assert boot_profile.run(["settle"]) == 0 and not guard.path.exists()
+
+
+def test_settle_removes_only_a_sentinel_this_boot_armed(guard):
+    guard.path.parent.mkdir(parents=True)
+    guard.path.write_text(json.dumps({"boot_id": "an-earlier-boot"}))
+    assert boot_profile.settle() == 0 and guard.path.exists()
+    guard.path.write_text("garbled")
+    assert boot_profile.settle() == 1 and guard.path.exists()
+    guard.path.unlink()
+    assert boot_profile.settle() == 0  # nothing armed: nothing to do
+
+
+def test_resume_does_not_arm_the_guard(guard):
+    smu = MagicMock(trust_writes=True)
+    smu.reapply_shadow.return_value = True
+    assert boot_profile.apply_co("resume", BOOT, lambda: smu) == 0
+    assert not guard.path.exists()
+
+
+def test_the_settle_timer_starts_after_the_co_unit_and_runs_the_fixed_command():
+    units = h.cpu_clock_units("alice", "/usr/bin/python3", "/opt/app/src")
+    timer, svc = units[h.CO_SETTLE_TIMER], units[h.CO_SETTLE_UNIT]
+    assert f"After={h.CPU_CLOCK_UNIT}" in timer and f"OnActiveSec={h.CO_SETTLE_S}" in timer
+    assert "DefaultDependencies=no" in timer and f"Unit={h.CO_SETTLE_UNIT}" in timer
+    assert "User=alice" in svc and svc.rstrip().endswith("-m corecycler.power.boot_profile settle")
+    for name in (h.CPU_CLOCK_UNIT, h.CPU_CLOCK_RESUME_UNIT):
+        execs = [line for line in units[name].splitlines() if line.startswith("Exec")]
+        assert len(execs) == 1 and "sleep" not in execs[0] and "Type=oneshot" in units[name]
 
 
 def test_a_guard_left_by_an_earlier_boot_skips_the_co_and_shows_a_note(guard):
