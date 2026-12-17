@@ -38,11 +38,16 @@ DEFAULT_STYLE = {
     "image_opacity": 35,
     "title": True,
     "snap": True,
+    "compact": False,          # each value right after its own name instead of in one shared column
+    "bar_len": "M",            # S / M / L, see BAR_LEN
     "locked": False,
     "free_placement": True,    # X11 only: bypass the window manager so the widget can cover edges, top bar and dock
     "items": {},               # reading id / TITLE -> item options, see ITEM_DEFAULT
 }
-ITEM_DEFAULT = {"icon": "auto", "size": "M", "name": True, "bar": True}       # + "x", "y" in the free layout
+BAR_LEN = {"S": 24, "M": 46, "L": 70}                           # bar width in px at size factor 1
+LABEL_MAX = 24
+# + "x", "y" in the free layout
+ITEM_DEFAULT = {"icon": "auto", "size": "M", "name": True, "bar": True, "label": ""}
 
 _ICON_NAMES = {k for k, _ in ICON_CHOICES}
 # readings whose kind says more than their device does
@@ -66,6 +71,8 @@ def normalize_style(raw, legacy_opacity: float = 0.92) -> dict:
             s[key] = v if isinstance(v, str) else default
     if s["layout"] not in ("auto", "free"):
         s["layout"] = "auto"
+    if s["bar_len"] not in BAR_LEN:
+        s["bar_len"] = DEFAULT_STYLE["bar_len"]
     s["width"] = max(MIN_SIZE[0], min(MAX_SIZE[0], s["width"]))
     s["height"] = max(MIN_SIZE[1], min(MAX_SIZE[1], s["height"]))
     s["background"] = max(0, min(100, s["background"]))
@@ -86,6 +93,8 @@ def _item(raw: dict) -> dict:
     for key in ("name", "bar"):
         if isinstance(raw.get(key), bool):
             it[key] = raw[key]
+    if isinstance(raw.get("label"), str):
+        it["label"] = raw["label"].strip()[:LABEL_MAX].strip()
     for key, top in (("x", MAX_SIZE[0]), ("y", MAX_SIZE[1])):
         v = raw.get(key)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -154,6 +163,24 @@ class Art:
         name.setPointSizeF(pt)
         return name, theme.mono_font(pt, bold=True)
 
+    def _label(self, e: Entry) -> str:
+        return self.opts(e.id).get("label") or e.name
+
+    def _own_name_w(self, e: Entry) -> float:
+        nf, _ = self._fonts(self.opts(e.id)["size"])
+        # a little spare: text drawn at a higher pixel ratio can come out wider than measured
+        return QFontMetricsF(nf).horizontalAdvance(self._label(e)) * 1.04 + 2
+
+    def _gaps(self, s: float) -> tuple[float, float]:
+        """Space after the icon and after the name."""
+        return (4 * s, 6 * s) if self.style["compact"] else (6 * s, 12 * s)
+
+    def _name_col(self, e: Entry, shared: float) -> float:
+        return self._own_name_w(e) if self.style["compact"] and self.opts(e.id)["name"] else shared
+
+    def _bar_w(self, s: float) -> float:
+        return BAR_LEN[self.style["bar_len"]] * s
+
     def _columns(self) -> tuple[float, float]:
         """Shared name and value widths, so the values line up."""
         name_w = val_w = 0.0
@@ -162,28 +189,36 @@ class Art:
             nf, vf = self._fonts(o["size"])
             if o["name"]:
                 # a little spare: text drawn at a higher pixel ratio can come out wider than measured
-                name_w = max(name_w, QFontMetricsF(nf).horizontalAdvance(e.name) * 1.04 + 2)
-            vm = QFontMetricsF(vf)
-            # digits as 8s: the box does not jump when 9 % becomes 10 %
-            key = (e.id, o["size"])
-            w = max(vm.horizontalAdvance("".join("8" if c.isdigit() else c for c in e.value)),
-                    vm.horizontalAdvance("88 %"), self._widest.get(key, 0.0))
-            self._widest[key] = w
-            val_w = max(val_w, w)
+                name_w = max(name_w, self._own_name_w(e))
+            val_w = max(val_w, self._own_val_w(e))
         return name_w, val_w
+
+    def _own_val_w(self, e: Entry) -> float:
+        o = self.opts(e.id)
+        vm = QFontMetricsF(self._fonts(o["size"])[1])
+        # digits as 8s: the box does not jump when 9 % becomes 10 %
+        key = (e.id, o["size"])
+        w = max(vm.horizontalAdvance("".join("8" if c.isdigit() else c for c in e.value)),
+                vm.horizontalAdvance("88 %"), self._widest.get(key, 0.0))
+        self._widest[key] = w
+        return w
+
+    def _val_col(self, e: Entry, shared: float) -> float:
+        return self._own_val_w(e) if self.style["compact"] else shared
 
     def _item_size(self, e: Entry, name_w: float, val_w: float) -> QSizeF:
         o = self.opts(e.id)
         nf, vf = self._fonts(o["size"])
         s = SIZES[o["size"]] / 10.0
         h = max(QFontMetricsF(vf).height(), QFontMetricsF(nf).height())
-        w = val_w
+        w = self._val_col(e, val_w)
+        ig, ng = self._gaps(s)
         if o["icon"] != "none":
-            w += h + 6 * s
+            w += h + ig
         if o["name"]:
-            w += name_w + 12 * s
+            w += self._name_col(e, name_w) + ng
         if o["bar"] and e.pct is not None:
-            w += 10 * s + 46 * s
+            w += 10 * s + self._bar_w(s)
         return QSizeF(w, h)
 
     def _title_font(self) -> QFont:
@@ -281,23 +316,26 @@ class Art:
         s = SIZES[o["size"]] / 10.0
         x, h = r.left(), r.height()
         mid = Qt.AlignmentFlag.AlignVCenter
+        ig, ng = self._gaps(s)
         if o["icon"] != "none":
             name = e.icon if o["icon"] == "auto" else o["icon"]
             color = theme.KIND_COLORS.get(e.kind if e.kind != Kind.FAN_PCT else Kind.FAN, theme.ACCENT)
             side = round(h * 0.95)
             p.drawPixmap(QPointF(x, r.top() + (h - side) / 2), self._icon(name, color, side))
-            x += h + 6 * s
+            x += h + ig
         if o["name"]:
+            nw = self._name_col(e, name_w)
             p.setFont(nf)
-            _text(p, QRectF(x, r.top(), name_w, h), Qt.AlignmentFlag.AlignLeft | mid, e.name,
+            _text(p, QRectF(x, r.top(), nw, h), Qt.AlignmentFlag.AlignLeft | mid, self._label(e),
                   theme.TEXT if halo else theme.MUTED, halo)
-            x += name_w + 12 * s
+            x += nw + ng
         p.setFont(vf)
-        _text(p, QRectF(x, r.top(), val_w, h), Qt.AlignmentFlag.AlignRight | mid, e.value,
-              e.color or theme.TEXT, halo)
-        x += val_w
+        vw = self._val_col(e, val_w)
+        align = Qt.AlignmentFlag.AlignLeft if self.style["compact"] else Qt.AlignmentFlag.AlignRight
+        _text(p, QRectF(x, r.top(), vw, h), align | mid, e.value, e.color or theme.TEXT, halo)
+        x += vw
         if o["bar"] and e.pct is not None:
-            bar = QRectF(x + 10 * s, r.top() + (h - 5 * s) / 2, 46 * s, 5 * s)
+            bar = QRectF(x + 10 * s, r.top() + (h - 5 * s) / 2, self._bar_w(s), 5 * s)
             fill = theme.KIND_COLORS[Kind.LOAD] if e.color in ("", theme.TEXT) else e.color
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(theme.BORDER))
