@@ -25,6 +25,10 @@ MIN_WATTS = 15
 MAX_WATTS = 200
 TELEMETRY_TIMEOUT_S = 5
 SET_TIMEOUT_S = 30
+# a password prompt counts against the wait: give the person time to type it, so the app never
+# reports a failure (and rolls back) while a slow-typed write still lands
+PROMPT_GRACE_S = 300
+HELPER_WRITE_CAP_S = 120  # the helper's own limit per zensmu write
 READ_TIMEOUT_S = 10
 APU_MODES = ("max-performance", "power-saving")
 CAP_NAMES = (
@@ -165,6 +169,7 @@ class ZenSmu:
             routed = helper_write_argv(argv[1:])
             if routed is not None:
                 argv, stdin = routed
+                timeout += PROMPT_GRACE_S
         if self.dry_run:
             log.info("dry run: %s", " ".join(argv))
             return True, "dry run: nothing changed"
@@ -213,7 +218,7 @@ class ZenSmu:
                 input=stdin,
                 capture_output=True,
                 text=True,
-                timeout=SET_TIMEOUT_S * len(writes),
+                timeout=PROMPT_GRACE_S + HELPER_WRITE_CAP_S * len(writes),
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:

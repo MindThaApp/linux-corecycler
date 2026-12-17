@@ -395,9 +395,7 @@ class MainWindow(QMainWindow):
         self._access_banner_text = QLabel("")
         row.addWidget(self._access_banner_text, stretch=1)
         self._access_banner_btn = QPushButton("Update hardware access")
-        self._access_banner_btn.setToolTip(
-            "Installs the matching hardware access helper. Asks for your password once."
-        )
+        self._access_banner_btn.setToolTip("Installs the matching hardware access helper. Asks for your password once.")
         self._access_banner_btn.clicked.connect(self._open_access_dialog)
         row.addWidget(self._access_banner_btn)
         close = QPushButton("\u00d7")
