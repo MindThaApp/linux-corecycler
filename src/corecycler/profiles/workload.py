@@ -555,6 +555,36 @@ def _write_step(
     return ok, text
 
 
+def _write_extreme_batch(
+    zensmu: ZenSmu, steps: tuple[Step, ...], allow_extreme: bool, escalated: set[int]
+) -> tuple[list[int], int | None, str] | None:
+    """Send every zensmu write of this apply that needs ``--allow-extreme`` in
+    ONE privileged run (one administrator password), at the first of them.
+    None when fewer than two need it (each then goes as before). Else
+    (indices sent and done, index that failed or None, its message)."""
+    if getattr(type(zensmu), "run_extreme_batch", None) is None:  # a stand-in without batches
+        return None
+    idx = [
+        i
+        for i, s in enumerate(steps)
+        if s.argv is not None
+        and s.fmax is None
+        and s.core_mhz is None
+        and s.cores is None
+        and s.os_mode is None
+        and (_extreme(s.argv, allow_extreme) or i in escalated)
+    ]
+    if len(idx) < 2:
+        return None
+    results = zensmu.run_extreme_batch([list(steps[i].argv) for i in idx])
+    done = [i for i, (ok, _) in zip(idx, results, strict=False) if ok]
+    if len(done) == len(idx):
+        return done, None, ""
+    failed = idx[len(done)]
+    msg = results[len(done)][1] if len(results) > len(done) else "not run"
+    return done, failed, msg
+
+
 def apply(
     profile: WorkloadProfile,
     zensmu: ZenSmu,
@@ -607,7 +637,11 @@ def apply(
             return report
     before_cores = core_limits.current(capper) if any(s.core_mhz is not None for s in plan.steps) else {}
     smu_written = igpu_written = limits_written = False
+    sent: set[int] = set()  # the extreme writes already sent as one batch
     for i, s in enumerate(plan.steps):
+        if i in sent:
+            report.done.append(s.label)
+            continue
         if s.os_mode is not None:  # last step; no firmware rollback for a failed OS mode
             ok, text = os_power_mode.set_mode(s.os_mode)
             if not ok:
@@ -637,7 +671,17 @@ def apply(
             ok, text = r.ok, r.message
         elif s.argv is not None:
             smu_written = True
-            ok, text = _write_step(zensmu, s, i, allow_extreme, escalated, False)
+            needs = _extreme(s.argv, allow_extreme) or i in escalated
+            batch = _write_extreme_batch(zensmu, plan.steps, allow_extreme, escalated) if needs and not sent else None
+            if batch is None:
+                ok, text = _write_step(zensmu, s, i, allow_extreme, escalated, False)
+            else:
+                done, failed, text = batch
+                sent = set(done) | {-1}  # -1: the batch ran, even when it wrote nothing
+                ok = failed is None
+                if not ok:
+                    report.done += [plan.steps[j].label for j in done]
+                    s = plan.steps[failed]
         elif s.igpu and s.igpu[0] == "set_max":
             igpu_written = True
             ok, text = igpu.set_max(s.igpu[1])
@@ -726,4 +770,9 @@ def cli_apply(name: str, allow_unproven: bool = False) -> int:
     cur, card = current_state(zen, ig)
     rep = apply(prof, zen, ig, list_results(), allow_unproven=allow_unproven, current=cur, card_max_mhz=card)
     print(rep.message)
+    if rep.ok:
+        from corecycler.power import igpu_boot
+
+        if note := igpu_boot.follow(prof.igpu_set, prof.igpu_max_mhz):
+            print(note)
     return 0 if rep.ok else 1

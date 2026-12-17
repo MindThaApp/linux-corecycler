@@ -50,7 +50,8 @@ INTRO = (
     "hardware one without a password: it only sends Curve Optimizer and power-limit commands from a "
     "fixed list, with range checks, and zensmu writes within its safe limits\n\n"
     "After that ZenWatt runs as a normal app, with no password at startup. Settings beyond the safe "
-    "limits and boot services ask for the administrator password every time."
+    "limits ask for the administrator password every time (once per apply); boot services ask once "
+    "and keep it for a few minutes."
 )
 UPDATE_INTRO = (
     "This ZenWatt carries a different version of the hardware access helper than the one installed. "
@@ -85,10 +86,11 @@ def details_text(state: access.AccessState) -> str:
         f"{files}\n{gpu}\n\n"
         "Installed (root-owned copies; the app's own folder is never run as root):\n"
         f"  {helper.HW_PATH}: SMU commands from a fixed list with range checks, the SMU core-fuse\n"
-        "    read, zensmu writes within its safe limits, OS power mode. Group zenwatt, no password.\n"
+        "    read, zensmu writes within its safe limits, OS power mode, the iGPU re-check target\n"
+        "    (a clock in range or automatic). Group zenwatt, no password.\n"
         f"  {helper.EXTREME_PATH}: zensmu writes beyond the safe limits. Administrator password.\n"
         f"  {helper.ADMIN_PATH}: boot services, the zensmu boot profile, setup and undo.\n"
-        "    Administrator password every time.\n"
+        "    Administrator password, kept for a few minutes.\n"
         f"  /{helper.UDEV_RULE} and /{helper.PERMS_UNIT} (re-apply the file permissions)\n"
         f"  /{helper.POLKIT_POLICY} and /{helper.POLKIT_RULES}\n\n"
         "Not covered: the raw SMU mailbox stays root-only (only the helper's list reaches it).\n"

@@ -103,6 +103,9 @@ unsupported ones stay greyed out with a note.
   use it at boot. "Use at boot" writes `/etc/zensmu/active.toml` and ZenWatt's systemd units so
   the profile, its CPU clock limit and its iGPU startup cap apply at boot and after sleep; the
   iGPU re-check timer puts the cap back every N minutes when something reset it (0 turns it off).
+  The enforced cap follows the profile applied last (Apply, Save & apply, auto-switch) until the
+  next reboot: a profile's iGPU cap becomes the target, "Automatic" resets it to automatic and
+  "Not set" leaves it. Try now pauses the re-check until the next Apply.
 - **Curve Optimizer**: where zensmu cannot read the offsets back, the tab says so instead of
   showing values. Offsets come from tuning results chosen in a profile.
 - **Curve Shaper**: Zen 5 only, per tier and temperature band, plus reset.

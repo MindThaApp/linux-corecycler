@@ -11,11 +11,15 @@ only its role's commands (the name it is started as decides nothing):
                      smn-read ADDR
                      zensmu ARGS... | zensmu-profile-apply [FLAGS] (TOML on stdin)
                      zensmu-capture | power-mode MODE
+                     igpu-target MHZ|auto|pause|resume
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
-  zenwatt-admin    system changes (admin password every time)
+                     zensmu-batch (one JSON argv per line on stdin: one password)
+  zenwatt-admin    system changes (admin password, kept for a few minutes)
                      install | uninstall | perms
                      system-install KIND FIELDS... | system-remove REL
                      systemctl VERB ARGS | zensmu-persist ACTION
+                     batch (the commands above and igpu-target-clear,
+                       one JSON list per line on stdin: one password)
 
 It runs on the system Python in isolated mode (-I -S) with the standard library
 only, so nothing the desktop user can write is loaded into the root process.
@@ -29,6 +33,7 @@ import contextlib
 import fcntl
 import grp
 import hashlib
+import json
 import os
 import pwd
 import re
@@ -39,7 +44,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-HELPER_VERSION = 3
+HELPER_VERSION = 4
 MARKER = "Managed by zenwatt-helper"
 GROUP = "zenwatt"
 
@@ -127,15 +132,15 @@ WantedBy=multi-user.target
 """
 
 
-def _action(action_id: str, path: str, description: str, message: str) -> str:
+def _action(action_id: str, path: str, description: str, message: str, auth: str = "auth_admin") -> str:
     return f"""\
   <action id="{action_id}">
     <description>{description}</description>
     <message>{message}</message>
     <defaults>
-      <allow_any>auth_admin</allow_any>
-      <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin</allow_active>
+      <allow_any>{auth}</allow_any>
+      <allow_inactive>{auth}</allow_inactive>
+      <allow_active>{auth}</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">{path}</annotate>
   </action>
@@ -168,6 +173,7 @@ POLKIT_POLICY_TEXT = (
         ADMIN_PATH,
         "Change ZenWatt system services and hardware access",
         "ZenWatt needs the administrator password to change system services",
+        "auth_admin_keep",  # one password covers the next few minutes (boot services only)
     )
     + "</policyconfig>\n"
 )
@@ -244,7 +250,7 @@ PERSIST_ACTIONS = ("save", "enable", "disable", "enforce-enable", "enforce-disab
 POWER_MODES = ("power-saver", "balanced", "performance")
 TOOL_DIRS = ("/usr/bin", "/usr/local/bin")
 
-# Boot services (admin password every time).
+# Boot services (admin password, kept for a few minutes).
 APP_MARKER = "# Managed by CoreCycler"
 SYSTEM_FILE = re.compile(
     r"(etc/systemd/system/corecycler-[a-z0-9-]{1,60}\.(service|timer)"
@@ -261,6 +267,12 @@ SYSTEM_FILE = re.compile(
 UNIT_DIR = "etc/systemd/system"
 IGPU_SCRIPT = "usr/local/lib/corecycler/igpu-clock-apply.sh"
 IGPU_CONF = "etc/corecycler/igpu-clock.conf"
+# The iGPU cap of the profile applied last (a validated MHz or "auto"), and the
+# re-check pause while values are tried. Both live in /run, so every boot
+# starts from the boot profile's cap in IGPU_CONF.
+RUN_DIR = "run/corecycler"
+IGPU_TARGET = RUN_DIR + "/igpu-target"
+IGPU_PAUSE = RUN_DIR + "/igpu-check-paused"
 BOOT_CONF = "etc/corecycler/boot-profile.conf"
 TUNER_UNIT = "corecycler-tuner.service"
 CPU_CLOCK_UNIT = "corecycler-cpu-clock.service"
@@ -282,15 +294,20 @@ PIN_KEY = re.compile(r"CORECYCLER_[A-Z0-9_]{1,40}_BIN")
 _FIELD_INT = re.compile(r"[0-9]{1,6}")
 
 IGPU_APPLY_SCRIPT = (
-    """#!/bin/sh
+    (
+        """#!/bin/sh
 """
-    + APP_MARKER
-    + r"""
+        + APP_MARKER
+        + r"""
 # Usage: igpu-clock-apply.sh [--check]
-# Reads MAX_MHZ from the config and caps the amdgpu iGPU clock. With --check it
-# only writes when the live setting has drifted from the config.
+# Caps the amdgpu iGPU clock at the target: the iGPU cap of the profile applied
+# last (TARGET in the run file, a whole number of MHz or "auto"), else MAX_MHZ
+# from the config. With --check it only writes when the live setting has
+# drifted, and does nothing while the re-check is paused.
 SYS="${CORECYCLER_SYSFS_ROOT:-}/sys/class/drm"
 CONF="${CORECYCLER_ETC_ROOT:-}/etc/corecycler/igpu-clock.conf"
+RUNT="${CORECYCLER_RUN_ROOT:-}/run/corecycler/igpu-target"
+PAUSE="${CORECYCLER_RUN_ROOT:-}/run/corecycler/igpu-check-paused"
 WAIT="${CORECYCLER_WAIT:-30}"
 log() { echo "corecycler-igpu-clock: $*" >&2; }
 wr() {
@@ -307,9 +324,27 @@ fail() {
     exit 1
 }
 DEV=
+if [ "$1" = "--check" ] && [ -f "$PAUSE" ] && [ ! -L "$PAUSE" ] && [ -O "$PAUSE" ]; then
+    exit 0
+fi
 [ -r "$CONF" ] || { log "missing $CONF"; exit 1; }
 MAX=$(sed -n 's/^MAX_MHZ=\([0-9][0-9]*\)$/\1/p' "$CONF" | head -n 1)
 [ -n "$MAX" ] || { log "MAX_MHZ in $CONF is not a whole number"; exit 1; }
+if [ -f "$RUNT" ] && [ ! -L "$RUNT" ] && [ -O "$RUNT" ]; then
+    T=$(sed -n 's/^TARGET=\([0-9a-z]\{1,5\}\)$/\1/p' "$RUNT" | head -n 1)
+    case "$T" in
+    auto) MAX=auto ;;
+    "" | 0* | *[!0-9]*) T= ;;
+    *) { [ "$T" -ge IGPU_LO ] && [ "$T" -le IGPU_HI ]; } || T= ;;
+    esac
+    if [ "$MAX" != auto ]; then
+        if [ -n "$T" ]; then
+            MAX=$T
+        else
+            log "ignored the target in $RUNT: not a whole number in IGPU_LO-IGPU_HI MHz or auto"
+        fi
+    fi
+fi
 find_dev() {
     for d in "$SYS"/card[0-9]*/device; do
         [ -f "$d/pp_od_clk_voltage" ] || continue
@@ -326,6 +361,17 @@ while ! D=$(find_dev); do
     i=$((i + 1))
 done
 OD=$(cat "$D/pp_od_clk_voltage")
+if [ "$MAX" = auto ]; then
+    if [ "$1" = "--check" ]; then
+        [ "$(cat "$D/power_dpm_force_performance_level")" = auto ] && exit 0
+        log "re-applied after drift (was not automatic)"
+    fi
+    wr "$D/pp_od_clk_voltage" r || { log "could not reset the overdrive table"; exit 1; }
+    wr "$D/pp_od_clk_voltage" c || { log "could not commit"; exit 1; }
+    wr "$D/power_dpm_force_performance_level" auto || { log "could not set automatic mode"; exit 1; }
+    log "iGPU max clock set to automatic"
+    exit 0
+fi
 if [ "$1" = "--check" ]; then
     LEVEL=$(cat "$D/power_dpm_force_performance_level")
     CUR=$(echo "$OD" | sed -n '/OD_SCLK/,/OD_RANGE/s/^1:[ \t]*\([0-9]*\)[Mm][Hh][Zz].*/\1/p')
@@ -345,6 +391,9 @@ wr "$D/pp_od_clk_voltage" "s 1 $MAX" || fail "could not set $MAX MHz"
 wr "$D/pp_od_clk_voltage" c || fail "could not commit"
 log "iGPU max clock set to $MAX MHz"
 """
+    )
+    .replace("IGPU_LO", str(IGPU_MHZ_MIN))
+    .replace("IGPU_HI", str(IGPU_MHZ_MAX))
 )
 
 
@@ -518,6 +567,20 @@ def igpu_timer_text(minutes: int) -> str:
 
 def igpu_conf_text(mhz: int, check_minutes: int) -> str:
     return f"{APP_MARKER}\nMAX_MHZ={mhz}\nCHECK_MINUTES={check_minutes}\n"
+
+
+IGPU_TARGET_VALUES = ("auto", "pause", "resume")
+
+
+def igpu_target_value(text: str) -> str:
+    """A whole number of MHz in range, auto, pause or resume; nothing else."""
+    if text in IGPU_TARGET_VALUES:
+        return text
+    return str(int_field(text, IGPU_MHZ_MIN, IGPU_MHZ_MAX))
+
+
+def igpu_target_text(value: str) -> str:
+    return f"{APP_MARKER}\nTARGET={value}\n"
 
 
 def render(kind: str, fields: list[str]) -> list[tuple[str, str, int]]:
@@ -1002,9 +1065,10 @@ def _app_file_ours(path: Path) -> bool:
         return False
 
 
-def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -> list[str]:
-    """Install one boot-service kind, built here from validated fields. Units
-    that run the app's own (user-writable) code always run as the caller."""
+def _install_files(kind: str, fields: list[str], root: Path, caller_name: str) -> list[tuple[str, str, int]]:
+    """The files of one install, after every check that could refuse it:
+    valid fields, a user unit runs as the caller, no foreign file or link in
+    the way. Writes nothing."""
     files = render(kind, fields)
     owner = fields[0] if kind in USER_UNIT_KINDS else None
     if owner is not None and owner != caller_name:
@@ -1013,9 +1077,109 @@ def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -
         dest = root / rel
         if dest.is_symlink() or (dest.exists() and not _app_file_ours(dest)):
             raise HelperError(f"/{rel} exists and was not written by ZenWatt; left alone")
+    return files
+
+
+def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -> list[str]:
+    """Install one boot-service kind, built here from validated fields. Units
+    that run the app's own (user-writable) code always run as the caller."""
+    files = _install_files(kind, fields, root, caller_name)
     for rel, text, mode in files:
         _atomic_write(root / rel, text.encode(), mode)
     return ["/" + rel for rel, _, _ in files]
+
+
+def set_igpu_target(text: str, root: Path) -> str:
+    """Point the iGPU clock re-check at the applied profile's cap (MHZ or auto),
+    or pause it while values are tried (resume ends the pause). Only the two
+    fixed files under /run/corecycler are written, and only ours."""
+    value = igpu_target_value(text)
+    run_dir = root / RUN_DIR
+    if run_dir.is_symlink() or (run_dir.exists() and not run_dir.is_dir()):
+        raise HelperError(f"/{RUN_DIR} is not a plain folder; left alone")
+    target, pause = root / IGPU_TARGET, root / IGPU_PAUSE
+    for p in (target, pause):
+        if p.is_symlink() or (p.exists() and not _app_file_ours(p)):
+            raise HelperError(f"{p} exists and was not written by ZenWatt; left alone")
+    if value == "pause":
+        _atomic_write(pause, f"{APP_MARKER}\n".encode(), 0o644)
+        return "iGPU re-check paused"
+    if _app_file_ours(pause):
+        pause.unlink()
+    if value == "resume":
+        return "iGPU re-check resumed"
+    _atomic_write(target, igpu_target_text(value).encode(), 0o644)
+    return f"iGPU re-check target {value}"
+
+
+def clear_igpu_target(root: Path) -> None:
+    """Remove the re-check target and pause (ours only), with the startup cap."""
+    for rel in (IGPU_TARGET, IGPU_PAUSE):
+        p = root / rel
+        if not p.is_symlink() and _app_file_ours(p):
+            p.unlink()
+
+
+BATCH_MAX = 64
+BATCH_TOLERATED = ("disable", "stop")  # an absent unit is not a failure here
+
+
+def _batch_ops(data: bytes, limit: int = BATCH_MAX) -> list[list[str]]:
+    """One JSON list of strings per line, 1 to ``limit`` lines."""
+    ops = []
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except ValueError as e:
+        raise HelperError("a batch must be UTF-8 text") from e
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            op = json.loads(line)
+        except (RecursionError, ValueError):
+            raise HelperError(f"batch line {n} is not a JSON list") from None
+        if not isinstance(op, list) or not op or not all(isinstance(t, str) for t in op):
+            raise HelperError(f"batch line {n} must be a list of strings")
+        ops.append(op)
+    if not ops or len(ops) > limit:
+        raise HelperError(f"a batch holds 1-{limit} commands")
+    return ops
+
+
+def cmd_batch(data: bytes, root: Path, caller_name: str, run=subprocess.run) -> int:
+    """Several boot-service changes in one root run (one password). Every
+    command is checked before the first one runs; each then does exactly what
+    its own admin command does, ownership checks included. A failed systemctl
+    disable or stop is noted and the batch goes on; any other failure stops it."""
+    ops = _batch_ops(data)
+    for op in ops:  # check everything first: nothing runs on a bad batch
+        cmd, rest = op[0], op[1:]
+        if cmd == "system-install" and rest:
+            _install_files(rest[0], rest[1:], root, caller_name)
+        elif cmd == "system-remove" and len(rest) == 1:
+            if not SYSTEM_FILE.fullmatch(rest[0]):
+                raise HelperError(f"path not allowed: {rest[0]}")
+        elif cmd == "systemctl":
+            validate_systemctl_args(rest)
+        elif not (cmd == "igpu-target-clear" and not rest):
+            raise HelperError(f"command not allowed in a batch: {' '.join(op)[:200]}")
+    systemctl = find_tool("systemctl", root) if any(op[0] == "systemctl" for op in ops) else ""
+    for op in ops:
+        cmd, rest = op[0], op[1:]
+        if cmd == "system-install":
+            print("\n".join(system_install(rest[0], rest[1:], root, caller_name)))
+        elif cmd == "system-remove":
+            system_remove(rest[0], root)
+        elif cmd == "igpu-target-clear":
+            clear_igpu_target(root)
+        else:
+            r = run([systemctl, *rest], capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
+            if r.returncode != 0:
+                msg = f"systemctl {' '.join(rest)}: {(r.stderr or '').strip() or r.returncode}"
+                if rest[0] not in BATCH_TOLERATED:
+                    raise HelperError(msg)
+                sys.stderr.write(f"zenwatt-helper: {msg} (ignored)\n")
+    return 0
 
 
 def system_remove(rel: str, root: Path) -> bool:
@@ -1330,6 +1494,10 @@ def install(user: str, root: Path, run=subprocess.run) -> list[str]:
     _run(run, ["systemctl", "enable", UNIT_NAME], check=False)
     restore_legacy(root, _gid())
     done.append(f"set {apply_perms(root)} hardware files to group {GROUP}")
+    if _app_file_ours(root / IGPU_SCRIPT) and not (root / IGPU_SCRIPT).is_symlink():
+        # An iGPU startup cap is set: bring its script up to this helper's.
+        _atomic_write(root / IGPU_SCRIPT, IGPU_APPLY_SCRIPT.encode(), 0o755)
+        done.append(f"updated /{IGPU_SCRIPT}")
     return done
 
 
@@ -1391,6 +1559,27 @@ def _exec_smu(argv: list[str], root: Path) -> int:
         return _exec(argv)
 
 
+ZENSMU_BATCH_MAX = 16
+
+
+def cmd_zensmu_batch(data: bytes, root: Path, extreme: bool, run=subprocess.run) -> int:
+    """Several zensmu writes in one root run (one password for the extreme
+    program). Every argv is checked like ``zensmu`` before the first runs; then
+    they run in order under the SMU lock and stop at the first failure. Prints
+    one JSON line [exit code, message] per command that ran."""
+    cmds = [validate_zensmu_args(op, extreme=extreme) for op in _batch_ops(data, ZENSMU_BATCH_MAX)]
+    exe = find_tool("zensmu", root)
+    code = 0
+    with _smu_locked(root):
+        for argv in cmds:
+            r = run([exe, *argv], capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
+            print(json.dumps([r.returncode, ((r.stderr or r.stdout or "").strip())[:4000]]))
+            if r.returncode != 0:
+                code = 1
+                break
+    return code
+
+
 def cmd_zensmu_profile_apply(flags: list[str], data: bytes, root: Path, extreme: bool) -> int:
     allowed = BARE_FLAGS | ({EXTREME_FLAG} if extreme else set())
     if any(f not in allowed for f in flags):
@@ -1426,6 +1615,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
         return 0
     if cmd == "zensmu" and hw:
         return _exec_smu([find_tool("zensmu", root), *validate_zensmu_args(rest, extreme=role == "extreme")], root)
+    if cmd == "zensmu-batch" and role == "extreme" and not rest:
+        return cmd_zensmu_batch(read_stdin(), root, extreme=True)
     if cmd == "zensmu-profile-apply" and hw:
         return cmd_zensmu_profile_apply(rest, read_stdin(), root, role == "extreme")
     if role == "hw":
@@ -1439,6 +1630,9 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
             return cmd_zensmu_capture(root)
         if cmd == "power-mode" and len(rest) == 1 and rest[0] in POWER_MODES:
             return _exec([find_tool("powerprofilesctl", root), "set", rest[0]])
+        if cmd == "igpu-target" and len(rest) == 1:
+            print(set_igpu_target(rest[0], root))
+            return 0
     if role == "admin":
         if cmd == "install" and not rest:
             print("\n".join(install(caller().pw_name, root)))
@@ -1456,6 +1650,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
             return 0
         if cmd == "systemctl":
             return _exec([find_tool("systemctl", root), *validate_systemctl_args(rest)])
+        if cmd == "batch" and not rest:
+            return cmd_batch(read_stdin(), root, caller().pw_name)
     raise HelperError(f"command not allowed for {role}: {' '.join([cmd, *rest])[:200]}")
 
 

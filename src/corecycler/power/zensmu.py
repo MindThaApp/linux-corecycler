@@ -185,6 +185,55 @@ class ZenSmu:
             return False, msg or f"zensmu exited with code {proc.returncode}"
         return True, msg or ("Planned operations shown" if preview else "Done")
 
+    def run_extreme_batch(self, writes: list[list[str]]) -> list[tuple[bool, str]]:
+        """Several ``--allow-extreme`` writes in order, stopping at the first
+        failure: through the helper ONE ``zenwatt-extreme zensmu-batch`` run
+        (one administrator password), else one run_write each. Returns one
+        (ok, message) per write that ran."""
+        from corecycler import access
+        from corecycler.access.setup import helper_argv
+
+        exe = self.binary()
+        if exe is None:
+            return [(False, "zensmu is not installed")]
+        argvs = [[*args, "-y", "-q", "--allow-extreme"] for args in writes]
+        if self.dry_run or access.use_helper() is None:  # root or no setup: as before
+            out = []
+            for args in writes:
+                out.append(self.run_write(list(args), allow_extreme=True))
+                if not out[-1][0]:
+                    break
+            return out
+        if any((a[:1] or [""])[0] not in power_writes.NOT_POWER for a in writes):
+            power_writes.mark()  # before the writes: the firmware defaults can no longer be read this boot
+        stdin = "".join(json.dumps(a) + "\n" for a in argvs)
+        try:
+            proc = subprocess.run(
+                helper_argv("extreme", "zensmu-batch"),
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=SET_TIMEOUT_S * len(writes),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [(False, f"zensmu failed: {exc}")]
+        out: list[tuple[bool, str]] = []
+        for line in (proc.stdout or "").splitlines():
+            try:
+                code, msg = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if "clamped" in str(msg):
+                from corecycler.power import board_limits
+
+                board_limits.record(str(msg))
+            out.append((code == 0, str(msg) or "Done"))
+        if proc.returncode != 0 and (not out or out[-1][0]):
+            # Refused before or after the writes (password dismissed, bad batch).
+            out.append((False, (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"))
+        return out
+
     def set_limits(self, stapm_w: int, slow_w: int, fast_w: int, allow_extreme: bool = False) -> tuple[bool, str]:
         err = self.validate_limits(stapm_w, slow_w, fast_w)
         if err:

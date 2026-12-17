@@ -410,7 +410,7 @@ class ZenSmuTab(QWidget):
         self._igpu_check.setSuffix(" min")
         self._igpu_check.setSpecialValueText("iGPU re-check off")
         self._igpu_check.setToolTip(
-            "How often the iGPU startup cap is checked and put back if something reset it "
+            "How often the enforced iGPU cap (the applied profile's) is checked and put back if something reset it "
             "(corecycler-igpu-clock-check timer). 0 turns the check off. Saved by Use at boot."
         )
         self._igpu_check.setAccessibleName("iGPU re-check interval")
@@ -434,11 +434,16 @@ class ZenSmuTab(QWidget):
         self._igpu_enforced_lbl = QLabel("")
         self._igpu_enforced_lbl.setWordWrap(True)
         self._igpu_enforced_lbl.setToolTip(
-            "The iGPU startup cap comes from the profile used at boot. It is written to "
-            "/etc/corecycler/igpu-clock.conf and applied by systemd at boot, after sleep and by the "
-            "corecycler-igpu-clock-check timer, which puts it back whenever the live iGPU clock differs."
+            "At boot the enforced iGPU cap is the boot profile's (/etc/corecycler/igpu-clock.conf). Apply, "
+            "Save & apply and auto-switch make it the applied profile's cap until the next reboot "
+            "(Automatic resets it, Not set leaves it; Try now pauses the re-check until the next Apply). "
+            "systemd applies it after sleep, and the corecycler-igpu-clock-check timer puts it back whenever "
+            "the live iGPU clock differs."
         )
         outer.addWidget(self._igpu_enforced_lbl)
+        self._live_igpu: int | None = None
+        # The text beside every iGPU box and above follows the spin box as it changes.
+        self._igpu_check.valueChanged.connect(lambda _v: self._show_igpu_enforced(self._live_igpu))
 
         scroll = QScrollArea()
         self._scroll = scroll
@@ -629,33 +634,45 @@ class ZenSmuTab(QWidget):
             self._show_igpu_enforced(None)
             self._workload_panel.set_now(igpu=None)
             return
-        want = self._boot.mhz
-        drifted = st.level != "manual" or st.od_max != want
+        want = self._boot.target  # None: the re-check holds automatic
+        manual_off = st.level != "manual" or st.od_max != want
+        drifted = st.level != "auto" if self._boot.auto else manual_off
         if (
             heal
             and self._boot.enabled
             and self._boot.check_minutes
-            and want is not None
+            and not self._boot.paused
+            and (want is not None or self._boot.auto)
             and not self._drift_off
             and drifted
         ):
             was = st.od_max
-            done, msg = self._igpu_clock.set_max(want)
+            done, msg = self._igpu_clock.reset() if want is None else self._igpu_clock.set_max(want)
             log.warning("iGPU clock drifted (mode %s, %s MHz): %s", st.level, was, msg)
+            goal = "automatic" if want is None else f"{want} MHz"
             if done:
-                self._say(f"The iGPU clock drifted to {was} MHz; the boot profile's {want} MHz was put back")
+                self._say(f"The iGPU clock drifted to {was} MHz; the enforced {goal} was put back")
                 st = self._igpu_clock.read() or st
             else:
-                self._say(f"The iGPU clock drifted to {was} MHz; putting the boot cap back failed: {msg}")
+                self._say(f"The iGPU clock drifted to {was} MHz; putting {goal} back failed: {msg}")
         self._workload_panel.refresh_stock(igpu_max=st.range_max)
         self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
         self._workload_panel.set_now(igpu="automatic" if st.level != "manual" else f"{st.od_max} MHz")
 
+    def _shown_boot(self) -> BootStatus:
+        """The installed cap with the re-check interval shown in the spin box."""
+        b = self._boot
+        return b._replace(check_minutes=self._igpu_check.value()) if b.enabled else b
+
     def _show_igpu_enforced(self, live_mhz: int | None) -> None:
-        text, conflict = enforced_text(self._boot, live_mhz)
+        self._live_igpu = live_mhz
+        shown = self._shown_boot()
+        text, conflict = enforced_text(shown, live_mhz)
+        if shown.check_minutes != self._boot.check_minutes:
+            text += " (re-check interval not saved yet: Use at boot saves it)"
         self._igpu_enforced_lbl.setText(text)
         self._igpu_enforced_lbl.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;" if conflict else "")
-        limit_hint.set_igpu_boot(self._boot)
+        limit_hint.set_igpu_boot(shown)
 
     def _show_igpu_boot(self, boot: BootStatus | None) -> None:
         if boot is not None:
@@ -689,7 +706,7 @@ class ZenSmuTab(QWidget):
         ok, msg = self._igpu_boot.enable(boot.mhz, 0)
         self._say(msg)
         if ok:
-            self._boot = BootStatus(True, boot.mhz, 0)
+            self._boot = boot._replace(check_minutes=0)
             self._igpu_check.setValue(0)
         self._show_boot_summary()
         self._show_igpu_clock(self._igpu_clock.read())
@@ -1120,12 +1137,13 @@ class ZenSmuTab(QWidget):
         )
         if QMessageBox.question(self, "Stop at boot", text) != QMessageBox.StandardButton.Yes:
             return
-        res = zenwatt_profile.run_steps(
+        res = zenwatt_profile.run_steps_batched(
             [
                 ("ZenSMU boot service off", lambda: self._zen.run_write(list(PERSIST_ACTIONS["disable"]))),
                 ("iGPU startup cap off", self._igpu_boot.disable),
                 ("CPU clock limit at boot off", self._boot_profile.disable),
-            ]
+            ],
+            unbatched=("ZenSMU boot service off",),
         )
         self._say(res.message())
         self._boot = self._igpu_boot.status()

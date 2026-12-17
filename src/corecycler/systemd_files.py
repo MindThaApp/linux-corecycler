@@ -7,9 +7,11 @@ overwritten or removed. systemctl runs with a list argv and a timeout, and
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +23,45 @@ log = logging.getLogger(__name__)
 MARKER = "# Managed by CoreCycler"
 SYSTEMCTL_TIMEOUT = 30
 _MUTATING = {"daemon-reload", "enable", "disable", "start", "stop", "restart", "reset-failed"}
+_batch = threading.local()  # .ops: the admin helper commands queued by batched(); .run: their runner
+
+
+def _helper_can_batch() -> bool:
+    """The installed helper is this app's (an older one has no batch command)."""
+    from corecycler import access
+
+    try:
+        return access.use_helper() is not None and not access.detect().update_available
+    except Exception as e:  # unknown: send the commands one by one, as before
+        log.info("hardware access state unreadable: %s", e)
+        return False
+
+
+def batched[T](fn: Callable[[], T]) -> tuple[T, str | None]:
+    """Run ``fn`` with every admin-helper command it makes (boot-service
+    files and systemctl) queued, then send them in ONE helper run, so the
+    administrator password is asked once. Inside, those commands report
+    success at once; the real outcome is the second value (None: all done,
+    else the error). Without the helper (root, tests) or with an older helper
+    nothing is queued and ``fn`` runs as before. Nested calls join the outer
+    batch."""
+    if getattr(_batch, "ops", None) is not None or os.geteuid() == 0 or not _helper_can_batch():
+        return fn(), None
+    _batch.ops, _batch.run = [], None
+    try:
+        out = fn()
+        ops, run = _batch.ops, _batch.run
+    finally:
+        _batch.ops = None
+    if not ops:
+        return out, None
+    from corecycler.access.setup import PKEXEC_TIMEOUT_S, run_helper
+
+    stdin = "".join(json.dumps(op) + "\n" for op in ops)
+    code, so, err = run_helper(["batch"], run, timeout=PKEXEC_TIMEOUT_S, role="admin", stdin=stdin)
+    if code != 0:
+        return out, (err or so).strip() or f"exit {code}"
+    return out, None
 
 
 class SystemdManaged:
@@ -52,6 +93,10 @@ class SystemdManaged:
         return access.use_helper() is not None
 
     def _helper(self, *args: str) -> tuple[bool, str]:
+        if getattr(_batch, "ops", None) is not None:  # sent later in one run (batched)
+            _batch.ops.append(list(args))
+            _batch.run = _batch.run or self._run
+            return True, ""
         from corecycler.access.setup import PKEXEC_TIMEOUT_S, run_helper
 
         code, out, err = run_helper(list(args), self._run, timeout=PKEXEC_TIMEOUT_S, role="admin")
@@ -71,6 +116,13 @@ class SystemdManaged:
         if r.returncode != 0:
             return False, (getattr(r, "stderr", "") or "").strip() or f"exit {r.returncode}"
         return True, ""
+
+    def _batched(self, fn: Callable[[], tuple[bool, str]]) -> tuple[bool, str]:
+        """``fn`` with its admin-helper commands sent in one run (see batched)."""
+        if not self._via_helper():
+            return fn()
+        (ok, msg), err = batched(fn)
+        return (False, err) if err else (ok, msg)
 
     def _install(self, kind: str, *fields: str) -> None:
         """Install one kind of boot-service files, built from ``fields`` by the

@@ -159,6 +159,34 @@ class BootProfile(SystemdManaged):
         core_mhz: dict[int, int] | None = None,
         has_co: bool = False,
     ) -> tuple[bool, str]:
+        """Record the boot profile and install its clock units: one helper run (one password)."""
+        return self._batched(
+            lambda: self._enable(
+                name,
+                source,
+                cpu_mhz,
+                igpu_mhz,
+                python=python,
+                pythonpath=pythonpath,
+                owner=owner,
+                core_mhz=core_mhz,
+                has_co=has_co,
+            )
+        )
+
+    def _enable(
+        self,
+        name: str,
+        source: Path | str,
+        cpu_mhz: int | None,
+        igpu_mhz: int | None,
+        *,
+        python: str,
+        pythonpath: str,
+        owner: str,
+        core_mhz: dict[int, int] | None = None,
+        has_co: bool = False,
+    ) -> tuple[bool, str]:
         """``core_mhz``: the profile's per-core limits, copied into the conf
         (the units apply that copy at boot). ``has_co``: the profile sets a CPU
         Curve Optimizer; the units then also run, so the per-core set in force
@@ -204,6 +232,10 @@ class BootProfile(SystemdManaged):
         return True, (" and ".join(what) or "Per-core clock limits in force") + " at boot and after sleep"
 
     def disable(self) -> tuple[bool, str]:
+        """Remove the boot profile record and units: one helper run (one password)."""
+        return self._batched(self._disable)
+
+    def _disable(self) -> tuple[bool, str]:
         self._systemctl("disable", _SVC, _RESUME)  # absent when no limit was set
         try:
             for p in self._all_paths():

@@ -187,6 +187,21 @@ def run_steps(steps: list[tuple[str, Callable[[], tuple[bool, str]]]], res: Step
     return res
 
 
+def run_steps_batched(
+    steps: list[tuple[str, Callable[[], tuple[bool, str]]]], unbatched: tuple[str, ...] = ()
+) -> Steps:
+    """run_steps with every boot-service change sent in one helper run (one
+    administrator password). ``unbatched``: the steps that run on their own
+    (e.g. the zensmu boot service); the rest only count once the batch ran."""
+    from corecycler.systemd_files import batched
+
+    res, err = batched(lambda: run_steps(steps))
+    if err:
+        res.applied = [n for n in res.applied if n in unbatched]
+        res.failed, res.skipped = ("Boot services", err), []
+    return res
+
+
 # --- use at boot ----------------------------------------------------------------
 
 
@@ -261,7 +276,7 @@ def set_boot(
         igpu = "iGPU startup cap off"
     cpu = extras.cpu_clock_limit_mhz
     per_core = f" and {len(extras.core_max_mhz)} per-core limit(s)" if extras.core_max_mhz else ""
-    return run_steps(
+    return run_steps_batched(
         [
             ("ZenSMU boot profile", persist),
             (igpu, igpu_step),
@@ -275,7 +290,8 @@ def set_boot(
                 ),
                 clock_step,
             ),
-        ]
+        ],
+        unbatched=("ZenSMU boot profile",),
     )
 
 

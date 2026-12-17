@@ -55,7 +55,7 @@ from corecycler.gui.zensmu_tab import (
     _remember,
     _StockRow,
 )
-from corecycler.power import core_limits, cpu_online, fmax_floor, os_power_mode, zenwatt_profile
+from corecycler.power import core_limits, cpu_online, fmax_floor, igpu_boot, os_power_mode, zenwatt_profile
 from corecycler.power.igpu_clock import IgpuClock
 from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ
 from corecycler.power.zensmu import APU_MODES, ZenSmu
@@ -1536,7 +1536,18 @@ class ProfilesPanel(QGroupBox):
             self._show_remembered()
         limit_hint.refresh_all()
         self.refresh_core_now()
-        self.applied.emit()
+        if not rep.ok:
+            self.applied.emit()
+            return
+        said = self._status.text()
+
+        def followed(note: str | None) -> None:
+            if note:
+                self._say(f"{said}; {note}")
+            self.applied.emit()
+
+        # The iGPU re-check follows what was applied (Try now pauses it).
+        self._bg(lambda: igpu_boot.follow(prof.igpu_set, prof.igpu_max_mhz, trying=origin == "try now"), followed)
 
     # --- auto-switch -------------------------------------------------------------
 
@@ -1677,6 +1688,8 @@ class ProfilesPanel(QGroupBox):
                 capper=self._capper(),
             )
             left = f"; {builtin.left_note(p)}" if rep.ok and p.factory and builtin.left_note(p) else ""
+            if rep.ok and (note := igpu_boot.follow(p.igpu_set, p.igpu_max_mhz)):
+                left += f"; {note}"
             _log_apply("auto-switch", p.name, rep)
             self._call.emit(lambda: self._say(f"Auto-switch: {rep.message}{left}"))
             return rep.ok

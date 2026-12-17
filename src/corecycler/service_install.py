@@ -113,7 +113,11 @@ class TunerService(SystemdManaged):
         return ServiceStatus(True, enabled, active)
 
     def enable(self, spec: ServiceSpec) -> tuple[bool, str]:
-        """Write the unit and enable it for the next boot. Does not start it."""
+        """Write the unit and enable it for the next boot. Does not start it.
+        One helper run (one password)."""
+        return self._batched(lambda: self._enable(spec))
+
+    def _enable(self, spec: ServiceSpec) -> tuple[bool, str]:
         refusal = self._refuse_foreign()
         if refusal:
             return False, refusal
@@ -133,6 +137,9 @@ class TunerService(SystemdManaged):
 
     def refresh(self, spec: ServiceSpec) -> tuple[bool, str]:
         """Rewrite our unit when the app's paths or settings changed since install."""
+        return self._batched(lambda: self._refresh(spec))
+
+    def _refresh(self, spec: ServiceSpec) -> tuple[bool, str]:
         if not self._ours(self.unit_path):
             return False, "The background service is not installed"
         try:
@@ -149,6 +156,10 @@ class TunerService(SystemdManaged):
         return (True, "") if ok else (False, f"systemctl daemon-reload failed: {err}")
 
     def start(self, spec: ServiceSpec | None = None) -> tuple[bool, str]:
+        """Refresh the unit when ``spec`` is given, then start it: one helper run."""
+        return self._batched(lambda: self._start(spec))
+
+    def _start(self, spec: ServiceSpec | None) -> tuple[bool, str]:
         if spec is not None:
             ok, msg = self.refresh(spec)
             if not ok:
@@ -206,7 +217,10 @@ class TunerService(SystemdManaged):
 
     def disable(self) -> tuple[bool, str]:
         """Disable and remove our unit. Never stops a running session (the app
-        refuses to turn this off while one runs)."""
+        refuses to turn this off while one runs). One helper run."""
+        return self._batched(self._disable)
+
+    def _disable(self) -> tuple[bool, str]:
         problems = []
         if self._ours(self.unit_path):
             ok, err = self._systemctl("disable", SERVICE_NAME)

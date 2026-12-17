@@ -54,16 +54,31 @@ class HintRow(QWidget):
         cap = board_limits.over(self.field, self.spin.value())
         return None if cap is None else f"max {cap} W"
 
+    def note(self) -> tuple[str, bool] | None:
+        """(hint, True for a red warning; False for plain information), or None."""
+        text = self.text()
+        return None if text is None else (text, True)
+
     def update_hint(self, *_args) -> None:
         # A box showing "Not set" (a profile field left alone) has no value to judge.
-        text = None if getattr(self.spin, "unset", False) else self.text()
-        if text is None:
+        note = None if getattr(self.spin, "unset", False) else self.note()
+        if note is None:
             self.frame.setStyleSheet("")
             self.hint.hide()
             return
-        self.frame.setStyleSheet(f"#limitFrame {{ border: 2px solid {theme.COLOR_FAIL}; border-radius: 3px; }}")
+        text, severe = note
+        if severe:
+            self.frame.setStyleSheet(f"#limitFrame {{ border: 2px solid {theme.COLOR_FAIL}; border-radius: 3px; }}")
+            self.hint.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;")
+        else:
+            self.frame.setStyleSheet("")
+            self.hint.setStyleSheet(f"color: {theme.COLOR_MUTED};")
         self.hint.setText(text)
         self.hint.show()
+
+    def is_warning(self) -> bool:
+        """The hint shows as a red warning (for tests and callers)."""
+        return not self.hint.isHidden() and "font-weight: bold" in self.hint.styleSheet()
 
 
 class FmaxHintRow(HintRow):
@@ -135,24 +150,29 @@ def load_igpu_boot() -> None:
 
 
 class IgpuCapHintRow(HintRow):
-    """An iGPU clock box: red while the persistent startup cap would set a
-    different value back (the corecycler-igpu-clock-check timer)."""
+    """An iGPU clock box: red while the re-check would set a different value
+    back (the corecycler-igpu-clock-check timer); plain text when the re-check
+    is off or paused (the value holds until the next sleep or reboot)."""
 
     TIP = (
-        "The iGPU startup cap comes from the profile used at boot (Power & Clocks > Profiles > Use at boot). "
-        "systemd applies it at boot, after sleep and on its check timer, which sets any other iGPU max clock "
-        "back to it."
+        "The enforced iGPU cap is the boot profile's at boot (Power & Clocks > Profiles > Use at boot), then "
+        "the cap of each profile applied. systemd applies it after sleep and on its check timer, which sets "
+        "any other iGPU max clock back to it."
     )
 
     def __init__(self, spin: QAbstractSpinBox) -> None:
         super().__init__(spin, "igpu_startup_cap")
 
-    def text(self) -> str | None:
-        from corecycler.power.igpu_boot import enforced_hint
+    def note(self) -> tuple[str, bool] | None:
+        from corecycler.power.igpu_boot import enforced_note
 
         if not self.spin.isEnabled():  # "Automatic": no value of its own
             return None
-        return enforced_hint(_IGPU_BOOT[0], int(self.spin.value()))
+        return enforced_note(_IGPU_BOOT[0], int(self.spin.value()))
+
+    def text(self) -> str | None:
+        note = self.note()
+        return note[0] if note else None
 
 
 def with_igpu_hint(spin: QAbstractSpinBox) -> IgpuCapHintRow:
