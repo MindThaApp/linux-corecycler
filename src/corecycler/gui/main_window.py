@@ -172,7 +172,13 @@ class MainWindow(QMainWindow):
     def _setup_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QHBoxLayout(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self._build_access_banner(outer)
+        body = QWidget()
+        outer.addWidget(body, stretch=1)
+        main_layout = QHBoxLayout(body)
 
         # left: core grid
         left = QVBoxLayout()
@@ -376,10 +382,51 @@ class MainWindow(QMainWindow):
         self._status_bar.addPermanentWidget(self._access_btn)
         self._refresh_access_status()
 
+    def _build_access_banner(self, outer: QVBoxLayout) -> None:
+        self._access_banner_dismissed = False
+        self._access_banner = QWidget()
+        self._access_banner.setObjectName("accessBanner")
+        self._access_banner.setStyleSheet(
+            f"#accessBanner {{ background: {theme.BG_WARN}; border-bottom: 1px solid {theme.COLOR_WARN}; }}"
+            f"#accessBanner QLabel {{ color: {theme.COLOR_TEXT_BRIGHT}; }}"
+        )
+        row = QHBoxLayout(self._access_banner)
+        row.setContentsMargins(10, 4, 6, 4)
+        self._access_banner_text = QLabel("")
+        row.addWidget(self._access_banner_text, stretch=1)
+        self._access_banner_btn = QPushButton("Update hardware access")
+        self._access_banner_btn.setToolTip(
+            "Installs the matching hardware access helper. Asks for your password once."
+        )
+        self._access_banner_btn.clicked.connect(self._open_access_dialog)
+        row.addWidget(self._access_banner_btn)
+        close = QPushButton("\u00d7")
+        close.setFlat(True)
+        close.setFixedWidth(24)
+        close.setToolTip("Hide until the next start")
+        close.clicked.connect(self._dismiss_access_banner)
+        row.addWidget(close)
+        self._access_banner_close = close
+        self._access_banner.hide()
+        outer.addWidget(self._access_banner)
+
+    def _dismiss_access_banner(self) -> None:
+        self._access_banner_dismissed = True
+        self._access_banner.hide()
+
     def _refresh_access_status(self) -> None:
         from corecycler import access
 
         st = access.detect()
+        missing = not st.is_root and not st.helper_installed
+        outdated = not st.is_root and st.update_available
+        if missing:
+            self._access_banner_text.setText("Hardware access isn't set up yet.")
+            self._access_banner_btn.setText("Set up hardware access")
+        elif outdated:
+            self._access_banner_text.setText("Hardware access needs an update for this version (one password).")
+            self._access_banner_btn.setText("Update hardware access")
+        self._access_banner.setVisible((missing or outdated) and not self._access_banner_dismissed)
         if st.ready:
             note = "" if st.msr_readable else "  \u26a0 MSR (clock stretch, per-core power) unavailable"
             if st.update_available:
