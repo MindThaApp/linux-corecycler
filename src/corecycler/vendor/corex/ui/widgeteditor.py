@@ -8,14 +8,14 @@ import copy
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLineEdit,
                                QLabel, QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QToolButton,
                                QVBoxLayout, QWidget)
 
 from corecycler.vendor.corex.app.settings import config_dir
 from corecycler.vendor.corex.ui import theme
 from corecycler.vendor.corex.ui.backgrounds import GalleryDialog
-from corecycler.vendor.corex.ui.overlay import (BACKGROUND_FILE, DEFAULT_STYLE, GRID, ICON_CHOICES, MARGIN, MAX_SIZE, MIN_SIZE,
+from corecycler.vendor.corex.ui.overlay import (BACKGROUND_FILE, DEFAULT_STYLE, GRID, ICON_CHOICES, LABEL_MAX, MARGIN, MAX_SIZE, MIN_SIZE,
                               SIZE_NAMES, TITLE, Overlay)
 
 PAD = 32                       # desktop shown around the widget in the preview
@@ -435,8 +435,18 @@ class WidgetEditor(QDialog):
         self.show_title.toggled.connect(lambda on: self._set("title", on))
         self.snap = QCheckBox(f"Snap to a {GRID} px grid")
         self.snap.toggled.connect(lambda on: self._set("snap", on))
+        self.compact = QCheckBox("Compact rows")
+        self.compact.setToolTip("Put each value right after its name instead of lining values up in a column.")
+        self.compact.toggled.connect(lambda on: self._set("compact", on))
+        self.bar_len = QComboBox()
+        for key, text in (("S", "Short"), ("M", "Medium"), ("L", "Long")):
+            self.bar_len.addItem(text, key)
+        self.bar_len.setToolTip("How long the percentage bars are.")
+        self.bar_len.currentIndexChanged.connect(lambda: self._set("bar_len", self.bar_len.currentData()))
         form.addRow("", self.show_title)
         form.addRow("", self.snap)
+        form.addRow("", self.compact)
+        form.addRow("Bar length", self.bar_len)
         return box
 
     def _item_box(self) -> QGroupBox:
@@ -458,6 +468,11 @@ class WidgetEditor(QDialog):
         for key, text in SIZE_NAMES:
             self.size_combo.addItem(text, key)
         self.size_combo.currentIndexChanged.connect(lambda: self._set_item("size", self.size_combo.currentData()))
+        self.label_edit = QLineEdit()
+        self.label_edit.setMaxLength(LABEL_MAX)
+        self.label_edit.setPlaceholderText("Normal name")
+        self.label_edit.setToolTip("A shorter name for this value, shown in the widget only. Empty = the normal name.")
+        self.label_edit.textEdited.connect(lambda t: self._set_item("label", t.strip()))
         self.show_name = QCheckBox("Show the name")
         self.show_name.toggled.connect(lambda on: self._set_item("name", on))
         self.show_bar = QCheckBox("Show the bar")
@@ -467,6 +482,7 @@ class WidgetEditor(QDialog):
         self.to_all.clicked.connect(self._copy_to_all)
         form.addRow("Icon", self.icon_combo)
         form.addRow("Text size", self.size_combo)
+        form.addRow("Label", self.label_edit)
         form.addRow("", self.show_name)
         form.addRow("", self.show_bar)
         form.addRow("", self.to_all)
@@ -516,6 +532,8 @@ class WidgetEditor(QDialog):
         self.choose_image.setText("Change image…" if has_image else "Choose image…")
         self.show_title.setChecked(s["title"])
         self.snap.setChecked(s["snap"])
+        self.compact.setChecked(s["compact"])
+        self.bar_len.setCurrentIndex(max(0, self.bar_len.findData(s["bar_len"])))
         self._loading = False
 
     def _load_item(self, key: str) -> None:
@@ -535,6 +553,8 @@ class WidgetEditor(QDialog):
         self.icon_combo.setCurrentIndex(max(0, self.icon_combo.findData(o["icon"])))
         self.size_combo.setCurrentIndex(max(0, self.size_combo.findData(o["size"])))
         self.show_name.setChecked(o["name"])
+        self.label_edit.setText(o.get("label", ""))
+        self.label_edit.setEnabled(key != TITLE and many == 1)
         self.show_bar.setChecked(o["bar"])
         is_value = key != TITLE
         self.icon_combo.setEnabled(is_value)
