@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -127,14 +128,44 @@ def read_fmax(zen) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+_REFUSED = re.compile(
+    r"verification failed.*?requested\s+(\d+(?:\.\d+)?).*?hardware reports\s+(\d+(?:\.\d+)?)", re.I | re.S
+)
+
+
+def floor_from_refusal(requested: float, msg: str) -> int | None:
+    """The floor named by zensmu's read-after-write refusal of an Fmax
+    ("requested 3650 MHz, hardware reports 4150 MHz"), or None when the
+    message is anything else or the hardware did not sit above the request."""
+    m = _REFUSED.search(msg or "")
+    if m is None or abs(float(m.group(1)) - requested) > SLACK_MHZ:
+        return None
+    got = float(m.group(2))
+    return round(got) if got > requested + SLACK_MHZ else None
+
+
 def write_fmax(zen, mhz: int, allow_extreme: bool = False) -> tuple[bool, str, float | None]:
-    """The SMU half only: write, read back, learn the floor. (ok, msg, read-back)."""
+    """The SMU half only: write, read back, learn the floor. (ok, msg, read-back).
+
+    zensmu checks every write by reading it back: below the floor the SMU
+    takes the floor, zensmu reports the mismatch, puts the old value back
+    and fails. That report names the floor: it is learned, and the SMU is
+    set to the floor instead (the caller's Linux limit holds the request)."""
     from corecycler.power.zensmu import pbo_set_args
 
     ok, msg = zen.run_write(pbo_set_args({"fmax": int(mhz)}), allow_extreme=allow_extreme)
-    if not ok:
+    floor = None if ok else floor_from_refusal(mhz, msg)
+    if not ok and floor is None:
         return False, msg, None
+    if floor is not None:
+        log.info("Fmax %d MHz refused: firmware floor %d MHz (%s)", mhz, floor, msg)
+        learn(mhz, floor)
+        ok, msg = zen.run_write(pbo_set_args({"fmax": floor}), allow_extreme=allow_extreme)
+        if not ok:
+            return False, msg, None
     back = read_fmax(zen)
+    if back is None and floor is not None:
+        back = float(floor)  # zensmu verified this write itself
     learn(mhz, back)
     return True, msg, back
 
