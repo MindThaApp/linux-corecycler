@@ -380,9 +380,9 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
-        if event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange):
-            if getattr(self, "_fx", None) is not None:
-                self._fx.refresh()
+        changed = event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange)
+        if changed and getattr(self, "_fx", None) is not None:
+            self._fx.refresh()
 
     def _build_settings_menu(self, row: QHBoxLayout) -> None:
         from corecycler.gui import style

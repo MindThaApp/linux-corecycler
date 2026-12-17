@@ -13,7 +13,7 @@ import math
 import random
 import time
 import weakref
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, Qt, QTimer
 from PySide6.QtGui import (
@@ -30,6 +30,9 @@ from PySide6.QtWidgets import QWidget
 
 from corecycler.gui import themes
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 PLAIN, PATTERN, ANIMATED = "plain", "pattern", "animated"
 MODES = (PLAIN, PATTERN, ANIMATED)
 MODE_LABELS = {PLAIN: "Plain", PATTERN: "Pattern", ANIMATED: "Animated"}
@@ -42,7 +45,7 @@ MODE_TIPS = {
 # The hard ceiling for how strongly any pattern is painted over the window colour.
 INTENSITY_CAP = 0.5
 INTENSITY = {
-    "stars": 0.5,
+    "stars": 0.4,
     "synthgrid": 0.42,
     "code_rain": 0.4,
     "circuit": 0.3,
@@ -89,7 +92,10 @@ def set_mode(new: str) -> None:
 
     from corecycler.gui import style
 
-    _state["mode"] = new if new in MODES else PLAIN
+    new = new if new in MODES else PLAIN
+    if new == _state["mode"]:
+        return
+    _state["mode"] = new
     app = QApplication.instance()
     if app is not None:
         style.apply_theme(app, style.active_theme())  # also notifies the windows
@@ -301,7 +307,7 @@ class _Circuit(_Pattern):
             self.paths.append(pts)
         self.lengths = []
         for pts in self.paths:
-            segs = [math.dist((a.x(), a.y()), (b.x(), b.y())) for a, b in zip(pts, pts[1:])]
+            segs = [math.dist((a.x(), a.y()), (b.x(), b.y())) for a, b in zip(pts, pts[1:], strict=False)]
             self.lengths.append(segs)
         pm = self.layer()
         qp = QPainter(pm)
@@ -321,14 +327,14 @@ class _Circuit(_Pattern):
         p.drawPixmap(0, 0, self.cache)
         spark = self.c["chart"][0]
         p.setPen(Qt.PenStyle.NoPen)
-        for i, (pts, segs) in enumerate(zip(self.paths, self.lengths)):
+        for i, (pts, segs) in enumerate(zip(self.paths, self.lengths, strict=True)):
             if i % 3:
                 continue
             total = sum(segs) or 1.0
             pos = (t * (28 + (i % 5) * 6) + i * 53) % (total + 60)
             if pos > total:
                 continue
-            for a, b, seg in zip(pts, pts[1:], segs):
+            for a, b, seg in zip(pts, pts[1:], segs, strict=False):
                 if pos <= seg:
                     f = pos / seg if seg else 0
                     c = QPointF(a.x() + (b.x() - a.x()) * f, a.y() + (b.y() - a.y()) * f)
@@ -363,7 +369,9 @@ class _Waves(_Pattern):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         for y0, amp, freq, ph, speed, col, width in self.curves:
             pts = [
-                QPointF(x, y0 + amp * math.sin(freq * x + ph + speed * t) + 0.4 * amp * math.sin(2.3 * freq * x - speed * t))
+                QPointF(
+                    x, y0 + amp * math.sin(freq * x + ph + speed * t) + 0.4 * amp * math.sin(2.3 * freq * x - speed * t)
+                )
                 for x in range(0, self.w + 12, 12)
             ]
             poly = QPolygonF(pts)
@@ -512,7 +520,9 @@ class BackgroundFx(QWidget):
             name = style.active_theme()
             if self._name not in BUILDERS or name not in themes.THEMES:
                 return
-            self._pattern = BUILDERS[self._name](self.width(), self.height(), colors_for(name), self.devicePixelRatioF())
+            self._pattern = BUILDERS[self._name](
+                self.width(), self.height(), colors_for(name), self.devicePixelRatioF()
+            )
         p = QPainter(self)
         p.setOpacity(intensity(self._name))
         self._pattern.paint(p, self._t if mode() == ANIMATED else 0.0)
