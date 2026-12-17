@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QBrush
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -394,16 +393,12 @@ class ProfilesPanel(QGroupBox):
             f"Folder: {self._dir}\nEach profile is a ZenSMU TOML plus a ZenWatt settings file "
             "(<name>.zenwatt.json). Settings marked Not set are left as they are on the chip."
         )
-        v.addWidget(QLabel("Tuning results"))
-        self._res_table = QTableWidget(0, 4)
-        self._res_table.setProperty("copyable_keep_selection", True)
-        self._res_table.setHorizontalHeaderLabels(["Name", "Type", "Proven clock", "Date"])
-        self._res_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._res_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._res_table.horizontalHeader().setStretchLastSection(True)
-        self._res_table.setMaximumHeight(120)
-        v.addWidget(self._res_table)
         row = QHBoxLayout()
+        row.addWidget(QLabel("Tuning result:"))
+        self._res_combo = QComboBox()
+        self._res_combo.setToolTip("Pick a tuning result to rename or hide. Hover an entry for its test history.")
+        self._res_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        row.addWidget(self._res_combo, 1)
         _btn("Rename", "Give the selected tuning result a name of your own.", self._rename_result, row)
         _btn(
             "Hide",
@@ -890,16 +885,18 @@ class ProfilesPanel(QGroupBox):
 
     def _fill_results(self, *_: object) -> None:
         shown = self._visible_results()
-        self._res_table.setRowCount(len(shown))
-        for i, r in enumerate(shown):
-            clock = f"{r.proven_clock:g} MHz" if r.proven_clock else "-"
+        keep = self._res_combo.currentData()
+        self._res_combo.clear()
+        for r in shown:
+            clock = f"{r.proven_clock:g} MHz" if r.proven_clock else ""
             name = r.name + (" (hidden)" if r.hidden else "") + (" (unproven)" if r.unproven else "")
-            cells = [name, r.kind.upper(), clock, r.created[:10]]
-            for c, text in enumerate(cells):
-                it = QTableWidgetItem(text)
-                it.setData(Qt.ItemDataRole.UserRole, r.id)
-                it.setToolTip("\n".join([*r.history, r.unproven] if r.unproven else r.history) or r.tests)
-                self._res_table.setItem(i, c, it)
+            parts = [name, r.kind.upper(), clock, r.created[:10]]
+            self._res_combo.addItem("  \u00b7  ".join(p for p in parts if p), r.id)
+            tip = "\n".join([*r.history, r.unproven] if r.unproven else r.history) or r.tests
+            self._res_combo.setItemData(self._res_combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        i = self._res_combo.findData(keep)
+        if i >= 0:
+            self._res_combo.setCurrentIndex(i)
         for combo, kind in ((self._cpu, "cpu"), (self._gpu, "gpu")):
             keep = combo.currentData()
             combo.clear()
@@ -1006,9 +1003,7 @@ class ProfilesPanel(QGroupBox):
                 return
 
     def _selected_result(self) -> str | None:
-        r = self._res_table.currentRow()
-        it = self._res_table.item(r, 0) if r >= 0 else None
-        return it.data(Qt.ItemDataRole.UserRole) if it else None
+        return self._res_combo.currentData()
 
     # --- results ---------------------------------------------------------------
 

@@ -88,7 +88,7 @@ def test_builds_with_badges(panel):
     texts = [panel._list.itemText(i) for i in range(panel._list.count())]
     assert len(texts) == 7  # Stock plus the six seeded profiles
     assert all(t.startswith("[Proven]") for t in texts)  # Stock results seeded
-    assert panel._res_table.rowCount() == 3  # Stock CPU, tuned CPU, Stock GPU
+    assert panel._res_combo.count() == 3  # Stock CPU, tuned CPU, Stock GPU
 
 
 def test_unproven_badge_and_tooltip(panel, tmp_path):
@@ -175,14 +175,14 @@ def test_new_duplicate_save_and_unique(panel, tmp_path):
 
 
 def test_rename_and_hide_result(panel, tmp_path):
-    panel._res_table.selectRow(1)
+    panel._res_combo.setCurrentIndex(1)
     with patch("corecycler.gui.profiles_panel.QInputDialog.getText", return_value=("Best", True)):
         panel._rename_result()
     assert any(r.name == "Best" for r in panel._results)
     panel._toggle_hidden()
-    assert panel._res_table.rowCount() == 2
+    assert panel._res_combo.count() == 2
     panel._show_hidden.setChecked(True)
-    assert panel._res_table.rowCount() == 3
+    assert panel._res_combo.count() == 3
 
 
 def test_autoswitch_enable_confirm_and_save(panel, tmp_path):
