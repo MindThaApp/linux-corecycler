@@ -96,7 +96,13 @@ def test_boot_apply_writes_expected_config(tmp_path):
     assert "User=alice\nSupplementaryGroups=zenwatt" in unit and "Before=corecycler-tuner.service" in unit
     resume = (tmp_path / "root/etc/systemd/system/corecycler-cpu-clock-resume.service").read_text()
     assert "boot_profile resume" in resume and "WantedBy=suspend.target" in resume
-    assert ["systemctl", "enable", "corecycler-cpu-clock.service", "corecycler-cpu-clock-resume.service"] in run.calls
+    enable = [
+        "enable",
+        "corecycler-cpu-clock.service",
+        "corecycler-cpu-clock-resume.service",
+        "corecycler-co-settle.timer",
+    ]
+    assert ["systemctl", *enable] in run.calls
     assert bp.status() == BootProfileStatus("daily", str(toml), 3550, 2600)
 
 
@@ -131,14 +137,16 @@ def test_a_boot_profile_with_automatic_igpu_turns_the_startup_cap_off(tmp_path):
     igpu_boot.disable.assert_called_once()
 
 
-def test_boot_stops_at_a_failed_persist(tmp_path):
+def test_boot_writes_zensmu_last_and_reports_its_failure(tmp_path):
     toml = _profile(tmp_path / "profiles", "daily", Extras(3550, 2600))
     bp = BootProfile(tmp_path / "root", Runner())
     igpu_boot = MagicMock()
+    igpu_boot.enable.return_value = (True, "ok")
     res = zenwatt_profile.set_boot(toml, lambda: (False, "root required"), igpu_boot, bp, SPEC)
     assert res.failed == ("ZenSMU boot profile", "root required")
-    igpu_boot.enable.assert_not_called()
-    assert not (tmp_path / "root/etc/corecycler/boot-profile.conf").exists()
+    # The boot files went first (one batch); a failed batch would have left ZenSMU's profile alone.
+    igpu_boot.enable.assert_called_once()
+    assert (tmp_path / "root/etc/corecycler/boot-profile.conf").exists()
 
 
 def test_boot_profile_refuses_a_foreign_file(tmp_path):

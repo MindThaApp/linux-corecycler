@@ -92,14 +92,16 @@ class SystemdManaged:
 
         return access.use_helper() is not None
 
-    def _helper(self, *args: str) -> tuple[bool, str]:
-        if getattr(_batch, "ops", None) is not None:  # sent later in one run (batched)
+    def _helper(self, *args: str, role: str = "admin") -> tuple[bool, str]:
+        """One admin-helper command (queued inside batched()). Another
+        ``role`` (the extreme program: its password every time) runs at once."""
+        if role == "admin" and getattr(_batch, "ops", None) is not None:  # sent later in one run (batched)
             _batch.ops.append(list(args))
             _batch.run = _batch.run or self._run
             return True, ""
         from corecycler.access.setup import PKEXEC_TIMEOUT_S, run_helper
 
-        code, out, err = run_helper(list(args), self._run, timeout=PKEXEC_TIMEOUT_S, role="admin")
+        code, out, err = run_helper(list(args), self._run, timeout=PKEXEC_TIMEOUT_S, role=role)
         return code == 0, (err or out).strip() or ("" if code == 0 else f"exit {code}")
 
     def _systemctl(self, *args: str) -> tuple[bool, str]:
@@ -124,20 +126,21 @@ class SystemdManaged:
         (ok, msg), err = batched(fn)
         return (False, err) if err else (ok, msg)
 
-    def _install(self, kind: str, *fields: str) -> None:
+    def _install(self, kind: str, *fields: str, extreme: bool = False) -> None:
         """Install one kind of boot-service files, built from ``fields`` by the
         templates in the root helper (never from free text). As a normal user
         the helper builds and writes them; as root they are built the same way
-        here."""
+        here. ``extreme``: values past the safe limits, installed through the
+        extreme program (its password every time, never in a batch)."""
         from corecycler.access import zenwatt_helper as templates
 
         if self._via_helper():
-            ok, err = self._helper("system-install", kind, *fields)
+            ok, err = self._helper("system-install", kind, *fields, role="extreme" if extreme else "admin")
             if not ok:
                 raise OSError(f"could not install the {kind} files: {err}")
             return
         try:
-            files = templates.render(kind, list(fields))
+            files = templates.render(kind, list(fields), self._root, extreme)
         except ValueError as e:
             raise OSError(str(e)) from e
         for rel, text, mode in files:

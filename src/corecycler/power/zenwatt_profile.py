@@ -215,32 +215,117 @@ def _sets_cpu_co(toml: Path) -> bool:
     return isinstance(co, dict) and (co.get("all") is not None or bool(co.get("per_core")))
 
 
+def _load_toml(toml: Path) -> dict | None:
+    try:
+        data = tomllib.loads(toml.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return data
+
+
+def boot_co(toml: Path, smu, allow_extreme: bool = False) -> tuple[dict[int, int], str | None]:
+    """(per-core CO the app's own SMU driver applies at boot, refusal).
+
+    Empty when the profile sets no per-core CO or the driver cannot set it on
+    this chip (workload.app_co): ZenSMU's boot profile then keeps it as before.
+    Every offset must be a whole number inside the chip's CO range, and not
+    below CO_SOFT_MIN unless ``allow_extreme`` (the user said yes)."""
+    from corecycler.profiles.workload import app_co
+
+    data = _load_toml(toml) or {}
+    co = data.get("curve_optimizer")
+    raw = co.get("per_core") if isinstance(co, dict) else None
+    if not isinstance(raw, dict) or not raw or not app_co(smu):
+        return {}, None
+    lo, hi = smu.commands.co_range
+    out: dict[int, int] = {}
+    for k, v in raw.items():
+        if not str(k).isdigit() or isinstance(v, bool) or not isinstance(v, int):
+            return {}, f"per-core Curve Optimizer {k} = {v!r} is not a whole number for a core"
+        if not lo <= v <= hi:
+            return {}, f"Curve optimizer {v} is not allowed (allowed range {lo} to {hi})"
+        out[int(k)] = v
+    if not allow_extreme and (words := co_past_safe(out)):
+        return {}, f"{words}: needs Allow extreme values"
+    return out, None
+
+
+def co_past_safe(co: dict[int, int]) -> str | None:
+    """The words for per-core CO below the safe limit (CO_SOFT_MIN), else None."""
+    from corecycler.profiles.workload import CO_SOFT_MIN
+
+    low = min(co.values(), default=0)
+    return f"Curve optimizer {low} (safe limit {CO_SOFT_MIN})".replace("-", "\u2212") if low < CO_SOFT_MIN else None
+
+
+def zensmu_boot_copy(toml: Path, folder: Path) -> Path:
+    """A copy of ``toml`` without the per-core CO, for ZenSMU's boot profile
+    (the app's own driver applies that part at boot). Written in ``folder``."""
+    from corecycler.power.zensmu import dump_toml
+
+    data = _load_toml(toml)
+    if data is None:
+        raise ValueError(f"{toml.name} cannot be read")
+    co = data.get("curve_optimizer")
+    if isinstance(co, dict):
+        co.pop("per_core", None)
+        if not co:
+            data.pop("curve_optimizer")
+    out = folder / toml.name
+    out.write_text(dump_toml(data), encoding="utf-8")
+    return out
+
+
 def set_boot(
     toml: Path,
-    persist: Callable[[], tuple[bool, str]],
+    persist: Callable[..., tuple[bool, str]],
     igpu_boot,
     boot_profile,
     spec,
     keep_minutes: int = 5,
+    smu=None,
+    allow_extreme: bool = False,
 ) -> Steps:
     """Make ``toml`` the profile used at boot and after sleep, in order:
     ZenSMU's active profile (``persist``: zensmu persist save --from --enable),
     the iGPU startup cap, then the CPU clock limit and the record of which
-    profile is set. Stops at the first failure and says what went through."""
+    profile is set. Stops at the first failure and says what went through.
+
+    Per-core CO the app's own SMU driver (``smu``) can set on this chip is
+    left out of ZenSMU's profile: ``persist`` is then called with a copy
+    without it, and the boot record keeps the offsets for the clock units,
+    which apply them through the app's driver. Offsets past the safe limit
+    need ``allow_extreme``; their record then goes through the extreme
+    program. The boot files go first (one batch) and ZenSMU's profile last,
+    so a failed batch leaves ZenSMU's boot profile as it was."""
     extras, err = load_sidecar(toml)
     res = Steps()
+    steps = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
     if err:
         res.failed = ("ZenWatt settings file", err)
-        res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
+        res.skipped = steps
+        return res
+    co, co_err = boot_co(toml, smu, allow_extreme)
+    if co_err:
+        res.failed, res.skipped = ("Curve Optimizer", co_err), steps
         return res
     extras = extras or Extras(igpu_set=False)  # a plain ZenSMU file sets no iGPU clock
-    if extras.core_max_mhz and getattr(boot_profile, "helper_too_old", lambda: False)() is True:
+    if (extras.core_max_mhz or co) and getattr(boot_profile, "helper_too_old", lambda: False)() is True:
         # Checked before anything is written: an old helper cannot keep the per-core set for boot.
         from corecycler.power.boot_profile import HELPER_TOO_OLD
 
         res.failed = ("Hardware access", HELPER_TOO_OLD)
-        res.skipped = ["ZenSMU boot profile", "iGPU startup cap", "CPU clock limit at boot"]
+        res.skipped = steps
         return res
+    if co:
+        with tempfile.TemporaryDirectory(prefix="zenwatt-boot-") as tmp:
+            copy = zensmu_boot_copy(toml, Path(tmp))
+            return _set_boot(toml, lambda: persist(copy), igpu_boot, boot_profile, spec, keep_minutes, extras, co, smu)
+    return _set_boot(toml, persist, igpu_boot, boot_profile, spec, keep_minutes, extras, {}, smu)
+
+
+def _set_boot(toml, persist, igpu_boot, boot_profile, spec, keep_minutes, extras: Extras, co, smu) -> Steps:
+    """set_boot's steps once every check passed (``co``: per-core CO for the clock units)."""
 
     def igpu_step() -> tuple[bool, str]:
         if not extras.igpu_set:
@@ -266,6 +351,11 @@ def set_boot(
             owner=spec.owner,
             core_mhz=dict(extras.core_max_mhz),
             has_co=_sets_cpu_co(toml),
+            **(
+                {"core_co": co, "co_range": tuple(smu.commands.co_range), "extreme": co_past_safe(co) is not None}
+                if co
+                else {}
+            ),
         )
 
     if not extras.igpu_set:
@@ -276,23 +366,28 @@ def set_boot(
         igpu = "iGPU startup cap off"
     cpu = extras.cpu_clock_limit_mhz
     per_core = f" and {len(extras.core_max_mhz)} per-core limit(s)" if extras.core_max_mhz else ""
-    return run_steps_batched(
-        [
-            ("ZenSMU boot profile", persist),
-            (igpu, igpu_step),
-            (
-                f"CPU clock limit {cpu} MHz{per_core} at boot"
-                if cpu
-                else (
-                    f"{len(extras.core_max_mhz)} per-core CPU clock limit(s) at boot"
-                    if per_core
-                    else "no CPU clock limit at boot"
-                ),
-                clock_step,
-            ),
-        ],
-        unbatched=("ZenSMU boot profile",),
+    clock = (
+        f"CPU clock limit {cpu} MHz{per_core} at boot"
+        if cpu
+        else (
+            f"{len(extras.core_max_mhz)} per-core CPU clock limit(s) at boot"
+            if per_core
+            else "no CPU clock limit at boot"
+        )
     )
+    if co:
+        clock += f", Curve Optimizer on {len(co)} core(s) through the app's driver"
+    zen = "ZenSMU boot profile" + (" (without per-core Curve Optimizer)" if co else "")
+    res = run_steps_batched([(igpu, igpu_step), (clock, clock_step)])
+    if not res.ok:
+        res.skipped.append(zen)
+        return res
+    res = run_steps([(zen, persist)], res)
+    if res.ok and co:
+        from corecycler.power.boot_profile import clear_co_guard
+
+        clear_co_guard()  # chosen again: a guard tripped by an earlier set is cleared
+    return res
 
 
 # --- file management ------------------------------------------------------------
