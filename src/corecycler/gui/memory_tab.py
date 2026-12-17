@@ -30,6 +30,7 @@ from corecycler.engine.backends.stressapptest import StressapptestBackend
 from corecycler.engine.memory_budget import memory_budget
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.columns import resizable_columns
+from corecycler.gui.widgets.fit import fit_to_contents, page_layout
 from corecycler.monitor.memory import DIMMInfo, SPD5118Reader, read_dimm_info
 from corecycler.smu.pmtable import PMTableReader, compute_fclk_uclk_ratio
 
@@ -144,8 +145,7 @@ class MemoryTab(QWidget):
             self._update_timer.start(int(settings.poll_interval * 1000))
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout = page_layout(self, (4, 4, 4, 4))
 
         # Memory Controller group box (PM Table data)
         self._mc_group = QGroupBox("Memory Controller (PM Table)")
@@ -257,6 +257,7 @@ class MemoryTab(QWidget):
         resizable_columns(self._dimm_table)
         self._dimm_columns_fitted = False
         self._dimm_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        fit_to_contents(self._dimm_table, "memory.dimms")
         layout.addWidget(self._dimm_table)
 
         refresh_btn = QPushButton("Refresh")
@@ -298,6 +299,7 @@ class MemoryTab(QWidget):
         stress_layout.addStretch()
 
         layout.addWidget(stress_group)
+        layout.addStretch(1)
 
     def _detect_available_tools(self) -> list[str]:
         """Detect which memory stress tools are installed."""

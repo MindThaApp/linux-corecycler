@@ -776,16 +776,17 @@ def test_unsaved_edits_survive_a_tab_switch(panel):
 # --- frozen action bar and field order ---------------------------------------------
 
 
-def test_action_bar_and_list_are_outside_the_settings_scroll(panel):
-    from PySide6.QtWidgets import QPushButton
+def test_action_bar_list_and_editor_share_one_page_without_inner_scroll(panel):
+    from PySide6.QtWidgets import QAbstractScrollArea, QPushButton, QScrollArea
 
-    scroll = panel._settings_scroll
+    assert not panel.findChildren(QScrollArea)  # the tab scrolls as a whole
     for btn in panel.findChildren(QPushButton):
         if btn.text() in ("Apply", "Save", "Try now", "New", "Duplicate", "Rename", "Delete", "Import", "Export"):
-            assert not scroll.isAncestorOf(btn), btn.text()
-    assert not scroll.isAncestorOf(panel._list)
-    assert scroll.isAncestorOf(panel._fields)
-    assert scroll.isAncestorOf(panel._rules)  # auto-switch stays reachable
+            assert panel.isAncestorOf(btn), btn.text()
+    assert panel.isAncestorOf(panel._list)
+    assert panel.isAncestorOf(panel._fields)
+    assert panel.isAncestorOf(panel._rules)  # auto-switch stays reachable
+    assert isinstance(panel._rules, QAbstractScrollArea)
 
 
 def test_power_limits_sit_together_in_order(panel):
@@ -995,9 +996,7 @@ def test_settings_fit_without_horizontal_scroll(panel, width):
     panel.resize(width, 900)
     panel.show()
     QApplication.processEvents()
-    scroll = panel._settings_scroll
-    assert scroll.widget().minimumSizeHint().width() <= scroll.viewport().width()
-    assert not scroll.horizontalScrollBar().isVisible()
+    assert panel.minimumSizeHint().width() <= panel.width()
     panel.hide()
 
 

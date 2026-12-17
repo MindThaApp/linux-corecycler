@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
 from corecycler.config.settings import load_settings
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.charts import LiveChart
+from corecycler.gui.widgets.fit import page_layout
 from corecycler.monitor.cpu_usage import CPUUsageReader
 from corecycler.monitor.frequency import (
     read_core_frequencies,
@@ -269,7 +269,7 @@ class MonitorTab(QWidget):
         self._timer.start(int(settings.poll_interval * 1000))
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        layout = page_layout(self, (9, 9, 9, 9))
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
@@ -337,12 +337,7 @@ class MonitorTab(QWidget):
 
         layout.addWidget(self._charts_widget)
 
-        # per-core view (scrollable, hidden by default)
-        self._per_core_scroll = QScrollArea()
-        self._per_core_scroll.setWidgetResizable(True)
-        self._per_core_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._per_core_scroll.setStyleSheet("QScrollArea { border: none; }")
-
+        # per-core view (hidden by default; the whole tab scrolls)
         per_core_container = QWidget()
         self._per_core_layout = QVBoxLayout(per_core_container)
         self._per_core_layout.setContentsMargins(0, 0, 0, 0)
@@ -351,9 +346,9 @@ class MonitorTab(QWidget):
         self._build_per_core_bars()
 
         self._per_core_layout.addStretch()
-        self._per_core_scroll.setWidget(per_core_container)
-        self._per_core_scroll.setVisible(False)
-        layout.addWidget(self._per_core_scroll)
+        self._per_core_scroll = per_core_container  # name kept: the per-core panel (no scrollbar of its own)
+        per_core_container.setVisible(False)
+        layout.addWidget(per_core_container)
 
         # populate max boost
         max_freq = read_max_frequency()

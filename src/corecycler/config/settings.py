@@ -77,8 +77,10 @@ class AppSettings:
     # unsupported, and optionally re-apply them every N minutes (0 = off).
     trust_co_writes: bool = False
     co_reapply_minutes: int = 0
-    # Auto-Tuner tab splitter layout (base64 QSplitter state; empty = default)
+    # Legacy (unused): the old Auto-Tuner splitter state; kept so older files still load.
     tuner_splitter_state: str = ""
+    # Sections the user made shorter than their full height: stable name -> pixels
+    section_heights: dict[str, int] = field(default_factory=dict)
     # Auto-Tuner core and log table column widths (empty = default)
     tuner_core_columns: list[int] = field(default_factory=list)
     tuner_log_columns: list[int] = field(default_factory=list)

@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QByteArray, QDataStream, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -29,9 +28,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QScrollArea,
     QSpinBox,
-    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -60,6 +57,7 @@ from corecycler.gui.tool_prompt import ensure_tool
 from corecycler.gui.widgets import limit_hint
 from corecycler.gui.widgets.columns import resizable_columns, valid_widths
 from corecycler.gui.widgets.core_tiles import CoreTileData, CoreTileGrid
+from corecycler.gui.widgets.fit import clear_section_cap, fit_to_contents, page_layout
 from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.history.db import RESUMABLE_STATUSES
 from corecycler.history.timefmt import format_local
@@ -267,8 +265,7 @@ class TunerTab(QWidget):
         self._service_timer.start()
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout = page_layout(self, (4, 4, 4, 4))  # one page that scrolls as a whole
 
         # Status bar
         status_layout = QHBoxLayout()
@@ -282,12 +279,7 @@ class TunerTab(QWidget):
         status_layout.addStretch()
         layout.addLayout(status_layout)
 
-        # Main splitter: settings (scrollable), core table, log. Panes can't collapse.
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.setChildrenCollapsible(False)
-        self._splitter = splitter
-
-        # Settings pane content
+        # Settings, then the core table, then the log: one after another on the page.
         top = QWidget()
         top_layout = QVBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
@@ -310,9 +302,7 @@ class TunerTab(QWidget):
         summary_layout.addWidget(self._summary_service)
         self._summary_events = QPlainTextEdit()
         self._summary_events.setReadOnly(True)
-        self._summary_events.setFixedHeight(
-            self._summary_events.fontMetrics().lineSpacing() * 4 + 2 * self._summary_events.frameWidth() + 12
-        )
+        fit_to_contents(self._summary_events, "tuner.summary_events")
         summary_layout.addWidget(self._summary_events)
         self._resume_grid = CoreTileGrid()
         self._resume_grid.setToolTip(
@@ -405,19 +395,9 @@ class TunerTab(QWidget):
         self._export_btn.clicked.connect(self._on_export)
         btn_layout.addWidget(self._export_btn)
 
-        # Fixed bar above the splitter so the main actions never scroll away.
         layout.addLayout(btn_layout)
-        # Unfinished-session panel at full height, outside the small settings pane.
         layout.addWidget(self._summary_panel)
-
-        settings_scroll = QScrollArea()
-        settings_scroll.setWidgetResizable(True)
-        settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        settings_scroll.setMinimumHeight(self.SETTINGS_MIN_HEIGHT)
-        settings_scroll.setWidget(top)
-        self._settings_scroll = settings_scroll
-        splitter.addWidget(settings_scroll)
+        layout.addWidget(top)
 
         # Core status table
         self._core_table = FoldedTable()
@@ -442,8 +422,8 @@ class TunerTab(QWidget):
         self._core_table.currentLogicalCellChanged.connect(self._on_core_selected)
         self._install_copy_shortcut(self._core_table)
         self._core_table.verticalHeader().setDefaultSectionSize(self.CORE_ROW_HEIGHT)
-        self._core_table.setMinimumHeight(self.CORE_ROW_HEIGHT * self.CORE_MIN_ROWS + 40)
-        splitter.addWidget(self._core_table)
+        fit_to_contents(self._core_table, "tuner.cores")
+        layout.addWidget(self._core_table)
 
         # Bottom: test log
         bottom = QWidget()
@@ -467,7 +447,7 @@ class TunerTab(QWidget):
 
         reset_layout_btn = QPushButton("Reset layout")
         reset_layout_btn.setToolTip(
-            "Restore the default sizes of the settings, core table and log panes, and the default column widths."
+            "Restore the default column widths and show the core table and log at full height again."
         )
         reset_layout_btn.clicked.connect(self._reset_layout)
         log_header.addWidget(reset_layout_btn)
@@ -491,35 +471,14 @@ class TunerTab(QWidget):
         self._log_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self._log_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._install_copy_shortcut(self._log_table)
+        fit_to_contents(self._log_table, "tuner.log")
         bottom_layout.addWidget(self._log_table)
-
-        bottom.setMinimumHeight(self.LOG_MIN_HEIGHT)
-        splitter.addWidget(bottom)
-        for i, stretch in enumerate(self.SPLIT_STRETCH):
-            splitter.setStretchFactor(i, stretch)
-        layout.addWidget(splitter, 1)
-        if not self._restore_splitter():
-            self._reset_splitter(persist=False)
-        splitter.splitterMoved.connect(lambda *_: self._save_splitter())
+        layout.addWidget(bottom)
+        layout.addStretch(1)
         self._setup_columns()
 
     SERVICE_START_GRACE_S = 20
-    SETTINGS_MIN_HEIGHT = 120
     CORE_ROW_HEIGHT = 24
-    CORE_MIN_ROWS = 8
-    LOG_MIN_HEIGHT = 100
-    SPLIT_STRETCH = (2, 4, 2)
-    SPLIT_SHARE = (0.30, 0.45, 0.25)
-
-    def _pane_minimums(self) -> list[int]:
-        return [w.minimumHeight() for w in (self._settings_scroll, self._core_table, self._splitter.widget(2))]
-
-    def _reset_splitter(self, persist: bool = True) -> None:
-        total = max(self._splitter.height(), sum(self._pane_minimums()) * 2, 600)
-        sizes = [max(int(total * f), m) for f, m in zip(self.SPLIT_SHARE, self._pane_minimums(), strict=True)]
-        self._splitter.setSizes(sizes)
-        if persist:
-            self._save_splitter()
 
     # Column widths: (table attribute, settings field). Drag an edge to resize,
     # double-click it to fit; the last column fills the row.
@@ -572,7 +531,8 @@ class TunerTab(QWidget):
     def _reset_layout(self) -> None:
         from corecycler.config.settings import load_settings, save_settings
 
-        self._reset_splitter()
+        for view in (self._core_table, self._log_table, self._summary_events):
+            clear_section_cap(view)
         self._restoring_columns = True
         for attr, _key in self._COLUMN_TABLES:
             self._default_columns(getattr(self, attr))
@@ -581,33 +541,6 @@ class TunerTab(QWidget):
         settings = load_settings()
         for _attr, key in self._COLUMN_TABLES:
             setattr(settings, key, [])
-        save_settings(settings)
-
-    def _restore_splitter(self) -> bool:
-        from corecycler.config.settings import load_settings
-
-        raw = load_settings().tuner_splitter_state
-        if not raw:
-            return False
-        try:
-            state = QByteArray.fromBase64(raw.encode("ascii"))
-        except (UnicodeEncodeError, ValueError):
-            return False
-        # Saved layout: magic, version, count, then one size per pane.
-        stream = QDataStream(state)
-        stream.readInt32()
-        stream.readInt32()
-        count = stream.readInt32()
-        sizes = [stream.readInt32() for _ in range(count)] if count == 3 else []
-        if len(sizes) != 3 or any(sz < m for sz, m in zip(sizes, self._pane_minimums(), strict=True)):
-            return False
-        return self._splitter.restoreState(state)
-
-    def _save_splitter(self) -> None:
-        from corecycler.config.settings import load_settings, save_settings
-
-        settings = load_settings()
-        settings.tuner_splitter_state = bytes(self._splitter.saveState().toBase64()).decode("ascii")
         save_settings(settings)
 
     def _build_config_panel(self, parent_layout: QVBoxLayout) -> None:
@@ -648,8 +581,7 @@ class TunerTab(QWidget):
             self._per_core_start_spins[core] = spin
         pct = self._per_core_start_table
         pct.resizeRowsToContents()
-        pct.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        pct.setFixedHeight(pct.horizontalHeader().height() + pct.verticalHeader().length() + 2 * pct.frameWidth() + 2)
+        fit_to_contents(pct, "tuner.per_core_start")
         self._per_core_start_table.setVisible(False)
         self._per_core_start_check.toggled.connect(self._per_core_start_table.setVisible)
         search_layout.addRow("", self._per_core_start_table)

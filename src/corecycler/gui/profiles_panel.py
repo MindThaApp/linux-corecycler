@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -33,7 +32,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -46,6 +44,7 @@ from corecycler.config.paths import mkdir_for_user, user_home
 from corecycler.gui import access_dialog
 from corecycler.gui.style import button_qss, theme
 from corecycler.gui.widgets import limit_hint
+from corecycler.gui.widgets.fit import fit_to_contents
 from corecycler.gui.zensmu_tab import (
     _APU_FIELDS,
     _PBO_FIELDS,
@@ -493,19 +492,8 @@ class ProfilesPanel(QGroupBox):
         self._style_actions()
         self._uniform_buttons()
 
-        # Everything below the action rows scrolls on its own; the results, the profile
-        # list and both button rows above stay in view.
-        self._settings_scroll = QScrollArea()
-        self._settings_scroll.setWidgetResizable(True)
-        self._settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._settings_scroll.setMinimumHeight(180)
-        scrolled = QWidget()
-        sv = QVBoxLayout(scrolled)
-        sv.setContentsMargins(0, 0, 0, 0)
-        self._settings_scroll.setWidget(scrolled)
-        v.addWidget(self._settings_scroll, stretch=1)
+        # The editor and auto-switch rules follow on the same page (the tab scrolls as a whole).
         v.addWidget(self._status_row())
-        v = sv
 
         self._editor_box = QGroupBox(EDITOR_TITLE)
         self._editor_box.setToolTip(
@@ -531,7 +519,7 @@ class ProfilesPanel(QGroupBox):
         self._rules.setProperty("copyable_keep_selection", True)
         self._rules.setHorizontalHeaderLabels(["Process pattern", "Profile"])
         self._rules.horizontalHeader().setStretchLastSection(True)
-        self._rules.setMaximumHeight(130)
+        fit_to_contents(self._rules, "power.auto_rules")
         v.addWidget(self._rules)
         drow = QHBoxLayout()
         drow.addWidget(QLabel("Default"))

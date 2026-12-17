@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
-    QSplitter,
     QTableWidget,
     QVBoxLayout,
     QWidget,
@@ -31,6 +30,7 @@ from PySide6.QtWidgets import (
 from corecycler.gui.style import duration_str, font_mono, phase_label, span_str, theme
 from corecycler.gui.widgets import table_item as _item
 from corecycler.gui.widgets.columns import resizable_columns
+from corecycler.gui.widgets.fit import fit_to_contents, page_layout, refit
 from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.history.db import RECOVERABLE_STATUSES
 from corecycler.history.timefmt import format_local
@@ -79,7 +79,7 @@ class HistoryTab(QWidget):
     # ------------------------------------------------------------------
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        layout = page_layout(self, (9, 9, 9, 9))
 
         # --- Summary bar ---
         summary_group = QGroupBox("")
@@ -130,14 +130,8 @@ class HistoryTab(QWidget):
 
         layout.addWidget(summary_group)
 
-        # --- Two-section vertical splitter: top (context+runs) / bottom (detail+log) ---
-        splitter = QSplitter(Qt.Orientation.Vertical)
-
-        # === Top section: context table + runs table ===
-        top_widget = QWidget()
-        top_layout = QVBoxLayout(top_widget)
-        top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.setSpacing(0)
+        # --- One scrolling page: context + runs, then detail + log, all full height ---
+        top_layout = layout
 
         # Context table (hidden in "All Runs" mode, auto-sized to rows)
         self._context_table = QTableWidget()
@@ -160,7 +154,7 @@ class HistoryTab(QWidget):
         self._context_table.selectionModel().selectionChanged.connect(self._on_context_selected)
         self._context_table.clicked.connect(lambda: self._on_context_selected())
         self._context_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._context_table.setMaximumHeight(200)
+        fit_to_contents(self._context_table, "history.context")
         top_layout.addWidget(self._context_table)
 
         # Runs table (stretches to fill remaining top space)
@@ -186,9 +180,8 @@ class HistoryTab(QWidget):
         self._runs_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._runs_table.customContextMenuRequested.connect(self._show_context_menu)
         self._runs_table.selectionModel().selectionChanged.connect(self._on_run_selection_changed)
+        fit_to_contents(self._runs_table, "history.runs")
         top_layout.addWidget(self._runs_table)
-
-        splitter.addWidget(top_widget)
 
         # === Bottom section: detail info + core results + events log ===
         self._detail_widget = QWidget()
@@ -237,7 +230,7 @@ class HistoryTab(QWidget):
         self._core_results_table.setAlternatingRowColors(True)
         self._core_results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._core_results_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._core_results_table.setMaximumHeight(300)
+        fit_to_contents(self._core_results_table, "history.core_results")
         detail_layout.addWidget(self._core_results_table)
 
         # Events log (stretches to fill remaining bottom space)
@@ -246,18 +239,12 @@ class HistoryTab(QWidget):
         self._events_log.setPlaceholderText("Select a run or session to view per-core results, events, and logs")
         self._events_log.setFont(font_mono(9))
         self._events_log.setMaximumBlockCount(2000)
+        fit_to_contents(self._events_log, "history.events")
         detail_layout.addWidget(self._events_log)
 
-        splitter.addWidget(self._detail_widget)
+        layout.addWidget(self._detail_widget)
         self._detail_widget.setVisible(False)
-
-        self._splitter = splitter
-        splitter.setChildrenCollapsible(False)
-        # Both panes absorb free space equally on resize; the runs table can
-        # never be squeezed out by a degenerate saved/initial splitter state.
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
-        layout.addWidget(splitter)
+        layout.addStretch(1)
 
     # ------------------------------------------------------------------
     # View toggle
@@ -499,34 +486,12 @@ class HistoryTab(QWidget):
         self._auto_size_context_table()
 
     def _auto_size_context_table(self) -> None:
-        """Set context table max height to fit its content."""
-        rc = self._context_table.rowCount()
-        if rc == 0:
-            self._context_table.setMaximumHeight(0)
-            return
-        row_h = self._context_table.rowHeight(0)
-        if row_h < 10:
-            row_h = 30
-        header_h = self._context_table.horizontalHeader().height()
-        if header_h < 10:
-            header_h = 26
-        self._context_table.setMaximumHeight(min(header_h + row_h * rc + 6, 200))
+        """Re-measure the context table now (it always shows every row)."""
+        refit(self._context_table)
 
     def _auto_size_core_results_table(self) -> None:
-        """Set core results table max height to fit its content."""
-        rc = self._core_results_table.rowCount()
-        if rc == 0:
-            self._core_results_table.setMaximumHeight(0)
-            return
-        rc = self._core_results_table.visual_row_count()
-        row_h = self._core_results_table.rowHeight(0)
-        if row_h < 10:
-            row_h = 30
-        header_h = self._core_results_table.horizontalHeader().height()
-        if header_h < 10:
-            header_h = 26
-        # Cap at 300px — enough for ~10 rows, rest goes to events log
-        self._core_results_table.setMaximumHeight(min(header_h + row_h * rc + 6, 300))
+        """Re-measure the core results table now (it always shows every row)."""
+        refit(self._core_results_table)
 
     @Slot()
     def _on_context_selected(self) -> None:
@@ -1007,21 +972,8 @@ class HistoryTab(QWidget):
             self.resume_session_requested.emit(self._selected_tuner_session.id)
 
     def _expand_detail(self) -> None:
-        """Show the detail section and split space evenly with the top.
-
-        Only forces the 50/50 split when the pane was hidden — re-splitting on
-        every selection would stomp the user's manual splitter adjustment.
-        """
-        if self._detail_widget.isVisible():
-            return
+        """Show the detail section below the runs list."""
         self._detail_widget.setVisible(True)
-        total = sum(self._splitter.sizes())
-        if total <= 0:
-            # Not laid out yet (first tab entry): derive from the widget, with
-            # a floor so the split can never be zero-sized. Qt rescales these
-            # proportionally at the real layout pass.
-            total = max(self._splitter.height(), self.height(), 400)
-        self._splitter.setSizes([total // 2, total - total // 2])
 
     def _clear_detail(self) -> None:
         self._detail_info.setText("Select a run to view details")

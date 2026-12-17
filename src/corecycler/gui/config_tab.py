@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -36,6 +35,7 @@ from corecycler.gui.stop_temp import (
     tctl_text,
 )
 from corecycler.gui.style import button_qss, theme
+from corecycler.gui.widgets.fit import page_layout
 
 if TYPE_CHECKING:
     from corecycler.engine.topology import CPUTopology
@@ -65,11 +65,9 @@ class ConfigTab(QWidget):
         self._on_mode_change("STANDARD")
 
     def _setup_ui(self) -> None:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        content = QWidget()
-        layout = QVBoxLayout(content)
+        layout = page_layout(self)
         layout.setSpacing(12)
+        layout.addLayout(self._build_control_row())
 
         # test mode preset
         mode_group = QGroupBox("Test Mode")
@@ -262,12 +260,6 @@ class ConfigTab(QWidget):
 
         layout.addWidget(cores_group)
         layout.addStretch()
-
-        scroll.setWidget(content)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addLayout(self._build_control_row())
-        outer.addWidget(scroll)
 
     def _build_control_row(self) -> QHBoxLayout:
         """Start/Stop of the stress test and save/load of its settings. The main

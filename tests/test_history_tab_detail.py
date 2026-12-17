@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from PySide6.QtCore import Qt
 
 if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("GUI tests require real PySide6", allow_module_level=True)
@@ -303,19 +304,17 @@ class TestContextTable:
         assert rows == {1}
         assert tab._runs_table.rowCount() == 2
 
-    def test_degenerate_metrics_still_reserve_context_table_height(self, db):
+    def test_context_table_shows_every_row_at_full_height(self, db):
         for bios in ("2402", "2403"):
             cid = _seed_context(db, bios, {"0": -20})
             _seed_run(db, f"2026-07-2{bios[-1]}T10:00:00+00:00", context_id=cid)
         _seed_run(db, "2026-07-25T10:00:00+00:00")
         tab = _grouped_tab(db)
         assert tab._context_table.rowCount() == 3
-        tab._context_table.verticalHeader().setMinimumSectionSize(1)
-        for row in range(3):
-            tab._context_table.setRowHeight(row, 1)
-        tab._context_table.horizontalHeader().setFixedHeight(5)
         tab._auto_size_context_table()
-        assert tab._context_table.maximumHeight() >= 100
+        table = tab._context_table
+        assert table.maximumHeight() >= table.verticalHeader().length() >= 3 * 20
+        assert table.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
 
 
 class TestContextMenus:
@@ -548,21 +547,19 @@ class TestRunDetail:
         tab._show_run_detail(_run_by_id(db, rid))
         assert "not json at all" in tab._events_log.toPlainText()
 
-    def test_degenerate_metrics_still_reserve_result_table_height(self, db):
+    def test_result_table_shows_every_row_at_full_height(self, db):
         rid = _seed_detailed_run(db)
         tab = _tab(db)
         tab._view_mode = tab.VIEW_ALL
         tab.refresh()
         tab._show_run_detail(_run_by_id(db, rid))
         assert tab._core_results_table.rowCount() == 2
-        tab._core_results_table.verticalHeader().setMinimumSectionSize(1)
-        for row in range(2):
-            tab._core_results_table.setRowHeight(row, 1)
-        tab._core_results_table.horizontalHeader().setFixedHeight(5)
         tab._auto_size_core_results_table()
-        assert tab._core_results_table.maximumHeight() >= 80
+        table = tab._core_results_table
+        assert table.maximumHeight() >= table.verticalHeader().length() >= 2 * 20
+        assert table.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
 
-    def test_expanding_an_open_detail_keeps_the_manual_split(self, db):
+    def test_detail_sits_below_the_runs_on_one_page(self, db):
         rid = _seed_detailed_run(db)
         tab = _tab(db)
         tab._view_mode = tab.VIEW_ALL
@@ -570,10 +567,8 @@ class TestRunDetail:
         tab.show()
         tab._show_run_detail(_run_by_id(db, rid))
         assert tab._detail_widget.isVisible()
-        tab._splitter.setSizes([90, 310])
-        before = tab._splitter.sizes()
-        tab._expand_detail()
-        assert tab._splitter.sizes() == before
+        assert tab.page_scroll.widget().isAncestorOf(tab._detail_widget)
+        assert tab.page_scroll.widget().isAncestorOf(tab._runs_table)
         tab.hide()
 
 

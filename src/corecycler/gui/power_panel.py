@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from corecycler.gui.widgets.fit import fit_to_contents
 from corecycler.monitor import hw_view, limits
 from corecycler.vendor.corex.core.model import Kind, Snapshot
 from corecycler.vendor.corex.ui import theme as mt
@@ -160,6 +161,7 @@ class PowerPanel(QScrollArea):
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.setShowGrid(False)
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        fit_to_contents(self.table, "monitor.cores")
         box.addWidget(self.table)
         lay.addWidget(self.cores_card)
         lay.addStretch(1)
@@ -264,7 +266,6 @@ class PowerPanel(QScrollArea):
             return
         if self.table.rowCount() != len(rows):
             self.table.setRowCount(len(rows))
-            self.table.setFixedHeight(self.table.horizontalHeader().height() + 28 * len(rows) + 4)
             for r in range(len(rows)):
                 self.table.setRowHeight(r, 28)
         for r, row in enumerate(rows):

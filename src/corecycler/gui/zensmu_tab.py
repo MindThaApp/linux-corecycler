@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -39,6 +38,7 @@ from corecycler.engine.freq_cap import FreqCapper
 from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets import limit_hint
+from corecycler.gui.widgets.fit import page_layout
 from corecycler.power import fmax_floor, os_power_mode, power_writes, stock_values, zenwatt_profile
 from corecycler.power.boot_profile import (
     HELPER_TOO_OLD,
@@ -399,9 +399,8 @@ class ZenSmuTab(QWidget):
         return b
 
     def _setup_ui(self) -> None:
-        outer = QVBoxLayout(self)
+        outer = page_layout(self, (4, 4, 4, 4))  # the whole tab is one scrolling page
         self._outer = outer
-        outer.setContentsMargins(4, 4, 4, 4)
         self._missing = QLabel("ZenSMU is not installed (zensmu not found). Its controls are disabled.")
         self._missing.setStyleSheet(f"color: {theme.COLOR_MUTED};")
         outer.addWidget(self._missing)
@@ -455,13 +454,8 @@ class ZenSmuTab(QWidget):
         # The text beside every iGPU box and above follows the spin box as it changes.
         self._igpu_check.valueChanged.connect(lambda _v: self._show_igpu_enforced(self._live_igpu))
 
-        scroll = QScrollArea()
-        self._scroll = scroll
-        scroll.setWidgetResizable(True)
-        inner = QWidget()
-        self._body = QVBoxLayout(inner)
-        scroll.setWidget(inner)
-        outer.addWidget(scroll, stretch=1)  # the profile panel goes above it, outside this scroll
+        self._body = outer
+        self._body_start = outer.count()  # the profile panel goes first below the summary
 
         self._groups: dict[str, QGroupBox] = {}
         self._build_workload_profiles()
@@ -575,8 +569,7 @@ class ZenSmuTab(QWidget):
         )
         equalize(row)
         row.addStretch()
-        # Outside the tab scroll: the panel scrolls its own settings, so its buttons stay in view.
-        self._outer.insertWidget(self._outer.indexOf(self._scroll), self._workload_panel, stretch=3)
+        self._outer.insertWidget(self._body_start, self._workload_panel)
 
     def _after_profile_apply(self) -> None:
         """A profile went to the chip: read back what it runs now."""

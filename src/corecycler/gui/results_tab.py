@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
-    QSplitter,
     QTableWidget,
     QVBoxLayout,
     QWidget,
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
 from corecycler.gui.style import PENDING_VALUE, duration_str, state_label, theme
 from corecycler.gui.widgets import table_item as _item
 from corecycler.gui.widgets.columns import resizable_columns
+from corecycler.gui.widgets.fit import fit_to_contents, page_layout
 from corecycler.gui.widgets.folded_table import FoldedTable
 
 if TYPE_CHECKING:
@@ -34,7 +34,7 @@ class ResultsTab(QWidget):
         self._setup_ui()
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        layout = page_layout(self, (9, 9, 9, 9))
 
         # summary bar
         summary_group = QGroupBox("Summary")
@@ -61,9 +61,6 @@ class ResultsTab(QWidget):
 
         layout.addWidget(summary_group)
 
-        # splitter: table + log
-        splitter = QSplitter(Qt.Orientation.Vertical)
-
         # results table
         self._table = FoldedTable()
         self._table.setColumnCount(7)
@@ -75,7 +72,8 @@ class ResultsTab(QWidget):
         self._table.setColumnWidth(4, 80)
         self._table.setAlternatingRowColors(True)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        splitter.addWidget(self._table)
+        fit_to_contents(self._table, "results.cores")
+        layout.addWidget(self._table)
 
         # error log
         log_group = QGroupBox("Test Log")
@@ -84,11 +82,10 @@ class ResultsTab(QWidget):
         self._log.setReadOnly(True)
         self._log.setFont(QFont("monospace", 9))
         self._log.setMaximumBlockCount(1000)
+        fit_to_contents(self._log, "results.log")
         log_layout.addWidget(self._log)
-        splitter.addWidget(log_group)
-
-        splitter.setSizes([400, 200])
-        layout.addWidget(splitter)
+        layout.addWidget(log_group)
+        layout.addStretch(1)
 
         self._core_rows: dict[int, int] = {}  # core_id -> row index
 

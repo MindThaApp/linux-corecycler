@@ -43,6 +43,7 @@ from corecycler.gui import access_dialog
 from corecycler.gui import tuner_tab as tt
 from corecycler.gui.style import button_qss, font_mono, theme
 from corecycler.gui.widgets import limit_hint
+from corecycler.gui.widgets.fit import fit_to_contents, page_layout
 from corecycler.power.limits_ranges import IGPU_MAX_MHZ, IGPU_MIN_MHZ, WATTS_MAX, WATTS_MIN
 from corecycler.tuner import igpu_tuner as igt
 
@@ -159,7 +160,7 @@ class IgpuTab(QWidget):
     # --- layout ---
 
     def _build(self) -> None:
-        root = QVBoxLayout(self)
+        root = page_layout(self, (9, 9, 9, 9))
         box = QGroupBox("Search settings")
         form = QFormLayout(box)
         self.start_spin = _spin(igt.HARD_FLOOR, 0, 0, "Value tested first (0 = stock).")
@@ -271,7 +272,9 @@ class IgpuTab(QWidget):
         self.log_view.setReadOnly(True)
         self.log_view.setFont(font_mono())
         self.log_view.setMaximumBlockCount(2000)
-        root.addWidget(self.log_view, stretch=1)
+        fit_to_contents(self.log_view, "igpu.log")
+        root.addWidget(self.log_view)
+        root.addStretch(1)
 
     # --- state ---
 

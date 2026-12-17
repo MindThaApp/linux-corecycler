@@ -27,6 +27,7 @@ from corecycler.config.settings import trust_forced_by_env
 from corecycler.gui import access_dialog
 from corecycler.gui.style import theme
 from corecycler.gui.widgets.columns import resizable_columns
+from corecycler.gui.widgets.fit import fit_to_contents, page_layout
 from corecycler.gui.widgets.folded_table import FoldedTable
 from corecycler.profiles.results import find_result, list_results
 from corecycler.smu.commands import SMUCommandSet, detect_generation, get_commands
@@ -59,7 +60,7 @@ class SMUTab(QWidget):
         return self._smu
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        layout = page_layout(self, (9, 9, 9, 9))
 
         # profile banner (shown when CO offsets are loaded from a tuner session)
         self._profile_banner = QLabel("")
@@ -97,6 +98,7 @@ class SMUTab(QWidget):
         self._table.setHorizontalHeaderLabels(["Core", "CCD", "Current CO", "New CO", "Apply"])
         resizable_columns(self._table)
         self._table.setAlternatingRowColors(True)
+        fit_to_contents(self._table, "co.cores")
         co_layout.addWidget(self._table)
 
         # bulk actions
@@ -195,6 +197,7 @@ class SMUTab(QWidget):
         co_layout.addWidget(warn)
 
         layout.addWidget(co_group)
+        layout.addStretch(1)
 
         self._spinboxes: dict[int, QSpinBox] = {}  # core_id -> spinbox
 
