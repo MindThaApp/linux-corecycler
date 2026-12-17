@@ -20,6 +20,14 @@
     the limit is never below a CPU's minimum, and a limit the driver does not
     honour is lifted again, leaving the CPUs uncapped).
 
+* the profile's per-core Curve Optimizer, when the app's own SMU driver can set
+  it on this chip, is left out of ZenSMU's boot profile and kept in the conf
+  instead (CORE_CO, core:offset pairs the root helper checks against the chip's
+  CO range). The same units send it through the app's driver (each SMU command
+  checked again by the helper) and, in trust mode, record it in the CO shadow,
+  so the app's periodic re-apply holds the same values; after sleep the shadow
+  is sent again.
+
 Every file carries the CoreCycler marker; foreign files are never touched.
 """
 
@@ -53,6 +61,8 @@ class BootProfileStatus(NamedTuple):
     igpu_mhz: int | None = None
     core_mhz: dict[int, int] | None = None  # per-core limits kept for boot; None: no CORE_MAX_MHZ line
     core_invalid: bool = False  # the CORE_MAX_MHZ line cannot be read: per-core limits are left alone
+    core_co: dict[int, int] | None = None  # per-core CO the app's driver applies at boot; None: no CORE_CO line
+    co_invalid: bool = False  # the CORE_CO line cannot be read: the CO is left alone
 
 
 def units(python: str, pythonpath: str, owner: str) -> dict[str, str]:
@@ -61,9 +71,34 @@ def units(python: str, pythonpath: str, owner: str) -> dict[str, str]:
 
 
 def conf_text(
-    name: str, source: Path | str, cpu_mhz: int | None, igpu_mhz: int | None, core_mhz: str | None = None
+    name: str,
+    source: Path | str,
+    cpu_mhz: int | None,
+    igpu_mhz: int | None,
+    core_mhz: str | None = None,
+    core_co: str | None = None,
+    co_range: tuple[int, int] | None = None,
 ) -> str:
-    return templates.boot_conf_text(name, str(source), cpu_mhz, igpu_mhz, core_mhz)
+    return templates.boot_conf_text(name, str(source), cpu_mhz, igpu_mhz, core_mhz, core_co, co_range)
+
+
+def co_field(core_co: dict[int, int] | None) -> str:
+    """``0:-10,3:-5`` for the boot conf ("" for none)."""
+    return ",".join(f"{c}:{v}" for c, v in sorted((core_co or {}).items()))
+
+
+_CO_LINE = re.compile(r"[0-9]{1,3}:-?[0-9]{1,3}(,[0-9]{1,3}:-?[0-9]{1,3}){0,255}")
+
+
+def _parse_co(text: str | None) -> tuple[dict[int, int] | None, bool]:
+    """(offsets, invalid) from a CORE_CO value; (None, False) without the line."""
+    if text is None:
+        return None, False
+    if not _CO_LINE.fullmatch(text):
+        return None, True
+    pairs = [p.partition(":") for p in text.split(",")]
+    co = {int(c): int(v) for c, _, v in pairs}
+    return (co, False) if len(co) == len(pairs) else (None, True)
 
 
 def core_field(core_mhz: dict[int, int] | None) -> str:
@@ -100,8 +135,16 @@ def parse_conf(text: str) -> BootProfileStatus:
         return n if n is not None and MIN_MHZ <= n <= MAX_MHZ else None
 
     cores, bad = _parse_cores(val("CORE_MAX_MHZ"))
+    co, co_bad = _parse_co(val("CORE_CO"))
     return BootProfileStatus(
-        val("PROFILE") or None, val("SOURCE") or None, num("CPU_CLOCK_MAX_MHZ"), num("IGPU_MAX_MHZ"), cores, bad
+        val("PROFILE") or None,
+        val("SOURCE") or None,
+        num("CPU_CLOCK_MAX_MHZ"),
+        num("IGPU_MAX_MHZ"),
+        cores,
+        bad,
+        co,
+        co_bad,
     )
 
 
@@ -158,6 +201,8 @@ class BootProfile(SystemdManaged):
         owner: str,
         core_mhz: dict[int, int] | None = None,
         has_co: bool = False,
+        core_co: dict[int, int] | None = None,
+        co_range: tuple[int, int] | None = None,
     ) -> tuple[bool, str]:
         """Record the boot profile and install its clock units: one helper run (one password)."""
         return self._batched(
@@ -171,6 +216,8 @@ class BootProfile(SystemdManaged):
                 owner=owner,
                 core_mhz=core_mhz,
                 has_co=has_co,
+                core_co=core_co,
+                co_range=co_range,
             )
         )
 
@@ -186,11 +233,15 @@ class BootProfile(SystemdManaged):
         owner: str,
         core_mhz: dict[int, int] | None = None,
         has_co: bool = False,
+        core_co: dict[int, int] | None = None,
+        co_range: tuple[int, int] | None = None,
     ) -> tuple[bool, str]:
         """``core_mhz``: the profile's per-core limits, copied into the conf
         (the units apply that copy at boot). ``has_co``: the profile sets a CPU
         Curve Optimizer; the units then also run, so the per-core set in force
-        comes back after sleep."""
+        comes back after sleep. ``core_co``: per-core CO offsets the units send
+        through the app's own SMU driver at boot (``co_range``: the chip's
+        range; the root helper checks them against its own)."""
         if not name or "\n" in name or "\n" in str(source):
             return False, "Invalid profile name"
         if cpu_mhz is not None and (
@@ -200,13 +251,16 @@ class BootProfile(SystemdManaged):
         for p in self._all_paths():
             if (p.exists() or p.is_symlink()) and not self._ours(p):
                 return False, f"{p} exists and is not managed by ZenWatt; not overwriting"
-        cores = core_field(core_mhz)
-        if cores and self.helper_too_old():
+        if any(isinstance(v, bool) or not isinstance(v, int) for kv in (core_co or {}).items() for v in kv):
+            return False, "Per-core Curve Optimizer offsets must be whole numbers"
+        cores, co = core_field(core_mhz), co_field(core_co)
+        if (cores or co) and self.helper_too_old():
             return False, HELPER_TOO_OLD
-        clock_units = cpu_mhz is not None or has_co or bool(cores)
-        conf = (name, str(source), _num(cpu_mhz), _num(igpu_mhz), *((cores,) if cores else ()))
+        clock_units = cpu_mhz is not None or has_co or bool(cores) or bool(co)
+        tail = (cores, co) if co else (cores,) if cores else ()
+        conf = (name, str(source), _num(cpu_mhz), _num(igpu_mhz), *tail)
         try:
-            conf_text(*conf[:2], cpu_mhz, igpu_mhz, cores or None)
+            conf_text(*conf[:2], cpu_mhz, igpu_mhz, cores or None, co or None, co_range)
             if clock_units:
                 units(python, pythonpath, owner)
         except ValueError as e:
@@ -229,6 +283,7 @@ class BootProfile(SystemdManaged):
                 return False, f"systemctl {args[0]} failed: {err}"
         what = [f"CPU clock limit {cpu_mhz} MHz"] if cpu_mhz is not None else []
         what += [f"{len(core_mhz or {})} per-core clock limit(s)"] if cores else []
+        what += [f"Curve Optimizer on {len(core_co or {})} core(s)"] if co else []
         return True, (" and ".join(what) or "Per-core clock limits in force") + " at boot and after sleep"
 
     def disable(self) -> tuple[bool, str]:
@@ -276,15 +331,63 @@ def summary_text(boot: BootProfileStatus, igpu=None, zensmu_on: bool | None = No
     return "At boot: " + " \u00b7 ".join(bits)
 
 
-def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> int:
-    """``apply`` (boot) or ``resume``: hold the boot profile's CPU clock limits.
+def _boot_smu():
+    """The app's own SMU driver as the app builds it (trust mode from the
+    user's settings), or None when per-core CO cannot go through it here."""
+    from corecycler.profiles.workload import app_co, cli_smu
+
+    smu = cli_smu()
+    return smu if app_co(smu) else None
+
+
+def apply_co(mode: str, boot: BootProfileStatus, smu_factory=_boot_smu) -> int:
+    """Per-core CO of the boot profile through the app's own SMU driver.
+
+    At boot the offsets kept in the conf are sent (every SMU command goes
+    through the helper's own checks) and the trust-mode shadow records them,
+    so the app's periodic re-apply holds the same values. After sleep the
+    shadow (what was in force before sleep) is sent again. 0, else 1."""
+    if boot.co_invalid:
+        log.error("The per-core Curve Optimizer line of the boot profile cannot be read; CO left as it is.")
+        return 1
+    if not boot.core_co:
+        return 0
+    smu = smu_factory()
+    if smu is None:
+        log.error("Per-core Curve Optimizer not applied: the app's SMU driver cannot set it on this machine")
+        return 1
+    if mode == "resume":
+        if not smu.trust_writes:
+            log.info("after sleep: CO is read back from the chip; nothing recorded to send again")
+            return 0
+        if not smu.reapply_shadow():
+            log.error("after sleep: the SMU rejected one or more CO offsets")
+            return 1
+        log.info("Curve Optimizer in force before sleep sent again: %s", smu.shadow_offsets())
+        return 0
+    values = dict(boot.core_co)
+    try:
+        failed = set(smu.set_co_offsets(values))
+    except ValueError as e:
+        log.error("Per-core Curve Optimizer not applied: %s", e)
+        return 1
+    written = {c: v for c, v in values.items() if c not in failed}
+    if written:  # trust mode: the shadow holds exactly what the chip took (no-op otherwise)
+        smu.remember_co({**smu.shadow_offsets(), **written})
+    if failed:
+        log.error("The SMU did not take the CO offset of core(s) %s", ", ".join(map(str, sorted(failed))))
+        return 1
+    log.info("Curve Optimizer on %d core(s) from boot profile %s", len(written), boot.name)
+    return 0
+
+
+def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None, smu_factory=_boot_smu) -> int:
+    """``apply`` (boot) or ``resume``: hold the boot profile's CPU clock limits
+    and its per-core Curve Optimizer (apply_co).
 
     At boot the per-core set is the copy kept in the conf at "Use at boot";
     after sleep it is the set that was in force before sleep (the record).
     A conf whose per-core line cannot be read leaves per-core limits alone."""
-    from corecycler.engine import freq_cap
-    from corecycler.power import core_limits
-
     if len(argv) != 1 or argv[0] not in ("apply", "resume"):
         print("usage: python -m corecycler.power.boot_profile apply|resume", file=sys.stderr)
         return 2
@@ -292,8 +395,16 @@ def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> 
     if boot.name is None:
         log.info("no CPU clock limit in the boot profile")
         return 0
+    rc = _apply_clock(argv[0], boot, capper)
+    return max(rc, apply_co(argv[0], boot, smu_factory))
+
+
+def _apply_clock(mode: str, boot: BootProfileStatus, capper=None) -> int:
+    from corecycler.engine import freq_cap
+    from corecycler.power import core_limits
+
     capper = capper or freq_cap.FreqCapper()
-    if argv[0] == "apply" and freq_cap.recorded_earlier_boot(capper):
+    if mode == "apply" and freq_cap.recorded_earlier_boot(capper):
         # Caps recorded before this boot are not live any more: put the
         # originals back first, so the limit records true originals.
         note = freq_cap.restore_stale(capper)
@@ -307,7 +418,7 @@ def run(argv: list[str], capper=None, boot: BootProfileStatus | None = None) -> 
             rc = 1
         else:
             log.info("CPU clock limit %d MHz from boot profile %s", boot.cpu_mhz, boot.name)
-    if argv[0] == "resume":
+    if mode == "resume":
         cores, source = core_limits.current(capper), "before sleep"
     elif boot.core_invalid:
         log.error("%s Per-core limits left as they are.", core_limits.INVALID)

@@ -297,6 +297,17 @@ class ZenSmu:
         return True, "Profile matches live state" if not diffs else f"{len(diffs)} difference(s): {diffs}"
 
 
+def _helper_current() -> bool:
+    """The installed helper is this app's (an older one has no zensmu-persist-save)."""
+    from corecycler import access
+
+    try:
+        return not access.detect().update_available
+    except Exception as e:  # unknown: the older command, as before
+        log.info("hardware access state unreadable: %s", e)
+        return False
+
+
 def helper_write_argv(args: list[str]) -> tuple[list[str], str | None] | None:
     """``zensmu <args>`` as a root helper command and its stdin, or None when
     not needed (root, or the hardware access setup is not done: then zensmu
@@ -320,6 +331,14 @@ def helper_write_argv(args: list[str]) -> tuple[list[str], str | None] | None:
         except (OSError, UnicodeDecodeError):
             text = ""  # the helper refuses an empty profile with a clear message
         return helper_argv(role, "zensmu-profile-apply", *flags), text
+    if args[:3] == ["persist", "save", "--from"] and len(args) > 3 and _helper_current():
+        # The profile itself goes on stdin, so ZenSMU keeps exactly that file for boot.
+        flags = list(dict.fromkeys(a for a in args[4:] if a in ("--enable", "--allow-extreme")))
+        try:
+            text = Path(args[3]).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = ""  # the helper refuses an empty profile with a clear message
+        return helper_argv("admin", "zensmu-persist-save", *flags), text
     if args[:1] == ["persist"] and len(args) > 1:
         return helper_argv("admin", "zensmu-persist", args[1]), None
     return helper_argv(role, "zensmu", *args), None

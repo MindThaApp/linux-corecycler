@@ -905,6 +905,24 @@ def cli_list() -> int:
     return 0
 
 
+def cli_smu() -> RyzenSMU | None:
+    """The app's own SMU driver as the GUI builds it (trust mode from the
+    settings), so per-core CO from the CLI goes the same way; None when it is
+    unavailable (ZenSMU then writes it, as before)."""
+    from corecycler.cli import _build_smu
+    from corecycler.config.settings import load_settings, trust_co_writes_enabled
+    from corecycler.engine.topology import detect_topology
+
+    try:
+        topology = detect_topology()
+        if topology is None or not topology.cores:
+            return None
+        return _build_smu(topology, trust_writes=trust_co_writes_enabled(load_settings()))
+    except Exception as e:  # no driver: per-core CO stays with ZenSMU
+        log.info("SMU driver unavailable: %s", e)
+        return None
+
+
 def cli_apply(name: str, allow_unproven: bool = False) -> int:
     """Apply a stored profile by name; exit code 0 on success."""
     prof = get_profile(name)
@@ -915,7 +933,16 @@ def cli_apply(name: str, allow_unproven: bool = False) -> int:
 
     zen, ig = ZenSmu(), IgpuClock()
     cur, card = current_state(zen, ig)
-    rep = apply(prof, zen, ig, list_results(), allow_unproven=allow_unproven, current=cur, card_max_mhz=card)
+    rep = apply(
+        prof,
+        zen,
+        ig,
+        list_results(),
+        allow_unproven=allow_unproven,
+        current=cur,
+        card_max_mhz=card,
+        smu=cli_smu(),
+    )
     print(rep.message)
     if rep.ok:
         from corecycler.power import igpu_boot

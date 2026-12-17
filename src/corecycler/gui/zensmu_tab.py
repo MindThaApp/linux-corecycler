@@ -1057,9 +1057,17 @@ class ZenSmuTab(QWidget):
         if err:
             self._say(f"Not set: {err}")
             return
-        args = ["persist", "save", "--from", str(path), "--enable"]
+        smu = self._smu() if self._smu is not None else None
+        co, co_err = zenwatt_profile.boot_co(path, smu)
+        if co_err:
+            self._say(f"Not set: {co_err}")
+            return
         extreme = self._extreme.isChecked()
-        ok, plan = self._zen.run_write(args, allow_extreme=extreme, preview=True)
+        with tempfile.TemporaryDirectory(prefix="zenwatt-boot-") as tmp:
+            # Per-core CO the app's own driver applies at boot stays out of ZenSMU's profile.
+            zen_path = zenwatt_profile.zensmu_boot_copy(path, Path(tmp)) if co else path
+            preview = ["persist", "save", "--from", str(zen_path), "--enable"]
+            ok, plan = self._zen.run_write(preview, allow_extreme=extreme, preview=True)
         if not ok:
             self._say(plan)
             return
@@ -1071,6 +1079,11 @@ class ZenSmuTab(QWidget):
             )
         else:
             text += f"From its ZenWatt settings: {_extras_text(extras)}, kept at boot and after sleep.\n\n"
+        if co:
+            text += (
+                f"Its per-core Curve Optimizer ({len(co)} cores) is applied at boot and after sleep by this app's "
+                "own SMU driver, not by ZenSMU.\n\n"
+            )
         if stock_panel is not None:
             text += (
                 "Stock at boot makes no power writes: this PC's firmware default stays in force. "
@@ -1088,7 +1101,7 @@ class ZenSmuTab(QWidget):
             new_fmax = extras.cpu_clock_limit_mhz
 
         def write() -> bool:
-            nonlocal path, args
+            nonlocal path
             if QMessageBox.question(self, "Use at boot", text) != QMessageBox.StandardButton.Yes:
                 return False
             if stock_panel is not None:  # confirmed: now the real files, once
@@ -1096,7 +1109,6 @@ class ZenSmuTab(QWidget):
                 if real is None:
                     return False
                 path = real
-                args = ["persist", "save", "--from", str(path), "--enable"]
             try:
                 from corecycler.service_install import current_spec
 
@@ -1107,11 +1119,14 @@ class ZenSmuTab(QWidget):
             keep = self._igpu_check.value()
             res = zenwatt_profile.set_boot(
                 path,
-                lambda: self._zen.run_write(args, allow_extreme=extreme),
+                lambda src=None: self._zen.run_write(
+                    ["persist", "save", "--from", str(src or path), "--enable"], allow_extreme=extreme
+                ),
                 self._igpu_boot,
                 self._boot_profile,
                 spec,
                 keep,
+                smu=smu,
             )
             if res.failed and res.failed[1] == HELPER_TOO_OLD:
                 self._offer_access_update(HELPER_TOO_OLD)

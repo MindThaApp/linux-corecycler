@@ -137,7 +137,7 @@ class SystemdManaged:
                 raise OSError(f"could not install the {kind} files: {err}")
             return
         try:
-            files = templates.render(kind, list(fields))
+            files = templates.render(kind, list(fields), self._root)
         except ValueError as e:
             raise OSError(str(e)) from e
         for rel, text, mode in files:
