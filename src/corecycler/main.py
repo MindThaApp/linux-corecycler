@@ -411,11 +411,12 @@ def main() -> int:
         app.setWindowIcon(QIcon(str(icon_path)))
 
     from corecycler.config import tools
+    from corecycler.config.settings import load_settings
     from corecycler.gui import style
     from corecycler.gui.main_window import MainWindow
 
     app.setStyle("Fusion")
-    style.follow(app)
+    style.follow(app, load_settings().theme)
 
     tools.load_configured_paths()
 

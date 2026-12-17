@@ -14,6 +14,7 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -320,8 +321,31 @@ class MainWindow(QMainWindow):
         self._panic_btn.clicked.connect(self._panic)
         row.addWidget(self._panic_btn)
 
+        self._build_theme_picker(row)
+
         self._tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._update_safety_buttons()
+
+    def _build_theme_picker(self, row: QHBoxLayout) -> None:
+        from corecycler.gui import style
+
+        picker = QComboBox()
+        picker.setToolTip("Colour theme")
+        for theme_id, label, tip in style.theme_choices():
+            picker.addItem(label, theme_id)
+            picker.setItemData(picker.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        picker.setCurrentIndex(max(0, picker.findData(style.active_theme())))
+        picker.currentIndexChanged.connect(lambda _i: self._on_theme_picked(picker.currentData()))
+        row.addWidget(picker)
+        self._theme_picker = picker
+
+    def _on_theme_picked(self, theme_id: str) -> None:
+        from corecycler.gui import style
+
+        style.apply_theme(QApplication.instance(), theme_id)
+        current = load_settings()
+        current.theme = theme_id
+        save_settings(current)
 
     def _panic(self) -> None:
         """Emergency: no confirmation. Stops tuning, then every undervolt and
