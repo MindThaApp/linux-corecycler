@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -44,7 +45,7 @@ from PySide6.QtWidgets import (
 
 from corecycler.config.paths import mkdir_for_user, user_home
 from corecycler.gui import access_dialog
-from corecycler.gui.style import theme
+from corecycler.gui.style import button_qss, theme
 from corecycler.gui.widgets import limit_hint
 from corecycler.gui.zensmu_tab import (
     _APU_FIELDS,
@@ -81,14 +82,12 @@ RUN_ACTIVE = "A tuning, stress or check run is open (paused counts). Stop the ru
 _btn = ZenSmuTab._button  # shared button helper
 
 
-def separate(row: QHBoxLayout) -> None:
-    """A thin vertical line between two groups of buttons."""
-    line = QFrame()
-    line.setFrameShape(QFrame.Shape.VLine)
-    line.setFrameShadow(QFrame.Shadow.Sunken)
-    row.addSpacing(6)
-    row.addWidget(line)
-    row.addSpacing(6)
+def _action_group(title: str) -> tuple[QGroupBox, QHBoxLayout]:
+    """A captioned frame for one group of buttons; the layout is the row to fill."""
+    box = QGroupBox(title)
+    row = QHBoxLayout(box)
+    row.setSpacing(6)
+    return box, row
 
 
 def equalize(row: QHBoxLayout) -> None:
@@ -351,7 +350,24 @@ class ProfilesPanel(QGroupBox):
         """Re-read results and profiles whenever the panel comes into view,
         so ones saved elsewhere (another tab, the tuner, the command line) appear."""
         super().showEvent(event)
+        self._uniform_buttons()  # the tab adds its boot buttons after the panel is built
         self.reload(self._current_name(), keep_edits=True)  # unsaved edits survive a tab switch
+
+    def _style_actions(self) -> None:
+        """Apply is the primary action, Delete the destructive one."""
+        self._apply_btn.setStyleSheet(button_qss(theme.BTN_GREEN))
+        self._delete_btn.setStyleSheet(button_qss(theme.BTN_RED))
+
+    def _uniform_buttons(self) -> None:
+        """Every action button gets the width of the widest label (the height is already equal)."""
+        btns = [b for b in self.findChildren(QPushButton) if b.parent() is not None and b.parent().parent() is self]
+        btns = [b for b in btns if isinstance(b.parent(), QGroupBox)]
+        for b in btns:
+            b.setMinimumWidth(0)
+        if btns:
+            w = max(b.sizeHint().width() for b in btns)
+            for b in btns:
+                b.setMinimumWidth(w)
 
     # --- background helper ---------------------------------------------------
 
@@ -415,19 +431,12 @@ class ProfilesPanel(QGroupBox):
         self._list.currentIndexChanged.connect(self._on_profile_chosen)
         prow.addWidget(self._list, 1)
         v.addLayout(prow)
-        row = QHBoxLayout()
+        box_apply, row = _action_group("Apply")
         self._apply_btn = _btn(
             "Apply",
             "Apply the selected profile now: shows the planned steps, asks, then writes them. "
             "Unsaved edits are saved first (you are asked). Settings the profile does not set stay as they are.",
             self._apply,
-            row,
-        )
-        self._save_btn = _btn(
-            "Save",
-            "Save the editor values into the selected profile (nothing changes on the chip). A changed name "
-            "renames the profile.",
-            self._save,
             row,
         )
         self._try_btn = _btn(
@@ -437,11 +446,18 @@ class ProfilesPanel(QGroupBox):
             self._try_now,
             row,
         )
-        separate(row)
+        self._save_btn = _btn(
+            "Save",
+            "Save the editor values into the selected profile (nothing changes on the chip). A changed name "
+            "renames the profile.",
+            self._save,
+            row,
+        )
+        row.addStretch()
+        box_boot, row = _action_group("Boot")
         # The tab adds Use at boot, Stop at boot and the iGPU re-check here.
-        self.boot_row = row
-        v.addLayout(row)
-        row = QHBoxLayout()
+        self.boot_row = row  # the tab ends this row with its own stretch
+        box_manage, row = _action_group("Manage")
         _btn("New", "Create a new profile from the editor values.", self._new, row)
         self._dup_btn = _btn("Duplicate", "Copy the selected profile to a new name.", self._duplicate, row)
         self._rename_btn = _btn(
@@ -458,7 +474,8 @@ class ProfilesPanel(QGroupBox):
             self._delete,
             row,
         )
-        separate(row)
+        row.addStretch()
+        box_files, row = _action_group("Files")
         self._import_btn = _btn(
             "Import",
             "Add a profile from a .zenwatt-profile.zip or a ZenSMU .toml. It is validated first, saved under a "
@@ -470,9 +487,16 @@ class ProfilesPanel(QGroupBox):
             "Export", "Write the selected profile and its settings file to one .zenwatt-profile.zip.", self._export, row
         )
         _btn("Open folder", f"Open {self._dir} in the file manager.", self._open_folder, row)
-        equalize(row)
         row.addStretch()
-        v.addLayout(row)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        for bx, r, c in ((box_apply, 0, 0), (box_boot, 0, 1), (box_manage, 1, 0), (box_files, 1, 1)):
+            grid.addWidget(bx, r, c)
+            grid.setColumnStretch(c, 1)
+        v.addLayout(grid)
+        self._style_actions()
+        self._uniform_buttons()
 
         # Everything below the action rows scrolls on its own; the results, the profile
         # list and both button rows above stay in view.

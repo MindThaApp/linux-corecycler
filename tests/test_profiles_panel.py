@@ -558,7 +558,9 @@ def _row_texts(layout):
 
 
 def test_button_rows_and_no_bottom_save(panel):
-    assert _row_texts(panel.boot_row) == ["Apply", "Save", "Try now", "|"]
+    assert _row_texts(panel.boot_row) == []  # the tab adds the boot buttons
+    apply_row = panel._apply_btn.parentWidget().layout()
+    assert _row_texts(apply_row) == ["Apply", "Try now", "Save"]
     box = panel._editor_box
     assert not box.isAncestorOf(panel._save_btn) and not box.isAncestorOf(panel._try_btn)
     texts = [b.text() for b in box.findChildren(__import__("PySide6.QtWidgets").QtWidgets.QPushButton)]
@@ -982,3 +984,26 @@ def test_dropdown_follows_new_duplicate_rename_delete(panel, tmp_path):
     with patch(Q, return_value=YES), patch("corecycler.gui.profiles_panel.zenwatt_profile.trash", trash):
         panel._delete()
     assert panel._list.findData("Calm") < 0 and panel._current_name() is not None
+
+
+@pytest.mark.parametrize("width", [1000, 1280])
+def test_settings_fit_without_horizontal_scroll(panel, width):
+    from PySide6.QtWidgets import QApplication
+
+    panel.resize(width, 900)
+    panel.show()
+    QApplication.processEvents()
+    scroll = panel._settings_scroll
+    assert scroll.widget().minimumSizeHint().width() <= scroll.viewport().width()
+    assert not scroll.horizontalScrollBar().isVisible()
+    panel.hide()
+
+
+def test_action_buttons_share_one_size(panel):
+    from PySide6.QtWidgets import QApplication
+
+    panel.show()
+    QApplication.processEvents()
+    btns = [panel._apply_btn, panel._save_btn, panel._try_btn, panel._delete_btn, panel._import_btn]
+    assert len({b.minimumWidth() for b in btns}) == 1
+    panel.hide()
