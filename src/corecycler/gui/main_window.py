@@ -11,16 +11,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QStatusBar,
+    QSystemTrayIcon,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -109,6 +112,8 @@ class MainWindow(QMainWindow):
         self._topology: CPUTopology | None = None
         self._worker: TestWorker | None = None
         self._closing = False
+        self._tray: QSystemTrayIcon | None = None
+        self._quitting = False
         self._test_start_time: float = 0
         self._hwmon = HWMonReader()
         self._msr = MSRReader()
@@ -163,6 +168,7 @@ class MainWindow(QMainWindow):
         self._setup_status_bar()
         self._init_trust_mode()
         self._setup_timer()
+        self._setup_tray()
 
         self.resize(self._settings.window_width, self._settings.window_height)
 
@@ -320,8 +326,78 @@ class MainWindow(QMainWindow):
         self._panic_btn.clicked.connect(self._panic)
         row.addWidget(self._panic_btn)
 
+        self._tray_check = QCheckBox("Keep in top bar")
+        self._tray_check.setToolTip(
+            "Keep running in the top bar when the window is closed,\nso the desktop widget and alerts stay on"
+        )
+        self._tray_check.setChecked(self._settings.keep_running_in_tray)
+        self._tray_check.toggled.connect(self._set_keep_in_tray)
+        row.addWidget(self._tray_check)
+
         self._tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._update_safety_buttons()
+
+    def _set_keep_in_tray(self, on: bool) -> None:
+        self._settings.keep_running_in_tray = on
+        current = load_settings()
+        current.keep_running_in_tray = on
+        save_settings(current)
+
+    def _setup_tray(self) -> None:
+        """Top-bar icon: keeps the app (and its desktop widget) alive when the window closes."""
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.quit_app)
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon = QApplication.windowIcon()
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("ZenWatt")
+        menu = QMenu(self)
+        menu.addAction("Open ZenWatt", self.show_window)
+        self._tray_widget_action = QAction("Show widget", menu)
+        self._tray_widget_action.setCheckable(True)
+        self._tray_widget_action.triggered.connect(self._tray_toggle_widget)
+        menu.addAction(self._tray_widget_action)
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit_app)
+        menu.aboutToShow.connect(self._sync_tray_menu)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        self._tray_menu = menu
+        self._tray = tray
+        QApplication.setQuitOnLastWindowClosed(False)
+        tray.show()
+
+    def _sync_tray_menu(self) -> None:
+        visible = self._hw_monitor_tab.controller.overlay.isVisible()
+        self._tray_widget_action.setChecked(visible)
+        self._tray_widget_action.setText("Hide widget" if visible else "Show widget")
+
+    def _tray_toggle_widget(self, checked: bool) -> None:
+        self._hw_monitor_tab.controller.set_widget_visible(checked)
+        self._sync_tray_menu()
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.show_window()
+
+    def show_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self) -> None:
+        """Real quit: the normal close path, with its prompts; cancelling keeps the app running."""
+        self._quitting = True
+        if not self.isVisible():
+            self.show_window()
+        if self.close():
+            if self._tray is not None:
+                self._tray.hide()
+            QApplication.quit()
+        else:
+            self._quitting = False
 
     def _panic(self) -> None:
         """Emergency: no confirmation. Stops tuning, then every undervolt and
@@ -1122,7 +1198,23 @@ class MainWindow(QMainWindow):
         log.info("auto-resume: resuming session %d (%s)", session.id, session.status)
         self._tuner_tab._resume_session(session.id)
 
+    def _tell_still_running(self) -> None:
+        current = load_settings()
+        if current.tray_notice_shown:
+            return
+        current.tray_notice_shown = True
+        save_settings(current)
+        self._settings.tray_notice_shown = True
+        from corecycler.vendor.corex.app.alerts import notify
+
+        notify("ZenWatt", "ZenWatt is still running in the top bar", self._tray)
+
     def closeEvent(self, event) -> None:
+        if not self._quitting and self._tray is not None and self._settings.keep_running_in_tray:
+            event.ignore()
+            self.hide()
+            self._tell_still_running()
+            return
         # Unsaved profile edits: save, discard or keep editing before anything else.
         panel = getattr(getattr(self, "_zensmu_tab", None), "_workload_panel", None)
         if panel is not None and not panel.confirm_close():
