@@ -652,3 +652,11 @@ def test_log_refused_and_failed(panel, caplog):
         panel._apply()
     assert "failed" in caplog.text and "card said no" in caplog.text
     assert "card said no" in panel._status.text()
+
+
+def test_every_button_and_checkbox_has_a_tooltip(panel):
+    from PySide6.QtWidgets import QCheckBox, QPushButton, QToolButton
+
+    kinds = (QPushButton, QCheckBox, QToolButton)
+    missing = [w.text() for k in kinds for w in panel.findChildren(k) if not w.toolTip().strip()]
+    assert missing == []

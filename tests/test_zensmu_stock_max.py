@@ -122,3 +122,17 @@ def test_stock_beside_not_set_box(isolated):
     assert rows["ppt"].note.text() == "Stock 160 W"
     assert rows["stapm_time"].note.text() == "Stock ?"
     assert rows["scalar"].note.text() == "Stock 1x"
+
+
+def test_every_button_checkbox_and_spin_box_in_the_tab_has_a_tooltip():
+    from PySide6.QtWidgets import QAbstractSpinBox, QCheckBox, QPushButton, QToolButton
+
+    tab = _tab()
+    kinds = (QPushButton, QCheckBox, QToolButton)
+    buttons = [w.text() for k in kinds for w in tab.findChildren(k) if not w.toolTip().strip()]
+    spins = [w.accessibleName() or w.prefix() for w in tab.findChildren(QAbstractSpinBox) if not w.toolTip().strip()]
+    assert buttons == [] and spins == []
+    names = {w.text() for k in kinds for w in tab.findChildren(k)}
+    for label in ("Apply", "Save", "Try now", "Use at boot", "Stop at boot", "Change", "Stop re-applying",
+                  "Allow extreme values", "Fill weak", "Clear limits", "Stock", "Max"):  # fmt: skip
+        assert label in names

@@ -459,7 +459,10 @@ class ZenSmuTab(QWidget):
 
         bottom = QHBoxLayout()
         self._extreme = QCheckBox("Allow extreme values")
-        self._extreme.setToolTip("Passes --allow-extreme to zensmu, lifting its conservative soft limits.")
+        self._extreme.setToolTip(
+            "Let values past zensmu's conservative soft limits through (--allow-extreme). While checked, every "
+            "write asks for the admin password; STAPM, Slow and Fast above 100 W are allowed even when it is off."
+        )
         bottom.addWidget(self._extreme)
         self._status = QLabel("")
         self._status.setWordWrap(True)
@@ -719,6 +722,7 @@ class ZenSmuTab(QWidget):
         for band in SHAPER_BANDS:
             sp = _Spin(-50, 50)
             self._sh_band[band] = sp
+            sp.setToolTip(f"Margin for the {band} temperature band of the chosen tier (Apply tier writes it).")
             row2.addWidget(QLabel(band))
             row2.addWidget(sp)
         self._sh_tier_btn = self._button(
