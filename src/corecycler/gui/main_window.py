@@ -1074,6 +1074,11 @@ class MainWindow(QMainWindow):
         self._tuner_tab._resume_session(session.id)
 
     def closeEvent(self, event) -> None:
+        # Unsaved profile edits: save, discard or keep editing before anything else.
+        panel = getattr(getattr(self, "_zensmu_tab", None), "_workload_panel", None)
+        if panel is not None and not panel.confirm_close():
+            event.ignore()
+            return
         # Check if ANYTHING is running (manual test OR tuner OR memory stress)
         self._closing = True
         manual_running = self._worker and self._worker.isRunning()

@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -131,9 +132,10 @@ _UNREADABLE = ("stapm_time", "slow_time", "tdc_soc", "edc_soc", "apu_skin", "dgp
 _FIELDS = (
     ("stapm", "stapm_w", "", "apu_dptc"),
     ("slow", "slow_w", "", "apu_dptc"),
+    ("apu_slow", "apu_slow_w", "", "apu_dptc"),
     ("fast", "fast_w", "", "apu_dptc"),
+    ("ppt", "ppt_w", "", "pbo_limits"),
     ("fmax", "fmax_mhz", "", "fmax_boost_limit"),
-    ("apu_slow", "apu_slow_w", "power", "apu_dptc"),
     ("tdc_soc", "tdc_soc_a", "power", "apu_dptc"),
     ("edc_soc", "edc_soc_a", "power", "apu_dptc"),
     ("stapm_time", "stapm_time_s", "time", "apu_dptc"),
@@ -141,13 +143,12 @@ _FIELDS = (
     ("apu_skin", "apu_skin_c", "time", "apu_dptc"),
     ("dgpu_skin", "dgpu_skin_c", "time", "apu_dptc"),
     ("tctl", "tctl_c", "time", "pbo_limits"),
-    ("ppt", "ppt_w", "pbo", "pbo_limits"),
     ("tdc", "tdc_a", "pbo", "pbo_limits"),
     ("edc", "edc_a", "pbo", "pbo_limits"),
     ("scalar", "scalar", "pbo", "pbo_scalar"),
 )
 _SPEC = {f[0]: f[1:] for f in _APU_FIELDS} | {f[0]: f[1:6] for f in _PBO_FIELDS}  # key -> label, lo, hi, unit, tip
-_LABELS = {"tctl": "Tjmax", "fmax": "Fmax"}
+_LABELS = {"tctl": "Tjmax", "fmax": "Fmax", "apu_slow": "APU slow PPT", "ppt": "PBO PPT"}
 _EXTRA_TIP = {
     "ppt": " On this chip PPT is the same limit as Fast PPT; set one of them, or both to the same value.",
     "fmax": " Below the firmware floor, a Linux clock limit holds the lower clock.",
@@ -160,6 +161,22 @@ _SECTIONS = (
     ("core_limits", "Per-core limits"),
     ("co", "Curve Optimizer results"),
 )
+
+
+def _confirm_unsaved(parent, name: str) -> str:
+    """Ask what to do with unsaved edits: "save", "discard" or "cancel" (tests patch this)."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("Unsaved changes")
+    box.setText(f"{name} has unsaved changes.")
+    save = box.addButton("Save", QMessageBox.ButtonRole.AcceptRole)
+    discard = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(save)
+    box.setEscapeButton(cancel)
+    box.exec()
+    clicked = box.clickedButton()
+    return "save" if clicked is save else "discard" if clicked is discard else "cancel"
 
 
 class _OptSpin(QSpinBox):
@@ -308,6 +325,8 @@ class ProfilesPanel(QGroupBox):
         self._core_edits: dict[int, int | None] = {}  # cores the user changed (None: limit removed)
         self._core_cleared = False  # Clear limits was pressed since the profile was loaded
         self._loading = False
+        self._asking = False  # the unsaved-changes dialog is open
+        self._goto: str | None = None  # profile to show once a save-then-switch reload lands
         self._build()
         self._track_edits()
         self._timer = QTimer(self)
@@ -320,7 +339,7 @@ class ProfilesPanel(QGroupBox):
         """Re-read results and profiles whenever the panel comes into view,
         so ones saved elsewhere (another tab, the tuner, the command line) appear."""
         super().showEvent(event)
-        self.reload(self._current_name())
+        self.reload(self._current_name(), keep_edits=True)  # unsaved edits survive a tab switch
 
     # --- background helper ---------------------------------------------------
 
@@ -353,7 +372,7 @@ class ProfilesPanel(QGroupBox):
         self._res_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._res_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._res_table.horizontalHeader().setStretchLastSection(True)
-        self._res_table.setMaximumHeight(160)
+        self._res_table.setMaximumHeight(120)
         v.addWidget(self._res_table)
         row = QHBoxLayout()
         _btn("Rename", "Give the selected tuning result a name of your own.", self._rename_result, row)
@@ -372,8 +391,8 @@ class ProfilesPanel(QGroupBox):
 
         v.addWidget(QLabel("Profiles"))
         self._list = QListWidget()
-        self._list.setMaximumHeight(170)
-        self._list.currentItemChanged.connect(lambda *_: self._load_editor())
+        self._list.setMaximumHeight(130)
+        self._list.currentItemChanged.connect(self._on_profile_chosen)
         v.addWidget(self._list)
         row = QHBoxLayout()
         self._apply_btn = _btn(
@@ -434,6 +453,20 @@ class ProfilesPanel(QGroupBox):
         row.addStretch()
         v.addLayout(row)
 
+        # Everything below the action rows scrolls on its own; the results, the profile
+        # list and both button rows above stay in view.
+        self._settings_scroll = QScrollArea()
+        self._settings_scroll.setWidgetResizable(True)
+        self._settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._settings_scroll.setMinimumHeight(180)
+        scrolled = QWidget()
+        sv = QVBoxLayout(scrolled)
+        sv.setContentsMargins(0, 0, 0, 0)
+        self._settings_scroll.setWidget(scrolled)
+        v.addWidget(self._settings_scroll, stretch=1)
+        v.addWidget(self._status_row())
+        v = sv
+
         self._editor_box = QGroupBox(EDITOR_TITLE)
         self._editor_box.setToolTip(
             "Editing these values only changes the profile. Save stores them; Apply sends the profile "
@@ -467,10 +500,12 @@ class ProfilesPanel(QGroupBox):
         _btn("Remove rule", "Remove the selected rule row.", self._remove_rule, drow)
         _btn("Save rules", "Save the rules and default profile.", self._save_rules, drow)
         v.addLayout(drow)
+
+    def _status_row(self) -> QLabel:
         self._status = QLabel("")
         self._status.setWordWrap(True)
         self._status.setStyleSheet(f"color: {theme.COLOR_MUTED};")
-        v.addWidget(self._status)
+        return self._status
 
     def _build_editor(self, ev: QVBoxLayout) -> None:
         self._now: dict[str, QLabel] = {}
@@ -509,7 +544,7 @@ class ProfilesPanel(QGroupBox):
             self._caps_of[key] = cap
             form = main if not section else self._sections[section].form
             form.addRow(_LABELS.get(key, label), w)
-            if key == "fast":
+            if key == "ppt":
                 self._flat = QCheckBox("Flat power")
                 self._flat.setToolTip("Use the STAPM value for STAPM, slow and fast limits.")
                 self._flat.toggled.connect(self._flat_changed)
@@ -766,7 +801,7 @@ class ProfilesPanel(QGroupBox):
 
     # --- loading ---------------------------------------------------------------
 
-    def reload(self, select: str | None = None) -> None:
+    def reload(self, select: str | None = None, keep_edits: bool = False) -> None:
         def work():
             rows = self._rows() if self._rows else None
             results = res.list_results(base=self._base, rows=rows)
@@ -798,7 +833,8 @@ class ProfilesPanel(QGroupBox):
                 self._say(note)
             self.set_now(cores=cores)
             self._fill_results()
-            self._fill_profiles(select)
+            goto, self._goto = self._goto, None
+            self._fill_profiles(goto or select, keep_editor=keep_edits and goto is None and self._has_unsaved())
             self._fill_auto()
 
         self._bg(work, done)
@@ -828,7 +864,7 @@ class ProfilesPanel(QGroupBox):
             i = combo.findData(keep)
             combo.setCurrentIndex(max(i, 0))
 
-    def _fill_profiles(self, select: str | None = None) -> None:
+    def _fill_profiles(self, select: str | None = None, keep_editor: bool = False) -> None:
         keep = select or self._current_name()
         boot = self._boot_source()
         self._list.blockSignals(True)
@@ -858,6 +894,8 @@ class ProfilesPanel(QGroupBox):
         self._list.blockSignals(False)
         if self._list.currentItem() is None and self._list.count():
             self._list.setCurrentRow(1 if self._list.count() > 1 else 0)  # the first user profile, if any
+        if keep_editor and self._current_name() == keep:
+            return  # same profile, edits not saved: leave the editor alone
         self._load_editor()
 
     def _stock_text(self, boot: str | None = None) -> str:
@@ -953,6 +991,57 @@ class ProfilesPanel(QGroupBox):
         self._dirty.clear()
         self._sync_read_only()
 
+    def _set_current_quietly(self, item: QListWidgetItem | None) -> None:
+        self._list.blockSignals(True)
+        try:
+            self._list.setCurrentItem(item)
+        finally:
+            self._list.blockSignals(False)
+
+    def _on_profile_chosen(self, cur: QListWidgetItem | None, prev: QListWidgetItem | None) -> None:
+        """Another profile was picked: unsaved edits of the one left are saved, dropped or kept first."""
+        if prev is None or cur is None or self._asking:
+            self._load_editor()
+            return
+        self._set_current_quietly(prev)  # the editor still belongs to prev
+        if not self._ask_about_unsaved(self._goto_name(cur)):
+            return  # stay on prev with the edits
+        if self._list.currentItem() is prev:  # not moved by a reload after a save
+            self._set_current_quietly(cur)
+            self._load_editor()
+
+    @staticmethod
+    def _goto_name(item: QListWidgetItem) -> str | None:
+        name = item.data(Qt.ItemDataRole.UserRole)
+        return name if isinstance(name, str) else None
+
+    def _ask_about_unsaved(self, goto: str | None = None) -> bool:
+        """True when it is fine to leave the selected profile: nothing unsaved, saved, or dropped
+        (the editor is then re-read from the file; nothing is written). False keeps the edits.
+        After a save, `goto` is the profile to show next."""
+        if not self._has_unsaved():
+            return True
+        name = self._name.text().strip() or self._current_name() or "This profile"
+        self._asking = True
+        try:
+            choice = _confirm_unsaved(self, name)
+            if choice == "discard":
+                self._load_editor()
+                return True
+            if choice != "save":
+                return False
+            self._goto = goto
+            if not self._save():  # the save error is on the status line
+                self._goto = None
+                return False
+            return True
+        finally:
+            self._asking = False
+
+    def confirm_close(self) -> bool:
+        """The window is closing: False when the user chose to keep editing."""
+        return self._ask_about_unsaved()
+
     def _is_stock(self) -> bool:
         return self._current_name() == builtin.STOCK_KEY
 
@@ -960,6 +1049,9 @@ class ProfilesPanel(QGroupBox):
         """The built-in Stock cannot be edited, saved, renamed or deleted."""
         stock = self._is_stock()
         self._fields.setEnabled(not stock)
+        self._editor_box.setTitle(
+            f"{EDITOR_TITLE} (Stock is read-only: Duplicate it to edit)" if stock else EDITOR_TITLE
+        )
         for key, btn in (("save", self._save_btn), ("rename", self._rename_btn), ("delete", self._delete_btn)):
             self._tips.setdefault(key, btn.toolTip())
             btn.setEnabled(not stock)

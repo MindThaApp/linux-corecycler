@@ -390,6 +390,7 @@ class ZenSmuTab(QWidget):
 
     def _setup_ui(self) -> None:
         outer = QVBoxLayout(self)
+        self._outer = outer
         outer.setContentsMargins(4, 4, 4, 4)
         self._missing = QLabel("ZenSMU is not installed (zensmu not found). Its controls are disabled.")
         self._missing.setStyleSheet(f"color: {theme.COLOR_MUTED};")
@@ -445,7 +446,7 @@ class ZenSmuTab(QWidget):
         inner = QWidget()
         self._body = QVBoxLayout(inner)
         scroll.setWidget(inner)
-        outer.addWidget(scroll, stretch=1)
+        outer.addWidget(scroll, stretch=1)  # the profile panel goes above it, outside this scroll
 
         self._groups: dict[str, QGroupBox] = {}
         self._build_workload_profiles()
@@ -558,7 +559,8 @@ class ZenSmuTab(QWidget):
         )
         equalize(row)
         row.addStretch()
-        self._body.addWidget(self._workload_panel)
+        # Outside the tab scroll: the panel scrolls its own settings, so its buttons stay in view.
+        self._outer.insertWidget(self._outer.indexOf(self._scroll), self._workload_panel, stretch=3)
 
     def _after_profile_apply(self) -> None:
         """A profile went to the chip: read back what it runs now."""
@@ -667,7 +669,6 @@ class ZenSmuTab(QWidget):
         self._summary_stop_btn.setEnabled(bool(self._boot.enabled and self._boot.check_minutes))
 
     def _goto_boot(self) -> None:
-        self._scroll.ensureWidgetVisible(self._prof_boot_btn)
         if self._boot_prof.source:
             self._workload_panel.select_path(self._boot_prof.source)
         self._prof_boot_btn.setFocus()
