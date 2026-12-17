@@ -239,6 +239,7 @@ class _Section(QWidget):
         self.toggle.setText(title.replace("&", "&&"))
         self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toggle.setStyleSheet("QToolButton { border: none; font-weight: bold; }")
+        self.toggle.setToolTip(f"Show or hide the {title.replace('&', 'and')} settings.")
         v.addWidget(self.toggle)
         self.body = QWidget()
         self.form = QFormLayout(self.body)
@@ -363,6 +364,7 @@ class ProfilesPanel(QGroupBox):
             row,
         )
         self._show_hidden = QCheckBox("Show hidden")
+        self._show_hidden.setToolTip("List hidden tuning results too, so they can be picked or shown again.")
         self._show_hidden.toggled.connect(self._fill_results)
         row.addWidget(self._show_hidden)
         row.addStretch()
@@ -390,7 +392,8 @@ class ProfilesPanel(QGroupBox):
         )
         self._try_btn = _btn(
             "Try now",
-            "Apply these values to the chip now without saving the profile",
+            "Apply the values in the editor to the chip now, without saving them to the profile file. "
+            "Shows the planned steps and asks first.",
             self._try_now,
             row,
         )
@@ -515,7 +518,9 @@ class ProfilesPanel(QGroupBox):
 
         # iGPU cap: Not set / Automatic / a clock.
         self._igpu_auto = QCheckBox("Automatic")
-        self._igpu_auto.setToolTip("Let the driver choose; counts as the card maximum when checking proof.")
+        self._igpu_auto.setToolTip(
+            "Let the driver choose the iGPU clock (no cap). Counts as the card maximum when checking proof."
+        )
         self._igpu_mhz = _OptSpin(IGPU_MIN_MHZ, IGPU_MAX_MHZ, " MHz")
         self._igpu_mhz.setToolTip("Maximum iGPU clock. Idle down-clocking still works. Not set leaves it alone.")
         self._igpu_auto.toggled.connect(lambda on: self._igpu_mhz.setEnabled(not on))
