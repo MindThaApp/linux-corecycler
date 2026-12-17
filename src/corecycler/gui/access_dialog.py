@@ -72,7 +72,7 @@ RELOGIN_NOTE = "Group membership takes effect at your next login. ZenWatt can re
 
 def source_text() -> str:
     path, sha = access_setup.source_description()
-    return f"Helper to install: {path}\nSHA-256: {sha}"
+    return f"Helper source file: {path}\nSHA-256: {sha}"
 
 
 def details_text(state: access.AccessState) -> str:
