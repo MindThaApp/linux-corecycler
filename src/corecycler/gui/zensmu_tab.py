@@ -440,6 +440,9 @@ class ZenSmuTab(QWidget):
             "the live iGPU clock differs."
         )
         outer.addWidget(self._igpu_enforced_lbl)
+        self._live_igpu: int | None = None
+        # The text beside every iGPU box and above follows the spin box as it changes.
+        self._igpu_check.valueChanged.connect(lambda _v: self._show_igpu_enforced(self._live_igpu))
 
         scroll = QScrollArea()
         self._scroll = scroll
@@ -654,11 +657,20 @@ class ZenSmuTab(QWidget):
         self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
         self._workload_panel.set_now(igpu="automatic" if st.level != "manual" else f"{st.od_max} MHz")
 
+    def _shown_boot(self) -> BootStatus:
+        """The installed cap with the re-check interval shown in the spin box."""
+        b = self._boot
+        return b._replace(check_minutes=self._igpu_check.value()) if b.enabled else b
+
     def _show_igpu_enforced(self, live_mhz: int | None) -> None:
-        text, conflict = enforced_text(self._boot, live_mhz)
+        self._live_igpu = live_mhz
+        shown = self._shown_boot()
+        text, conflict = enforced_text(shown, live_mhz)
+        if shown.check_minutes != self._boot.check_minutes:
+            text += " (re-check interval not saved yet: Use at boot saves it)"
         self._igpu_enforced_lbl.setText(text)
         self._igpu_enforced_lbl.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;" if conflict else "")
-        limit_hint.set_igpu_boot(self._boot)
+        limit_hint.set_igpu_boot(shown)
 
     def _show_igpu_boot(self, boot: BootStatus | None) -> None:
         if boot is not None:
@@ -1124,12 +1136,13 @@ class ZenSmuTab(QWidget):
         )
         if QMessageBox.question(self, "Stop at boot", text) != QMessageBox.StandardButton.Yes:
             return
-        res = zenwatt_profile.run_steps(
+        res = zenwatt_profile.run_steps_batched(
             [
                 ("ZenSMU boot service off", lambda: self._zen.run_write(list(PERSIST_ACTIONS["disable"]))),
                 ("iGPU startup cap off", self._igpu_boot.disable),
                 ("CPU clock limit at boot off", self._boot_profile.disable),
-            ]
+            ],
+            unbatched=("ZenSMU boot service off",),
         )
         self._say(res.message())
         self._boot = self._igpu_boot.status()

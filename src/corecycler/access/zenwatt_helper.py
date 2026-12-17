@@ -13,10 +13,12 @@ only its role's commands (the name it is started as decides nothing):
                      zensmu-capture | power-mode MODE
                      igpu-target MHZ|auto|pause|resume
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
-  zenwatt-admin    system changes (admin password every time)
+  zenwatt-admin    system changes (admin password, kept for a few minutes)
                      install | uninstall | perms
                      system-install KIND FIELDS... | system-remove REL
                      systemctl VERB ARGS | zensmu-persist ACTION
+                     batch (the commands above and igpu-target-clear,
+                       one JSON list per line on stdin: one password)
 
 It runs on the system Python in isolated mode (-I -S) with the standard library
 only, so nothing the desktop user can write is loaded into the root process.
@@ -30,6 +32,7 @@ import contextlib
 import fcntl
 import grp
 import hashlib
+import json
 import os
 import pwd
 import re
@@ -128,15 +131,15 @@ WantedBy=multi-user.target
 """
 
 
-def _action(action_id: str, path: str, description: str, message: str) -> str:
+def _action(action_id: str, path: str, description: str, message: str, auth: str = "auth_admin") -> str:
     return f"""\
   <action id="{action_id}">
     <description>{description}</description>
     <message>{message}</message>
     <defaults>
-      <allow_any>auth_admin</allow_any>
-      <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin</allow_active>
+      <allow_any>{auth}</allow_any>
+      <allow_inactive>{auth}</allow_inactive>
+      <allow_active>{auth}</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">{path}</annotate>
   </action>
@@ -163,12 +166,14 @@ POLKIT_POLICY_TEXT = (
         EXTREME_PATH,
         "Apply CPU settings beyond the safe limits with ZenWatt",
         "ZenWatt needs the administrator password to apply settings beyond the safe limits",
+        "auth_admin_keep",  # one password covers the next few minutes
     )
     + _action(
         ACTION_ADMIN,
         ADMIN_PATH,
         "Change ZenWatt system services and hardware access",
         "ZenWatt needs the administrator password to change system services",
+        "auth_admin_keep",
     )
     + "</policyconfig>\n"
 )
@@ -245,7 +250,7 @@ PERSIST_ACTIONS = ("save", "enable", "disable", "enforce-enable", "enforce-disab
 POWER_MODES = ("power-saver", "balanced", "performance")
 TOOL_DIRS = ("/usr/bin", "/usr/local/bin")
 
-# Boot services (admin password every time).
+# Boot services (admin password, kept for a few minutes).
 APP_MARKER = "# Managed by CoreCycler"
 SYSTEM_FILE = re.compile(
     r"(etc/systemd/system/corecycler-[a-z0-9-]{1,60}\.(service|timer)"
@@ -1099,6 +1104,68 @@ def set_igpu_target(text: str, root: Path) -> str:
     return f"iGPU re-check target {value}"
 
 
+def clear_igpu_target(root: Path) -> None:
+    """Remove the re-check target and pause (ours only), with the startup cap."""
+    for rel in (IGPU_TARGET, IGPU_PAUSE):
+        p = root / rel
+        if not p.is_symlink() and _app_file_ours(p):
+            p.unlink()
+
+
+BATCH_MAX = 64
+BATCH_TOLERATED = ("disable", "stop")  # an absent unit is not a failure here
+
+
+def _batch_ops(data: bytes) -> list[list[str]]:
+    ops = []
+    for line in data.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        op = json.loads(line)
+        if not isinstance(op, list) or not op or not all(isinstance(t, str) for t in op):
+            raise HelperError("a batch line must be a list of strings")
+        ops.append(op)
+    if not ops or len(ops) > BATCH_MAX:
+        raise HelperError(f"a batch holds 1-{BATCH_MAX} commands")
+    return ops
+
+
+def cmd_batch(data: bytes, root: Path, caller_name: str, run=subprocess.run) -> int:
+    """Several boot-service changes in one root run (one password). Every
+    command is checked before the first one runs; each then does exactly what
+    its own admin command does, ownership checks included. A failed systemctl
+    disable or stop is noted and the batch goes on; any other failure stops it."""
+    ops = _batch_ops(data)
+    for op in ops:  # check everything first: nothing runs on a bad batch
+        cmd, rest = op[0], op[1:]
+        if cmd == "system-install" and rest:
+            render(rest[0], rest[1:])
+        elif cmd == "system-remove" and len(rest) == 1:
+            if not SYSTEM_FILE.fullmatch(rest[0]):
+                raise HelperError(f"path not allowed: {rest[0]}")
+        elif cmd == "systemctl":
+            validate_systemctl_args(rest)
+        elif not (cmd == "igpu-target-clear" and not rest):
+            raise HelperError(f"command not allowed in a batch: {' '.join(op)[:200]}")
+    systemctl = find_tool("systemctl", root) if any(op[0] == "systemctl" for op in ops) else ""
+    for op in ops:
+        cmd, rest = op[0], op[1:]
+        if cmd == "system-install":
+            print("\n".join(system_install(rest[0], rest[1:], root, caller_name)))
+        elif cmd == "system-remove":
+            system_remove(rest[0], root)
+        elif cmd == "igpu-target-clear":
+            clear_igpu_target(root)
+        else:
+            r = run([systemctl, *rest], capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
+            if r.returncode != 0:
+                msg = f"systemctl {' '.join(rest)}: {(r.stderr or '').strip() or r.returncode}"
+                if rest[0] not in BATCH_TOLERATED:
+                    raise HelperError(msg)
+                sys.stderr.write(f"zenwatt-helper: {msg} (ignored)\n")
+    return 0
+
+
 def system_remove(rel: str, root: Path) -> bool:
     if not SYSTEM_FILE.fullmatch(rel):
         raise HelperError(f"path not allowed: {rel}")
@@ -1544,6 +1611,8 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
             return 0
         if cmd == "systemctl":
             return _exec([find_tool("systemctl", root), *validate_systemctl_args(rest)])
+        if cmd == "batch" and not rest:
+            return cmd_batch(read_stdin(), root, caller().pw_name)
     raise HelperError(f"command not allowed for {role}: {' '.join([cmd, *rest])[:200]}")
 
 

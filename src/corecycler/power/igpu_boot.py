@@ -117,6 +117,19 @@ class IgpuBoot(SystemdManaged):
         log.warning("ignored the iGPU re-check target in %s: not a whole number in %d-%d MHz", path, MIN_MHZ, MAX_MHZ)
         return None
 
+    def _clear_target(self) -> None:
+        """The re-check target and pause go with the startup cap (in the batch
+        through the helper; an older helper leaves them to the next reboot)."""
+        if self._dry:
+            return
+        if self._via_helper():
+            from corecycler.systemd_files import _batch
+
+            if getattr(_batch, "ops", None) is not None:
+                self._helper("igpu-target-clear")
+            return
+        templates.clear_igpu_target(self._root)
+
     def set_target(self, value: int | str) -> tuple[bool, str]:
         """Point the re-check at ``value`` (MHz or "auto"), or "pause"/"resume"
         it. As a normal user this runs the password-free hardware helper, never
@@ -144,6 +157,14 @@ class IgpuBoot(SystemdManaged):
             return False, str(e)
 
     def enable(self, mhz: object, check_minutes: object = 5) -> tuple[bool, str]:
+        """Install the startup cap and its re-check: one helper run (one password)."""
+        return self._batched(lambda: self._enable(mhz, check_minutes))
+
+    def disable(self) -> tuple[bool, str]:
+        """Remove the startup cap, its re-check and target: one helper run (one password)."""
+        return self._batched(self._disable)
+
+    def _enable(self, mhz: object, check_minutes: object) -> tuple[bool, str]:
         if isinstance(mhz, bool) or not isinstance(mhz, int) or not (MIN_MHZ <= mhz <= MAX_MHZ):
             return False, f"Clock must be a whole number between {MIN_MHZ} and {MAX_MHZ} MHz"
         if (
@@ -172,7 +193,7 @@ class IgpuBoot(SystemdManaged):
                 return False, f"systemctl {args[0]} failed: {err}"
         return True, f"iGPU clock will be applied at startup: {mhz} MHz"
 
-    def disable(self) -> tuple[bool, str]:
+    def _disable(self) -> tuple[bool, str]:
         problems = []
         self._systemctl("disable", "--now", _TIMER)  # absent when the check was off
         ok, err = self._systemctl("disable", _SVC, _RESUME)
@@ -181,6 +202,7 @@ class IgpuBoot(SystemdManaged):
         try:
             for p in self._all_paths():
                 self._remove_ours(p)
+            self._clear_target()
         except OSError as e:
             return False, f"Could not remove startup files: {e}"
         ok, err = self._systemctl("daemon-reload")
@@ -242,15 +264,29 @@ def enforced_text(boot: BootStatus | None, live_mhz: int | None = None) -> tuple
     if boot.paused:
         return f"{head}. The re-check is paused while values are tried, until the next Apply.", False
     if live_mhz is not None and live_mhz != boot.target:
-        back = f"within {boot.check_minutes} min" if boot.check_minutes else "at the next boot or sleep"
-        return f"{head}. The live {live_mhz} MHz will be set back {back}.", True
+        if not boot.check_minutes:  # nothing puts it back before then: not an error
+            return f"{head}. The live {live_mhz} MHz holds until the next sleep or reboot.", False
+        return f"{head}. The live {live_mhz} MHz will be set back within {boot.check_minutes} min.", True
     return head, False
 
 
-def enforced_hint(boot: BootStatus | None, value: int) -> str | None:
-    """Short red hint beside another iGPU clock box whose value the re-check
-    would undo, else None."""
+def enforced_note(boot: BootStatus | None, value: int) -> tuple[str, bool] | None:
+    """(hint, True when the re-check will undo ``value``) beside another iGPU
+    clock box, or None: no cap installed, nothing set, or ``value`` is the target."""
     if boot is None or not boot.enabled or boot.mhz is None or not value or value == boot.target:
         return None
-    every = f"every {boot.check_minutes} min" if boot.check_minutes else "at boot"
-    return f"re-check holds {_target_text(boot)} {every} until a profile sets another"
+    if boot.paused:
+        return "re-check paused while values are tried, until the next Apply", False
+    if not boot.check_minutes:
+        return (
+            f"startup cap {_target_text(boot)} set at boot and after sleep (re-check off); "
+            f"{value} MHz holds until the next sleep or reboot",
+            False,
+        )
+    return f"re-check holds {_target_text(boot)} every {boot.check_minutes} min until a profile sets another", True
+
+
+def enforced_hint(boot: BootStatus | None, value: int) -> str | None:
+    """The text of enforced_note, or None."""
+    note = enforced_note(boot, value)
+    return note[0] if note else None
