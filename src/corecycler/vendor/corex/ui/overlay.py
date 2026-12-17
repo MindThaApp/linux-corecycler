@@ -39,6 +39,7 @@ DEFAULT_STYLE = {
     "title": True,
     "snap": True,
     "locked": False,
+    "free_placement": True,    # X11 only: bypass the window manager so the widget can cover edges, top bar and dock
     "items": {},               # reading id / TITLE -> item options, see ITEM_DEFAULT
 }
 ITEM_DEFAULT = {"icon": "auto", "size": "M", "name": True, "bar": True}       # + "x", "y" in the free layout
@@ -319,6 +320,24 @@ def _text(p: QPainter, r: QRectF, flags, text: str, color: str, halo: bool) -> N
     p.drawText(r, flags, text)
 
 
+KEEP_VISIBLE = 24          # px of the widget that must stay on some screen
+
+
+def clamp_visible(pos: QPoint, size: QSize, screens: list, keep: int = KEEP_VISIBLE) -> QPoint:
+    """Nearest position to `pos` that leaves at least `keep` px of the widget on one of `screens` (QRects)."""
+    if not screens:
+        return pos
+    kx, ky = min(keep, size.width()), min(keep, size.height())
+    best, best_d = None, None
+    for r in screens:
+        x = max(r.left() + kx - size.width(), min(pos.x(), r.right() + 1 - kx))
+        y = max(r.top() + ky - size.height(), min(pos.y(), r.bottom() + 1 - ky))
+        d = abs(x - pos.x()) + abs(y - pos.y())
+        if best_d is None or d < best_d:
+            best, best_d = QPoint(x, y), d
+    return best
+
+
 class Overlay(QWidget):
     open_dashboard = Signal()
     choose_values = Signal()
@@ -329,13 +348,13 @@ class Overlay(QWidget):
     moved = Signal(int, int)
 
     def __init__(self, style: dict):
-        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
-                         Qt.WindowType.WindowStaysOnTopHint)
+        super().__init__(None)
+        self.art = Art(style)
+        self.setWindowFlags(self._window_flags())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setWindowTitle("ZenWatt monitor widget")
         self.setMouseTracking(True)
-        self.art = Art(style)
         self.reading_ids: list[str] = []
         self._names: dict[str, str] = {}
         self._snap: Snapshot | None = None
@@ -345,6 +364,31 @@ class Overlay(QWidget):
         self._keys.timeout.connect(self._update_cursor)
         self.setToolTip("Ctrl + drag to move · double-click to open the Monitor tab · right-click for options")
         self.relayout()
+
+    # -- window flags ------------------------------------------------------
+    def _free(self) -> bool:
+        """Free placement only means something on X11; native Wayland leaves placement to the compositor."""
+        return bool(self.art.style.get("free_placement")) and QGuiApplication.platformName() == "xcb"
+
+    def _window_flags(self):
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+        if self._free():
+            flags |= Qt.WindowType.X11BypassWindowManagerHint
+        return flags
+
+    def _screen_rects(self) -> list:
+        return [s.geometry() for s in QGuiApplication.screens()]
+
+    def _apply_free_placement(self) -> None:
+        """Re-create the native window with the right flags; setWindowFlags hides it, so show it again."""
+        flags = self._window_flags()
+        if flags == self.windowFlags():
+            return
+        was_visible, pos = self.isVisible(), self.pos()
+        self.setWindowFlags(flags)
+        self.move(pos)
+        if was_visible:
+            self.show()
 
     # -- content -----------------------------------------------------------
     def set_readings(self, ids: list[str]) -> None:
@@ -366,6 +410,11 @@ class Overlay(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        if self._free():
+            fixed = clamp_visible(self.pos(), self.size(), self._screen_rects())
+            if fixed != self.pos():
+                self.move(fixed)
+            return
         if QGuiApplication.screenAt(self.frameGeometry().center()) is None:   # saved spot is off every screen
             screen = QGuiApplication.primaryScreen()
             if screen:
@@ -417,7 +466,10 @@ class Overlay(QWidget):
 
     def mouseMoveEvent(self, e):
         if self._drag is not None and e.buttons() & Qt.MouseButton.LeftButton:
-            self.move(e.globalPosition().toPoint() - self._drag)
+            pos = e.globalPosition().toPoint() - self._drag
+            if self._free():
+                pos = clamp_visible(pos, self.size(), self._screen_rects())
+            self.move(pos)
         else:
             self._update_cursor()
 
@@ -441,9 +493,20 @@ class Overlay(QWidget):
         lock = QAction("Lock position", menu, checkable=True, checked=self.art.style["locked"])
         lock.toggled.connect(self._set_locked)
         menu.addAction(lock)
+        free = QAction("Free placement", menu, checkable=True, checked=bool(self.art.style["free_placement"]))
+        free.setToolTip("Let the widget sit over screen edges, the top bar and the dock (X11 / XWayland only; "
+                        "native Wayland lets the compositor decide)")
+        free.toggled.connect(self.set_free_placement)
+        menu.addAction(free)
+        menu.setToolTipsVisible(True)
         menu.addSeparator()
         menu.addAction("Hide widget", self.hide_requested.emit)
         menu.exec(e.globalPos())
+
+    def set_free_placement(self, on: bool) -> None:
+        self.art.style["free_placement"] = bool(on)
+        self._apply_free_placement()
+        self.style_changed.emit()
 
     def _set_locked(self, on: bool) -> None:
         self.art.style["locked"] = on
