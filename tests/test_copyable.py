@@ -13,17 +13,22 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QTableWidget,
     QTableWidgetItem,
+    QWidget,
 )
 
 from corecycler.gui.widgets import copyable
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def app():
     a = QApplication.instance() or QApplication([])
     flt = copyable.install(a)
     yield a
     a.removeEventFilter(flt)
+    flt.deleteLater()
+    # QTest.keyClick(Ctrl+C) leaves Ctrl latched in QGuiApplication, which turns
+    # later selectRow() calls in other test modules into toggles.
+    QTest.keyRelease(QWidget(), Qt.Key.Key_Control)
 
 
 def _table() -> QTableWidget:
@@ -108,3 +113,10 @@ def test_status_bar_copy(app):
     assert _clip() == "Run finished"
     win.statusBar().clearMessage()
     assert not copyable.copy_status(win.statusBar())
+
+
+def test_no_filter_leaks_between_tests():
+    t = QTableWidget(1, 1)
+    t.ensurePolished()
+    assert t.property("_copyable_mode") is None
+    assert not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier

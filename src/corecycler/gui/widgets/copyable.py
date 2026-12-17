@@ -7,10 +7,12 @@ Ctrl+click, header click), Ctrl+C as tab-separated text plus HTML, and a
 right-click menu: Copy, Copy with headers, Select all.
 
 A view whose selection drives app behaviour keeps its selection mode and only
-gains Ctrl+C and the menu for its current row. A view counts as such when the
-app set its selection mode, connected a selection or current-item signal, or
-turned on drag and drop. A view can also opt out with the property
-``copyable_keep_selection=True``.
+gains Ctrl+C and the menu for its current row. Such views must opt out with the
+property ``copyable_keep_selection=True``; that is the reliable way. As a
+safety net a view also counts as such when its selection mode or behaviour
+differs from the Qt default, it has a selection or current-item connection, or
+it uses drag and drop. A view whose mode was set explicitly to the default
+value cannot be told apart, so it needs the property.
 
 Labels become selectable by mouse and keyboard (Qt's own menu offers Copy).
 The status bar gets a right-click "Copy status".

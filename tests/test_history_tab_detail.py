@@ -674,6 +674,77 @@ class TestLoadCoProfile:
         assert emitted == [{0: -30}]
 
 
+@pytest.fixture
+def copy_filter():
+    """The app-wide copy filter, as installed by main()."""
+    from corecycler.gui.widgets import copyable
+
+    app = _qapp()
+    flt = copyable.install(app)
+    yield flt
+    app.removeEventFilter(flt)
+    flt.deleteLater()
+
+
+class TestDeleteWithCopyFilter:
+    def _shown_tab(self, db, mode):
+        tab = _tab(db)
+        tab._view_mode = mode
+        tab.show()
+        tab.refresh()
+        return tab
+
+    def test_tuner_delete_removes_only_the_selected_session(self, db, copy_filter):
+        first = _seed_session(db, "completed")
+        second = _seed_session(db, "completed")
+        tab = self._shown_tab(db, ht.HistoryTab.VIEW_TUNER)
+        try:
+            table = tab._runs_table
+            assert table.property("copyable_keep_selection")
+            assert table.property("_copyable_mode") == "copy_only"
+            table.selectRow(1)
+            chosen = tab._tuner_sessions[1].id
+            other = tab._tuner_sessions[0].id
+            assert {chosen, other} == {first, second}
+            with patch("corecycler.gui.history_tab.QMessageBox.question", return_value=_yes()):
+                tab._delete_selected()
+            assert [s.id for s in db.list_tuner_sessions()] == [other]
+        finally:
+            tab.close()
+
+    def test_runs_delete_removes_only_the_selected_run(self, db, copy_filter):
+        _seed_run(db, "2026-07-20T10:00:00+00:00")
+        _seed_run(db, "2026-07-21T10:00:00+00:00")
+        _seed_run(db, "2026-07-22T10:00:00+00:00")
+        tab = self._shown_tab(db, ht.HistoryTab.VIEW_ALL)
+        try:
+            table = tab._runs_table
+            assert table.property("_copyable_mode") == "copy_only"
+            table.clearSelection()
+            table.selectRow(1)
+            chosen = tab._displayed_runs[tab._selected_run_rows()[0]].id
+            assert len(tab._selected_run_rows()) == 1
+            with patch("corecycler.gui.history_tab.QMessageBox.question", return_value=_yes()):
+                tab._delete_selected()
+            left = {r.id for r in db.list_runs()}
+            assert chosen not in left
+            assert len(left) == 2
+        finally:
+            tab.close()
+
+    def test_nothing_selected_deletes_nothing(self, db, copy_filter):
+        _seed_session(db, "completed")
+        tab = self._shown_tab(db, ht.HistoryTab.VIEW_TUNER)
+        try:
+            tab._runs_table.clearSelection()
+            with patch("corecycler.gui.history_tab.QMessageBox.question", return_value=_yes()) as ask:
+                tab._delete_selected()
+            assert not ask.called
+            assert len(db.list_tuner_sessions()) == 1
+        finally:
+            tab.close()
+
+
 class TestDeleteSelected:
     def test_tuner_view_deletes_the_selected_session(self, db):
         _seed_session(db, "completed")

@@ -420,6 +420,7 @@ class TunerTab(QWidget):
 
         # Core status table
         self._core_table = FoldedTable()
+        self._core_table.setProperty("copyable_keep_selection", True)
         self._core_table.setColumnCount(9)
         self._core_table.setHorizontalHeaderLabels(
             [
@@ -1509,6 +1510,7 @@ class TunerTab(QWidget):
         dlg_layout.addWidget(QLabel("Select a session to resume:"))
 
         session_list = QListWidget()
+        session_list.setProperty("copyable_keep_selection", True)
         for sess in sessions:
             core_states = tp.load_core_states(self._db, sess.id)
             total = len(core_states)
