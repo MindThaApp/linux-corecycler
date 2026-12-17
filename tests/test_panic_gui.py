@@ -273,7 +273,7 @@ class TestResumeTable:
         states = tp.load_core_states(db, sid)
         assert states[0].phase == TunerPhase.CONFIRMING and states[0].user_offset == -25
         assert states[1].phase == TunerPhase.COARSE_SEARCH and states[1].best_offset == -5
-        assert "untested" in tab._resume_table.item(0, 4).text()
+        assert "untested" in tab._resume_grid.tiles()[0].note
 
     def test_declined_confirm_changes_nothing(self, db, no_modal):
         sid = self._session(db)
