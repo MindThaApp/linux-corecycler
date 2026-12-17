@@ -43,6 +43,7 @@ class HintRow(QWidget):
         lay.addWidget(self.frame, 1)
         self.hint = QLabel()
         self.hint.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;")
+        self.hint.setWordWrap(True)  # a long note wraps instead of widening the form
         self.hint.setToolTip(self.TIP)
         self.hint.hide()
         lay.addWidget(self.hint)
