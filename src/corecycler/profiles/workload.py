@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -485,6 +486,9 @@ class ApplyReport:
     previews: list[str] = field(default_factory=list)
     rolled_back: bool = False
     refused: bool = False  # nothing was tried: a rule of the plan or a running tuning session said no
+    # (step label, plain words) for values past zensmu's soft limits; nothing was written, the
+    # caller asks the user and calls apply again with confirm_extreme=True
+    needs_extreme: list[tuple[str, str]] = field(default_factory=list)
 
 
 def default_is_tuning() -> bool:
@@ -518,6 +522,25 @@ def _guard_refused(text: str) -> bool:
     return "allow-extreme" in low or "soft limit" in low or "soft-limit" in low
 
 
+_SOFT_RE = re.compile(r"value (-?[\d.]+)\w* for (\w+) exceeds .*?threshold \(\s*[<>=]+\s*(-?[\d.]+)")
+_HARD_RE = re.compile(r"out of safe bounds for [\w]+\.(\w+): (\S+) \(allowed: (\S+?)\.\.=(\S+?)\)")
+_NAMES = {"co_margin": "Curve optimizer"}
+
+
+def _nice(key: str) -> str:
+    key = re.sub(r"_(w|a|c|s|mhz|temp_c)$", "", key)
+    return _NAMES.get(key) or key.replace("_", " ").capitalize()
+
+
+def _plain(text: str) -> str:
+    """zensmu's refusal in plain words (the original text when it is not a known form)."""
+    soft = [f"{_nice(k)} {v} (safe limit {lim})" for v, k, lim in _SOFT_RE.findall(text)]
+    if soft:
+        return ", ".join(x.replace("-", "\u2212") for x in soft)
+    hard = [f"{_nice(k)} {v} is not allowed (allowed range {lo} to {hi})" for k, v, lo, hi in _HARD_RE.findall(text)]
+    return "; ".join(hard) if hard else text
+
+
 def _write_step(
     zensmu: ZenSmu, s: Step, i: int, allow_extreme: bool, escalated: set[int], preview: bool
 ) -> tuple[bool, str]:
@@ -541,6 +564,7 @@ def apply(
     preview: bool = True,
     allow_unproven: bool = False,
     allow_extreme: bool = False,
+    confirm_extreme: bool = False,
     is_tuning: Callable[[], bool] | None = None,
     current: CurrentState | None = None,
     card_max_mhz: int | None = None,
@@ -556,16 +580,31 @@ def apply(
     if plan.refused:
         return ApplyReport(False, plan.refused, refused=True)
     report = ApplyReport(True, "")
+    soft: list[tuple[str, str]] = []
     if preview:
         for i, s in enumerate(plan.steps):
             if s.argv is None:
                 continue
             ok, text = _write_step(zensmu, s, i, allow_extreme, escalated, True)
+            if not ok and i not in escalated and _guard_refused(text):
+                # Only the soft-limit guard said no: check the same step as a dry run with the flag.
+                ok2, text2 = zensmu.run_write(list(s.argv), allow_extreme=True, preview=True)
+                if ok2:
+                    escalated.add(i)
+                    soft.append((s.label, _plain(text)))
+                    report.previews.append(f"{s.label}: {text2}")
+                    continue
+                text = text2
             report.previews.append(f"{s.label}: {text}")
             if not ok:
                 report.ok = False
-                report.message = f"Preview failed ({s.label}): {text}; nothing was changed"
+                report.message = f"Preview failed ({s.label}): {_plain(text)}; nothing was changed"
                 return report
+        if soft and not confirm_extreme:
+            report.ok = False
+            report.needs_extreme = soft
+            report.message = "Values go past ZenSMU's safe limits; nothing was changed"
+            return report
     before_cores = core_limits.current(capper) if any(s.core_mhz is not None for s in plan.steps) else {}
     smu_written = igpu_written = limits_written = False
     for i, s in enumerate(plan.steps):
