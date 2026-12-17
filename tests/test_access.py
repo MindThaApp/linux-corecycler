@@ -204,6 +204,8 @@ class TestRoles:
             ("extreme", "install"),
             ("admin", "smu"),
             ("admin", "zensmu"),
+            ("admin", "igpu-target"),
+            ("extreme", "igpu-target"),
         ],
     )
     def test_each_program_runs_only_its_own_commands(self, role, cmd, tmp_path):
@@ -475,6 +477,76 @@ class TestSmu:
 
 
 # --- install / uninstall / perms under a fake root -------------------------------------
+
+
+class TestIgpuTarget:
+    def test_hw_writes_the_target_and_pause_under_run(self, tmp_path, capsys):
+        assert h.dispatch("hw", "igpu-target", ["2750"], tmp_path) == 0
+        target = tmp_path / h.IGPU_TARGET
+        assert target.read_text() == f"{h.APP_MARKER}\nTARGET=2750\n" and _mode(target) == 0o644
+        h.dispatch("hw", "igpu-target", ["pause"], tmp_path)
+        assert (tmp_path / h.IGPU_PAUSE).exists()
+        h.dispatch("hw", "igpu-target", ["auto"], tmp_path)  # an Apply ends the pause
+        assert not (tmp_path / h.IGPU_PAUSE).exists() and "TARGET=auto" in target.read_text()
+        h.dispatch("hw", "igpu-target", ["pause"], tmp_path)
+        h.dispatch("hw", "igpu-target", ["resume"], tmp_path)
+        assert not (tmp_path / h.IGPU_PAUSE).exists() and "TARGET=auto" in target.read_text()
+
+    @pytest.mark.parametrize(
+        "bad", ["99", "10001", "-5", "2750.0", "0x100", "/etc/passwd", "auto\n", "AUTO", "2750 x", ""]
+    )
+    def test_only_a_number_in_range_or_a_fixed_word(self, tmp_path, bad):
+        with pytest.raises(h.HelperError):
+            h.dispatch("hw", "igpu-target", [bad], tmp_path)
+        assert not (tmp_path / "run").exists()
+
+    def test_one_value_only(self, tmp_path):
+        with pytest.raises(h.HelperError):
+            h.dispatch("hw", "igpu-target", ["2750", "2800"], tmp_path)
+
+    def test_never_writes_through_a_link_or_over_a_foreign_file(self, tmp_path):
+        run = tmp_path / h.RUN_DIR
+        run.mkdir(parents=True)
+        victim = tmp_path / "victim"
+        victim.write_text("keep\n")
+        (run / "igpu-target").symlink_to(victim)
+        with pytest.raises(h.HelperError):
+            h.set_igpu_target("2750", tmp_path)
+        assert victim.read_text() == "keep\n"
+        (run / "igpu-target").unlink()
+        (run / "igpu-target").write_text("foreign\n")
+        with pytest.raises(h.HelperError):
+            h.set_igpu_target("2750", tmp_path)
+        assert (run / "igpu-target").read_text() == "foreign\n"
+
+    def test_never_follows_a_linked_run_folder(self, tmp_path):
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (tmp_path / "run").mkdir()
+        (tmp_path / h.RUN_DIR).symlink_to(elsewhere)
+        with pytest.raises(h.HelperError):
+            h.set_igpu_target("2750", tmp_path)
+        assert list(elsewhere.iterdir()) == []
+
+    def test_install_refreshes_only_our_igpu_script(self, tmp_path, fake_group):
+        _sysfs(tmp_path)
+        script = tmp_path / h.IGPU_SCRIPT
+        script.parent.mkdir(parents=True)
+        script.write_text(f"#!/bin/sh\n{h.APP_MARKER}\nold\n")
+        with patch.object(h.grp, "getgrnam", return_value=fake_group):
+            done = h.install("alice", tmp_path, Runner())
+        assert script.read_text() == h.IGPU_APPLY_SCRIPT and _mode(script) == 0o755
+        assert f"updated /{h.IGPU_SCRIPT}" in done
+        script.write_text("#!/bin/sh\nsomeone else's\n")
+        with patch.object(h.grp, "getgrnam", return_value=fake_group):
+            h.install("alice", tmp_path, Runner())
+        assert script.read_text() == "#!/bin/sh\nsomeone else's\n"
+
+    def test_install_without_a_startup_cap_adds_no_script(self, tmp_path, fake_group):
+        _sysfs(tmp_path)
+        with patch.object(h.grp, "getgrnam", return_value=fake_group):
+            h.install("alice", tmp_path, Runner())
+        assert not (tmp_path / h.IGPU_SCRIPT).exists()
 
 
 class TestInstall:
@@ -864,7 +936,7 @@ class TestRouting:
 
         monkeypatch.setattr(os, "geteuid", lambda: 1000)
         run = Runner({("pkexec",): (0, "", "")}, default=(1, "", ""))
-        ok, msg = IgpuBoot(run=run).enable(2400, 5)
+        ok, msg = IgpuBoot(Path("/"), run=run).enable(2400, 5)
         assert ok, msg
         priv = [c for c in run.calls if c[0] == "pkexec"]
         assert {c[2] for c in priv} >= {"system-install", "systemctl"} and all(c[1] == ADMIN for c in priv)

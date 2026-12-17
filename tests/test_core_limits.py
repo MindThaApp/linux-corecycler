@@ -1258,7 +1258,7 @@ def test_the_editor_refuses_one_core_over_a_bad_map_and_clear_lets_it(panel, tmp
 def test_the_helper_takes_the_same_per_core_bounds_and_a_new_version():
     from corecycler.access import zenwatt_helper as helper
 
-    assert helper.HELPER_VERSION == 3
+    assert helper.HELPER_VERSION >= 3
     helper.render("boot-conf", ["daily", "/p.toml", "", "", "1:7000"])
     with pytest.raises(helper.HelperError):
         helper.render("boot-conf", ["daily", "/p.toml", "", "", "1:7001"])

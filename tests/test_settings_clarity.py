@@ -62,7 +62,9 @@ class TestStartupCapText:
         assert conflict and "2650 MHz will be set back within 5 min" in text
 
     def test_hint_beside_other_igpu_boxes(self):
-        assert enforced_hint(BootStatus(True, 2600, 5), 2650) == "startup cap 2600 MHz re-applied every 5 min"
+        want = "re-check holds 2600 MHz every 5 min until a profile sets another"
+        assert enforced_hint(BootStatus(True, 2600, 5), 2650) == want
+        assert enforced_hint(BootStatus(True, 2600, 5, 2650), 2650) is None  # the applied profile's cap
         assert enforced_hint(BootStatus(True, 2600, 5), 2600) is None
         assert enforced_hint(BootStatus(True, 2600, 5), 0) is None  # "Leave"
         assert enforced_hint(BootStatus(False, None, 5), 2650) is None
@@ -86,6 +88,29 @@ class TestZenSmuTab:
         # The summary at the top says where the 2600 MHz every 5 min comes from.
         assert "iGPU max 2600 MHz (re-checked every 5 min, set before boot profiles)" in tab._boot_summary.text()
         assert tab._summary_stop_btn.isEnabled()
+
+    def test_header_and_heal_follow_the_applied_profile(self, qapp):
+        boot = BootStatus(True, 2650, 5, 2750)
+        tab = zensmu_tab(boot, live=2700)
+        tab._igpu_clock.set_max.return_value = (True, "ok")
+        tab._show_igpu_boot(boot)
+        tab._show_igpu_clock(_clock_state(2750))
+        assert tab._igpu_enforced_lbl.text() == (
+            "Enforced at boot, after sleep and every 5 min: 2750 MHz (follows the applied profile)"
+        )
+        tab._show_igpu_clock(_clock_state(2700), heal=True)
+        tab._igpu_clock.set_max.assert_called_once_with(2750)  # the applied profile's cap, not 2650
+
+    def test_heal_resets_to_automatic_and_waits_while_trying(self, qapp):
+        tab = zensmu_tab(BootStatus(True, 2650, 5, "auto"))
+        tab._igpu_clock.reset.return_value = (True, "ok")
+        tab._show_igpu_boot(BootStatus(True, 2650, 5, "auto"))
+        tab._show_igpu_clock(_clock_state(2650), heal=True)
+        tab._igpu_clock.reset.assert_called_once()
+        tab._igpu_clock.set_max.assert_not_called()
+        tab._show_igpu_boot(BootStatus(True, 2650, 5, 2750, True))
+        tab._show_igpu_clock(_clock_state(2800), heal=True)
+        tab._igpu_clock.set_max.assert_not_called()  # paused by Try now
 
     def test_profile_fmax_below_the_floor_is_red_with_the_floor(self, qapp):
         fmax_floor.learn(4000, 4150.0)
@@ -139,6 +164,7 @@ class TestOtherIgpuBoxes:
         panel._igpu_mhz.setValue(2650)
         row = panel._igpu_mhz.parentWidget().parentWidget()
         assert isinstance(row, limit_hint.IgpuCapHintRow)
-        assert row.hint.text() == "startup cap 2600 MHz re-applied every 5 min" and not row.hint.isHidden()
+        want = "re-check holds 2600 MHz every 5 min until a profile sets another"
+        assert row.hint.text() == want and not row.hint.isHidden()
         panel._igpu_auto.setChecked(True)
         assert row.hint.isHidden()

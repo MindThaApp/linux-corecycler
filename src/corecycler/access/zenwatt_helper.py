@@ -11,6 +11,7 @@ only its role's commands (the name it is started as decides nothing):
                      smn-read ADDR
                      zensmu ARGS... | zensmu-profile-apply [FLAGS] (TOML on stdin)
                      zensmu-capture | power-mode MODE
+                     igpu-target MHZ|auto|pause|resume
   zenwatt-extreme  the same zensmu writes with --allow-extreme (admin password)
   zenwatt-admin    system changes (admin password every time)
                      install | uninstall | perms
@@ -39,7 +40,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-HELPER_VERSION = 3
+HELPER_VERSION = 4
 MARKER = "Managed by zenwatt-helper"
 GROUP = "zenwatt"
 
@@ -261,6 +262,12 @@ SYSTEM_FILE = re.compile(
 UNIT_DIR = "etc/systemd/system"
 IGPU_SCRIPT = "usr/local/lib/corecycler/igpu-clock-apply.sh"
 IGPU_CONF = "etc/corecycler/igpu-clock.conf"
+# The iGPU cap of the profile applied last (a validated MHz or "auto"), and the
+# re-check pause while values are tried. Both live in /run, so every boot
+# starts from the boot profile's cap in IGPU_CONF.
+RUN_DIR = "run/corecycler"
+IGPU_TARGET = RUN_DIR + "/igpu-target"
+IGPU_PAUSE = RUN_DIR + "/igpu-check-paused"
 BOOT_CONF = "etc/corecycler/boot-profile.conf"
 TUNER_UNIT = "corecycler-tuner.service"
 CPU_CLOCK_UNIT = "corecycler-cpu-clock.service"
@@ -282,15 +289,20 @@ PIN_KEY = re.compile(r"CORECYCLER_[A-Z0-9_]{1,40}_BIN")
 _FIELD_INT = re.compile(r"[0-9]{1,6}")
 
 IGPU_APPLY_SCRIPT = (
-    """#!/bin/sh
+    (
+        """#!/bin/sh
 """
-    + APP_MARKER
-    + r"""
+        + APP_MARKER
+        + r"""
 # Usage: igpu-clock-apply.sh [--check]
-# Reads MAX_MHZ from the config and caps the amdgpu iGPU clock. With --check it
-# only writes when the live setting has drifted from the config.
+# Caps the amdgpu iGPU clock at the target: the iGPU cap of the profile applied
+# last (TARGET in the run file, a whole number of MHz or "auto"), else MAX_MHZ
+# from the config. With --check it only writes when the live setting has
+# drifted, and does nothing while the re-check is paused.
 SYS="${CORECYCLER_SYSFS_ROOT:-}/sys/class/drm"
 CONF="${CORECYCLER_ETC_ROOT:-}/etc/corecycler/igpu-clock.conf"
+RUNT="${CORECYCLER_RUN_ROOT:-}/run/corecycler/igpu-target"
+PAUSE="${CORECYCLER_RUN_ROOT:-}/run/corecycler/igpu-check-paused"
 WAIT="${CORECYCLER_WAIT:-30}"
 log() { echo "corecycler-igpu-clock: $*" >&2; }
 wr() {
@@ -307,9 +319,27 @@ fail() {
     exit 1
 }
 DEV=
+if [ "$1" = "--check" ] && [ -f "$PAUSE" ] && [ ! -L "$PAUSE" ]; then
+    exit 0
+fi
 [ -r "$CONF" ] || { log "missing $CONF"; exit 1; }
 MAX=$(sed -n 's/^MAX_MHZ=\([0-9][0-9]*\)$/\1/p' "$CONF" | head -n 1)
 [ -n "$MAX" ] || { log "MAX_MHZ in $CONF is not a whole number"; exit 1; }
+if [ -f "$RUNT" ] && [ ! -L "$RUNT" ] && [ -O "$RUNT" ]; then
+    T=$(sed -n 's/^TARGET=\([0-9a-z]\{1,5\}\)$/\1/p' "$RUNT" | head -n 1)
+    case "$T" in
+    auto) MAX=auto ;;
+    "" | 0* | *[!0-9]*) T= ;;
+    *) { [ "$T" -ge IGPU_LO ] && [ "$T" -le IGPU_HI ]; } || T= ;;
+    esac
+    if [ "$MAX" != auto ]; then
+        if [ -n "$T" ]; then
+            MAX=$T
+        else
+            log "ignored the target in $RUNT: not a whole number in IGPU_LO-IGPU_HI MHz or auto"
+        fi
+    fi
+fi
 find_dev() {
     for d in "$SYS"/card[0-9]*/device; do
         [ -f "$d/pp_od_clk_voltage" ] || continue
@@ -326,6 +356,17 @@ while ! D=$(find_dev); do
     i=$((i + 1))
 done
 OD=$(cat "$D/pp_od_clk_voltage")
+if [ "$MAX" = auto ]; then
+    if [ "$1" = "--check" ]; then
+        [ "$(cat "$D/power_dpm_force_performance_level")" = auto ] && exit 0
+        log "re-applied after drift (was not automatic)"
+    fi
+    wr "$D/pp_od_clk_voltage" r || { log "could not reset the overdrive table"; exit 1; }
+    wr "$D/pp_od_clk_voltage" c || { log "could not commit"; exit 1; }
+    wr "$D/power_dpm_force_performance_level" auto || { log "could not set automatic mode"; exit 1; }
+    log "iGPU max clock set to automatic"
+    exit 0
+fi
 if [ "$1" = "--check" ]; then
     LEVEL=$(cat "$D/power_dpm_force_performance_level")
     CUR=$(echo "$OD" | sed -n '/OD_SCLK/,/OD_RANGE/s/^1:[ \t]*\([0-9]*\)[Mm][Hh][Zz].*/\1/p')
@@ -345,6 +386,9 @@ wr "$D/pp_od_clk_voltage" "s 1 $MAX" || fail "could not set $MAX MHz"
 wr "$D/pp_od_clk_voltage" c || fail "could not commit"
 log "iGPU max clock set to $MAX MHz"
 """
+    )
+    .replace("IGPU_LO", str(IGPU_MHZ_MIN))
+    .replace("IGPU_HI", str(IGPU_MHZ_MAX))
 )
 
 
@@ -518,6 +562,20 @@ def igpu_timer_text(minutes: int) -> str:
 
 def igpu_conf_text(mhz: int, check_minutes: int) -> str:
     return f"{APP_MARKER}\nMAX_MHZ={mhz}\nCHECK_MINUTES={check_minutes}\n"
+
+
+IGPU_TARGET_VALUES = ("auto", "pause", "resume")
+
+
+def igpu_target_value(text: str) -> str:
+    """A whole number of MHz in range, auto, pause or resume; nothing else."""
+    if text in IGPU_TARGET_VALUES:
+        return text
+    return str(int_field(text, IGPU_MHZ_MIN, IGPU_MHZ_MAX))
+
+
+def igpu_target_text(value: str) -> str:
+    return f"{APP_MARKER}\nTARGET={value}\n"
 
 
 def render(kind: str, fields: list[str]) -> list[tuple[str, str, int]]:
@@ -1018,6 +1076,29 @@ def system_install(kind: str, fields: list[str], root: Path, caller_name: str) -
     return ["/" + rel for rel, _, _ in files]
 
 
+def set_igpu_target(text: str, root: Path) -> str:
+    """Point the iGPU clock re-check at the applied profile's cap (MHZ or auto),
+    or pause it while values are tried (resume ends the pause). Only the two
+    fixed files under /run/corecycler are written, and only ours."""
+    value = igpu_target_value(text)
+    run_dir = root / RUN_DIR
+    if run_dir.is_symlink() or (run_dir.exists() and not run_dir.is_dir()):
+        raise HelperError(f"/{RUN_DIR} is not a plain folder; left alone")
+    target, pause = root / IGPU_TARGET, root / IGPU_PAUSE
+    for p in (target, pause):
+        if p.is_symlink() or (p.exists() and not _app_file_ours(p)):
+            raise HelperError(f"{p} exists and was not written by ZenWatt; left alone")
+    if value == "pause":
+        _atomic_write(pause, f"{APP_MARKER}\n".encode(), 0o644)
+        return "iGPU re-check paused"
+    if _app_file_ours(pause):
+        pause.unlink()
+    if value == "resume":
+        return "iGPU re-check resumed"
+    _atomic_write(target, igpu_target_text(value).encode(), 0o644)
+    return f"iGPU re-check target {value}"
+
+
 def system_remove(rel: str, root: Path) -> bool:
     if not SYSTEM_FILE.fullmatch(rel):
         raise HelperError(f"path not allowed: {rel}")
@@ -1330,6 +1411,10 @@ def install(user: str, root: Path, run=subprocess.run) -> list[str]:
     _run(run, ["systemctl", "enable", UNIT_NAME], check=False)
     restore_legacy(root, _gid())
     done.append(f"set {apply_perms(root)} hardware files to group {GROUP}")
+    if _app_file_ours(root / IGPU_SCRIPT) and not (root / IGPU_SCRIPT).is_symlink():
+        # An iGPU startup cap is set: bring its script up to this helper's.
+        _atomic_write(root / IGPU_SCRIPT, IGPU_APPLY_SCRIPT.encode(), 0o755)
+        done.append(f"updated /{IGPU_SCRIPT}")
     return done
 
 
@@ -1439,6 +1524,9 @@ def dispatch(role: str, cmd: str, rest: list[str], root: Path) -> int:
             return cmd_zensmu_capture(root)
         if cmd == "power-mode" and len(rest) == 1 and rest[0] in POWER_MODES:
             return _exec([find_tool("powerprofilesctl", root), "set", rest[0]])
+        if cmd == "igpu-target" and len(rest) == 1:
+            print(set_igpu_target(rest[0], root))
+            return 0
     if role == "admin":
         if cmd == "install" and not rest:
             print("\n".join(install(caller().pw_name, root)))

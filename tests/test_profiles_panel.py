@@ -660,3 +660,48 @@ def test_every_button_and_checkbox_has_a_tooltip(panel):
     kinds = (QPushButton, QCheckBox, QToolButton)
     missing = [w.text() for k in kinds for w in panel.findChildren(k) if not w.toolTip().strip()]
     assert missing == []
+
+
+# --- the iGPU re-check follows the applied profile ---
+
+FOLLOW = "corecycler.gui.profiles_panel.igpu_boot.follow"
+
+
+def test_apply_points_the_igpu_recheck_at_the_profile(panel):
+    _select(panel, "Quiet")
+    emitted = []
+    panel.applied.connect(lambda: emitted.append(1))
+    with patch(Q, return_value=YES), patch(FOLLOW, return_value=None) as follow:
+        panel._apply()
+    follow.assert_called_once_with(True, 1800, trying=False)
+    assert emitted == [1] and panel._status.text().startswith("Applied")
+
+
+def test_try_now_pauses_the_igpu_recheck(panel):
+    _select(panel, "Quiet")
+    with patch(Q, return_value=YES), patch(FOLLOW, return_value=None) as follow:
+        panel._try_now()
+    follow.assert_called_once_with(True, 1800, trying=True)
+
+
+def test_a_follow_failure_is_added_to_the_status(panel):
+    _select(panel, "Quiet")
+    with patch(Q, return_value=YES), patch(FOLLOW, return_value="iGPU re-check not updated: boom"):
+        panel._apply()
+    assert panel._status.text().startswith("Applied") and panel._status.text().endswith("not updated: boom")
+
+
+def test_auto_switch_points_the_igpu_recheck_at_the_profile(panel):
+    with patch(FOLLOW, return_value=None) as follow:
+        assert panel._make_switcher()._apply("Quiet")
+    follow.assert_called_once_with(True, 1800)
+
+
+def test_a_failed_apply_leaves_the_igpu_recheck(panel):
+    from types import SimpleNamespace
+
+    prof = store.find("Quiet", panel._dir).profile
+    rep = SimpleNamespace(ok=False, refused=False, rolled_back=True, message="Failed")
+    with patch(FOLLOW) as follow:
+        panel._after_apply(prof, rep, "apply")
+    follow.assert_not_called()

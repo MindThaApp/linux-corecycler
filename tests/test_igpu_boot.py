@@ -120,12 +120,14 @@ def test_disable_removes_only_marked(tmp_path):
 
 
 def test_status(tmp_path):
-    assert IgpuBoot(tmp_path, Runner()).status() == (False, None, 5)
+    assert IgpuBoot(tmp_path, Runner()).status()[:3] == (False, None, 5)
     IgpuBoot(tmp_path, Runner()).enable(2400, 7)
     run = Runner()
     st = IgpuBoot(tmp_path, run).status()
-    assert st == (True, 2400, 7) and run.calls == [["systemctl", "is-enabled", "corecycler-igpu-clock.service"]]
-    assert IgpuBoot(tmp_path, Runner(rc=1)).status() == (False, 2400, 7)
+    assert st == (True, 2400, 7, None, False) and run.calls == [
+        ["systemctl", "is-enabled", "corecycler-igpu-clock.service"]
+    ]
+    assert IgpuBoot(tmp_path, Runner(rc=1)).status()[:3] == (False, 2400, 7)
 
 
 def test_status_ignores_unmarked_conf(tmp_path):
@@ -244,3 +246,198 @@ def test_check_drift_failure_resets(tmp_path):
 
 def test_module_constants_sane():
     assert igpu_boot.MIN_MHZ < igpu_boot.MAX_MHZ
+
+
+# --- the re-check follows the applied profile ---
+
+
+def _target(tmp_path, value):
+    t = tmp_path / "run/corecycler/igpu-target"
+    t.parent.mkdir(parents=True, exist_ok=True)
+    t.write_text(f"{MARKER}\nTARGET={value}\n")
+    return t
+
+
+def _pause(tmp_path):
+    t = tmp_path / "run/corecycler/igpu-check-paused"
+    t.parent.mkdir(parents=True, exist_ok=True)
+    t.write_text(f"{MARKER}\n")
+
+
+def _run_env(env, tmp_path):
+    return {**env, "CORECYCLER_RUN_ROOT": str(tmp_path)}
+
+
+def test_script_applies_the_applied_profiles_target(tmp_path):
+    _, script, env, trace = _env(tmp_path, mhz=2650)
+    _target(tmp_path, 2750)
+    r = _run(script, _run_env(env, tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert "pp_od_clk_voltage s 1 2750" in _trace(trace)
+
+
+def test_check_holds_the_target_not_the_boot_cap(tmp_path):
+    od = "OD_SCLK:\n0:        600Mhz\n1:       2750Mhz\nOD_RANGE:\nSCLK:     600Mhz       2900Mhz\n"
+    _, script, env, trace = _env(tmp_path, mhz=2650, od=od, level="manual")
+    _target(tmp_path, 2750)
+    assert _run(script, _run_env(env, tmp_path), "--check").returncode == 0
+    assert _trace(trace) == []  # 2750 is the target: no drift
+
+
+def test_auto_target_resets_and_check_leaves_automatic_alone(tmp_path):
+    _, script, env, trace = _env(tmp_path, mhz=2650, level="manual")
+    _target(tmp_path, "auto")
+    r = _run(script, _run_env(env, tmp_path), "--check")
+    assert r.returncode == 0 and "automatic" in r.stderr
+    assert _trace(trace) == [
+        "pp_od_clk_voltage r",
+        "pp_od_clk_voltage c",
+        "power_dpm_force_performance_level auto",
+    ]
+    trace.unlink()
+    _, script, env, trace = _env(tmp_path / "b", mhz=2650, level="auto")
+    _target(tmp_path / "b", "auto")
+    assert _run(script, _run_env(env, tmp_path / "b"), "--check").returncode == 0
+    assert _trace(trace) == []
+
+
+@pytest.mark.parametrize("bad", ["99", "10001", "0275", "27a0", "2750; rm -rf /", "/etc/passwd", ""])
+def test_script_ignores_and_logs_a_bad_target(tmp_path, bad):
+    _, script, env, trace = _env(tmp_path, mhz=2650)
+    _target(tmp_path, bad)
+    r = _run(script, _run_env(env, tmp_path))
+    assert r.returncode == 0 and "ignored the target" in r.stderr
+    assert "pp_od_clk_voltage s 1 2650" in _trace(trace)  # the boot cap
+
+
+def test_pause_skips_only_the_periodic_check(tmp_path):
+    _, script, env, trace = _env(tmp_path, mhz=2650)
+    _pause(tmp_path)
+    env = _run_env(env, tmp_path)
+    assert _run(script, env, "--check").returncode == 0 and _trace(trace) == []
+    assert _run(script, env).returncode == 0  # boot and after sleep still apply
+    assert "pp_od_clk_voltage s 1 2650" in _trace(trace)
+
+
+def test_status_reads_target_and_pause(tmp_path, caplog):
+    IgpuBoot(tmp_path, Runner()).enable(2650, 5)
+    assert IgpuBoot(tmp_path, Runner()).status().target == 2650
+    _target(tmp_path, 2750)
+    st = IgpuBoot(tmp_path, Runner()).status()
+    assert (st.mhz, st.follow, st.target, st.paused) == (2650, 2750, 2750, False)
+    _target(tmp_path, "auto")
+    _pause(tmp_path)
+    st = IgpuBoot(tmp_path, Runner()).status()
+    assert st.auto and st.target is None and st.paused
+    _target(tmp_path, "50")
+    st = IgpuBoot(tmp_path, Runner()).status()
+    assert st.follow is None and st.target == 2650 and "ignored the iGPU re-check target" in caplog.text
+
+
+def _enabled(tmp_path):
+    boot = IgpuBoot(tmp_path, Runner())
+    boot.enable(2650, 5)
+    return boot
+
+
+def test_follow_apply_sets_the_target(tmp_path):
+    boot = _enabled(tmp_path)
+    assert igpu_boot.follow(True, 2750, boot=boot) is None
+    assert boot.status().target == 2750
+    igpu_boot.follow(True, None, boot=boot)  # Automatic
+    assert boot.status().auto
+    igpu_boot.follow(False, None, boot=boot)  # Not set leaves it
+    assert boot.status().auto
+
+
+def test_follow_try_now_pauses_until_the_next_apply(tmp_path):
+    boot = _enabled(tmp_path)
+    igpu_boot.follow(True, 2750, boot=boot)
+    igpu_boot.follow(True, 2800, trying=True, boot=boot)
+    st = boot.status()
+    assert st.paused and st.target == 2750  # the target stays the applied profile's
+    igpu_boot.follow(False, None, trying=True, boot=boot)  # a try that sets no iGPU clock
+    assert boot.status().paused
+    igpu_boot.follow(False, None, boot=boot)  # any Apply ends the pause, Not set keeps the target
+    st = boot.status()
+    assert not st.paused and st.target == 2750
+    igpu_boot.follow(True, 2800, trying=True, boot=boot)
+    igpu_boot.follow(True, 2600, boot=boot)
+    st = boot.status()
+    assert not st.paused and st.target == 2600
+
+
+def test_try_now_without_an_igpu_clock_does_not_pause(tmp_path):
+    boot = _enabled(tmp_path)
+    igpu_boot.follow(False, None, trying=True, boot=boot)
+    assert not boot.status().paused
+
+
+def test_follow_does_nothing_without_a_startup_cap(tmp_path):
+    boot = IgpuBoot(tmp_path, Runner())
+    assert igpu_boot.follow(True, 2750, boot=boot) is None
+    assert not (tmp_path / "run").exists()
+
+
+def test_set_target_as_user_uses_the_password_free_helper(monkeypatch):
+    from pathlib import Path
+
+    from corecycler import access
+
+    monkeypatch.setattr(igpu_boot.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(access, "use_helper", lambda root=None: Path("/usr/local/lib/zenwatt/zenwatt-hw"))
+    run = Runner()
+    ok, _ = IgpuBoot(Path("/"), run).set_target(2750)
+    assert ok
+    assert run.calls == [["pkexec", "/usr/local/lib/zenwatt/zenwatt-hw", "igpu-target", "2750"]]
+    assert not any("zenwatt-admin" in a or "zenwatt-extreme" in a for c in run.calls for a in c)
+    ok, msg = IgpuBoot(Path("/"), Runner(rc=1)).set_target("auto")
+    assert not ok
+
+
+def test_set_target_old_helper_asks_for_the_update(monkeypatch):
+    from pathlib import Path
+
+    from corecycler import access
+
+    monkeypatch.setattr(igpu_boot.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(access, "use_helper", lambda root=None: Path("/x"))
+
+    def run(argv, **kw):
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr="zenwatt-helper: command not allowed for hw: igpu-target"
+        )
+
+    ok, msg = IgpuBoot(Path("/"), run).set_target(2750)
+    assert not ok and msg == igpu_boot.HELPER_TOO_OLD
+
+
+def test_set_target_without_access_runs_nothing(monkeypatch):
+    from pathlib import Path
+
+    from corecycler import access
+
+    monkeypatch.setattr(igpu_boot.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(access, "use_helper", lambda root=None: None)
+    run = Runner()
+    ok, _ = IgpuBoot(Path("/"), run).set_target(2750)
+    assert not ok and run.calls == []
+
+
+@pytest.mark.parametrize("bad", [99, 10001, "2750 ", "x", "../etc", True])
+def test_set_target_refuses_bad_values(tmp_path, bad):
+    ok, _ = IgpuBoot(tmp_path, Runner()).set_target(bad)
+    assert not ok and not (tmp_path / "run").exists()
+
+
+def test_header_says_the_target_follows_the_applied_profile():
+    st = igpu_boot.BootStatus(True, 2650, 5, 2750)
+    text, conflict = igpu_boot.enforced_text(st, 2750)
+    assert text == "Enforced at boot, after sleep and every 5 min: 2750 MHz (follows the applied profile)"
+    assert not conflict
+    text, conflict = igpu_boot.enforced_text(st, 2650)
+    assert conflict and "2650 MHz will be set back within 5 min" in text
+    text, _ = igpu_boot.enforced_text(igpu_boot.BootStatus(True, 2650, 5, "auto"))
+    assert text.startswith("Enforced at boot, after sleep and every 5 min: automatic (follows")
+    text, conflict = igpu_boot.enforced_text(igpu_boot.BootStatus(True, 2650, 5, 2750, True), 2800)
+    assert "paused while values are tried" in text and not conflict

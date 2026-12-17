@@ -139,9 +139,9 @@ class IgpuCapHintRow(HintRow):
     different value back (the corecycler-igpu-clock-check timer)."""
 
     TIP = (
-        "The iGPU startup cap comes from the profile used at boot (Power & Clocks > Profiles > Use at boot). "
-        "systemd applies it at boot, after sleep and on its check timer, which sets any other iGPU max clock "
-        "back to it."
+        "The enforced iGPU cap is the boot profile's at boot (Power & Clocks > Profiles > Use at boot), then "
+        "the cap of each profile applied. systemd applies it after sleep and on its check timer, which sets "
+        "any other iGPU max clock back to it."
     )
 
     def __init__(self, spin: QAbstractSpinBox) -> None:

@@ -687,4 +687,9 @@ def cli_apply(name: str, allow_unproven: bool = False) -> int:
     cur, card = current_state(zen, ig)
     rep = apply(prof, zen, ig, list_results(), allow_unproven=allow_unproven, current=cur, card_max_mhz=card)
     print(rep.message)
+    if rep.ok:
+        from corecycler.power import igpu_boot
+
+        if note := igpu_boot.follow(prof.igpu_set, prof.igpu_max_mhz):
+            print(note)
     return 0 if rep.ok else 1

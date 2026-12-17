@@ -409,7 +409,7 @@ class ZenSmuTab(QWidget):
         self._igpu_check.setSuffix(" min")
         self._igpu_check.setSpecialValueText("iGPU re-check off")
         self._igpu_check.setToolTip(
-            "How often the iGPU startup cap is checked and put back if something reset it "
+            "How often the enforced iGPU cap (the applied profile's) is checked and put back if something reset it "
             "(corecycler-igpu-clock-check timer). 0 turns the check off. Saved by Use at boot."
         )
         self._igpu_check.setAccessibleName("iGPU re-check interval")
@@ -433,9 +433,11 @@ class ZenSmuTab(QWidget):
         self._igpu_enforced_lbl = QLabel("")
         self._igpu_enforced_lbl.setWordWrap(True)
         self._igpu_enforced_lbl.setToolTip(
-            "The iGPU startup cap comes from the profile used at boot. It is written to "
-            "/etc/corecycler/igpu-clock.conf and applied by systemd at boot, after sleep and by the "
-            "corecycler-igpu-clock-check timer, which puts it back whenever the live iGPU clock differs."
+            "At boot the enforced iGPU cap is the boot profile's (/etc/corecycler/igpu-clock.conf). Apply, "
+            "Save & apply and auto-switch make it the applied profile's cap until the next reboot "
+            "(Automatic resets it, Not set leaves it; Try now pauses the re-check until the next Apply). "
+            "systemd applies it after sleep, and the corecycler-igpu-clock-check timer puts it back whenever "
+            "the live iGPU clock differs."
         )
         outer.addWidget(self._igpu_enforced_lbl)
 
@@ -627,24 +629,27 @@ class ZenSmuTab(QWidget):
             self._show_igpu_enforced(None)
             self._workload_panel.set_now(igpu=None)
             return
-        want = self._boot.mhz
-        drifted = st.level != "manual" or st.od_max != want
+        want = self._boot.target  # None: the re-check holds automatic
+        manual_off = st.level != "manual" or st.od_max != want
+        drifted = st.level != "auto" if self._boot.auto else manual_off
         if (
             heal
             and self._boot.enabled
             and self._boot.check_minutes
-            and want is not None
+            and not self._boot.paused
+            and (want is not None or self._boot.auto)
             and not self._drift_off
             and drifted
         ):
             was = st.od_max
-            done, msg = self._igpu_clock.set_max(want)
+            done, msg = self._igpu_clock.reset() if want is None else self._igpu_clock.set_max(want)
             log.warning("iGPU clock drifted (mode %s, %s MHz): %s", st.level, was, msg)
+            goal = "automatic" if want is None else f"{want} MHz"
             if done:
-                self._say(f"The iGPU clock drifted to {was} MHz; the boot profile's {want} MHz was put back")
+                self._say(f"The iGPU clock drifted to {was} MHz; the enforced {goal} was put back")
                 st = self._igpu_clock.read() or st
             else:
-                self._say(f"The iGPU clock drifted to {was} MHz; putting the boot cap back failed: {msg}")
+                self._say(f"The iGPU clock drifted to {was} MHz; putting {goal} back failed: {msg}")
         self._workload_panel.refresh_stock(igpu_max=st.range_max)
         self._show_igpu_enforced(st.od_max if st.level == "manual" else None)
         self._workload_panel.set_now(igpu="automatic" if st.level != "manual" else f"{st.od_max} MHz")
@@ -688,7 +693,7 @@ class ZenSmuTab(QWidget):
         ok, msg = self._igpu_boot.enable(boot.mhz, 0)
         self._say(msg)
         if ok:
-            self._boot = BootStatus(True, boot.mhz, 0)
+            self._boot = boot._replace(check_minutes=0)
             self._igpu_check.setValue(0)
         self._show_boot_summary()
         self._show_igpu_clock(self._igpu_clock.read())

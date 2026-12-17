@@ -196,7 +196,7 @@ Each helper program does one class of work and has its own polkit action:
 
 | Program | Does | Password |
 |---|---|---|
-| `zenwatt-hw` | SMU commands from a fixed list (Curve Optimizer, PPT/TDC/EDC, scalar, boost limit) with range checks per CPU generation; reads the core-fuse SMN addresses only; zensmu writes within its safe limits; the OS power mode | none for group `zenwatt`, in any session |
+| `zenwatt-hw` | SMU commands from a fixed list (Curve Optimizer, PPT/TDC/EDC, scalar, boost limit) with range checks per CPU generation; reads the core-fuse SMN addresses only; zensmu writes within its safe limits; the OS power mode; the iGPU re-check target (`/run/corecycler/igpu-target`: a clock in range or `auto`, nothing else) | none for group `zenwatt`, in any session |
 | `zenwatt-extreme` | zensmu writes with `--allow-extreme` | administrator, every time |
 | `zenwatt-admin` | boot services, the zensmu boot profile, setup and undo | administrator, every time |
 
