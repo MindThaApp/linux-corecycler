@@ -460,8 +460,8 @@ def _row(panel, core):
 
 def _select(panel, name):
     for i in range(panel._list.count()):
-        if panel._list.item(i).data(0x0100) == name:
-            panel._list.setCurrentRow(i)
+        if panel._list.itemData(i) == name:
+            panel._list.setCurrentIndex(i)
             return
     raise AssertionError(name)
 

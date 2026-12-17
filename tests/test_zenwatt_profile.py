@@ -564,7 +564,7 @@ def test_tab_use_at_boot_with_built_in_stock(tab, tmp_path):
     panel = tab._workload_panel
     panel._async = False
     panel.reload()
-    panel._list.setCurrentRow(0)
+    panel._list.setCurrentIndex(0)
     assert panel._current_name() == builtin.STOCK_KEY
     with (
         patch(YES, return_value=QMessageBox.StandardButton.Yes),
@@ -581,7 +581,7 @@ def test_tab_use_at_boot_with_built_in_stock(tab, tmp_path):
     assert not board_defaults.profile_sets_power(path)  # Stock at boot writes no power values
     tab._boot_prof = tab._boot_profile.status()
     panel.reload()
-    assert "(at boot)" in panel._list.item(0).text()
+    assert "(at boot)" in panel._list.itemText(0)
 
 
 def test_tab_use_at_boot_with_stock_writes_files_only_after_confirm(tab, tmp_path):
@@ -592,7 +592,7 @@ def test_tab_use_at_boot_with_stock_writes_files_only_after_confirm(tab, tmp_pat
     panel = tab._workload_panel
     panel._async = False
     panel.reload()
-    panel._list.setCurrentRow(0)
+    panel._list.setCurrentIndex(0)
     path = builtin.builtin_path(tmp_path / "profiles")
     with patch(YES, return_value=QMessageBox.StandardButton.No) as ask:
         tab._use_at_boot()

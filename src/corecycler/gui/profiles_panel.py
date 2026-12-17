@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QBrush
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -30,8 +31,6 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -400,12 +399,19 @@ class ProfilesPanel(QGroupBox):
         row.addStretch()
         v.addLayout(row)
 
-        v.addWidget(QLabel("Profiles"))
-        self._list = QListWidget()
-        self._list.setProperty("copyable_keep_selection", True)
-        self._list.setMaximumHeight(130)
-        self._list.currentItemChanged.connect(self._on_profile_chosen)
-        v.addWidget(self._list)
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("Profile:"))
+        self._list = QComboBox()
+        self._list.setToolTip(
+            "Pick a profile to show and edit. [Proven] profiles are within your proven limits; "
+            "(at boot) marks the one the boot service applies."
+        )
+        self._list.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._list.setMinimumContentsLength(24)
+        self._shown = -1  # the index the editor currently belongs to
+        self._list.currentIndexChanged.connect(self._on_profile_chosen)
+        prow.addWidget(self._list, 1)
+        v.addLayout(prow)
         row = QHBoxLayout()
         self._apply_btn = _btn(
             "Apply",
@@ -796,8 +802,8 @@ class ProfilesPanel(QGroupBox):
             return
         self._defaults = defaults
         self._builtin = builtin.entry(builtin.stock_profile(defaults), self._dir)
-        if self._list.count() and self._list.item(0).data(Qt.ItemDataRole.UserRole) == builtin.STOCK_KEY:
-            self._list.item(0).setText(self._stock_text())  # the out-of-date label follows the values
+        if self._list.count() and self._list.itemData(0, Qt.ItemDataRole.UserRole) == builtin.STOCK_KEY:
+            self._list.setItemText(0, self._stock_text())  # the out-of-date label follows the values
         if self._is_stock():
             self._load_editor()
 
@@ -882,34 +888,39 @@ class ProfilesPanel(QGroupBox):
         boot = self._boot_source()
         self._list.blockSignals(True)
         self._list.clear()
-        it = QListWidgetItem(self._stock_text(boot))
-        it.setToolTip("Factory settings, built in and read-only. Stock settings need no proof.")
-        it.setForeground(Qt.GlobalColor.darkGreen)
-        it.setData(Qt.ItemDataRole.UserRole, builtin.STOCK_KEY)
-        self._list.addItem(it)
-        if keep == builtin.STOCK_KEY:
-            self._list.setCurrentItem(it)
+        self._add_entry(
+            self._stock_text(boot),
+            builtin.STOCK_KEY,
+            "Factory settings, built in and read-only. Stock settings need no proof.",
+            Qt.GlobalColor.darkGreen,
+        )
         for e in self._entries:
             at_boot = " (at boot)" if zenwatt_profile.same_file(boot, e.path) else ""
             if e.profile is None:
-                it = QListWidgetItem(f"[Unreadable] {e.name}{at_boot}")
-                it.setToolTip(e.error or "")
-                it.setForeground(Qt.GlobalColor.darkRed)
+                self._add_entry(f"[Unreadable] {e.name}{at_boot}", e.name, e.error or "", Qt.GlobalColor.darkRed)
             else:
                 st = wl.check(e.profile, self._results, self._card_max)
-                it = QListWidgetItem(f"[{st.label}] {e.name}{at_boot}")
-                it.setToolTip("Within proven limits" if st.proven else "\n".join(st.reasons))
-                it.setForeground(Qt.GlobalColor.darkGreen if st.proven else Qt.GlobalColor.darkYellow)
-            it.setData(Qt.ItemDataRole.UserRole, e.name)
-            self._list.addItem(it)
-            if e.name == keep:
-                self._list.setCurrentItem(it)
+                self._add_entry(
+                    f"[{st.label}] {e.name}{at_boot}",
+                    e.name,
+                    "Within proven limits" if st.proven else "\n".join(st.reasons),
+                    Qt.GlobalColor.darkGreen if st.proven else Qt.GlobalColor.darkYellow,
+                )
+        i = self._list.findData(keep)
+        if i < 0 and self._list.count():
+            i = 1 if self._list.count() > 1 else 0  # the first user profile, if any
+        self._list.setCurrentIndex(i)
+        self._shown = self._list.currentIndex()
         self._list.blockSignals(False)
-        if self._list.currentItem() is None and self._list.count():
-            self._list.setCurrentRow(1 if self._list.count() > 1 else 0)  # the first user profile, if any
         if keep_editor and self._current_name() == keep:
             return  # same profile, edits not saved: leave the editor alone
         self._load_editor()
+
+    def _add_entry(self, text: str, key: str, tip: str, colour) -> None:
+        self._list.addItem(text, key)
+        i = self._list.count() - 1
+        self._list.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
+        self._list.setItemData(i, QBrush(colour), Qt.ItemDataRole.ForegroundRole)
 
     def _stock_text(self, boot: str | None = None) -> str:
         boot = boot if boot is not None else self._boot_source()
@@ -920,8 +931,8 @@ class ProfilesPanel(QGroupBox):
         return f"[Proven] {builtin.label(e.name for e in self._entries)}{at_boot}"
 
     def _current_name(self) -> str | None:
-        it = self._list.currentItem()
-        return it.data(Qt.ItemDataRole.UserRole) if it else None
+        i = self._list.currentIndex()
+        return self._list.itemData(i, Qt.ItemDataRole.UserRole) if i >= 0 else None
 
     def _entry(self, name: str | None = None) -> store.Entry | None:
         name = name if name is not None else self._current_name()
@@ -962,9 +973,9 @@ class ProfilesPanel(QGroupBox):
 
     def select_path(self, path: str | Path | None) -> None:
         for i in range(self._list.count()):
-            e = self._entry(self._list.item(i).data(Qt.ItemDataRole.UserRole))
+            e = self._entry(self._list.itemData(i, Qt.ItemDataRole.UserRole))
             if e is not None and zenwatt_profile.same_file(path, e.path):
-                self._list.setCurrentRow(i)
+                self._list.setCurrentIndex(i)
                 return
 
     def _selected_result(self) -> str | None:
@@ -1004,28 +1015,30 @@ class ProfilesPanel(QGroupBox):
         self._dirty.clear()
         self._sync_read_only()
 
-    def _set_current_quietly(self, item: QListWidgetItem | None) -> None:
+    def _set_current_quietly(self, index: int) -> None:
         self._list.blockSignals(True)
         try:
-            self._list.setCurrentItem(item)
+            self._list.setCurrentIndex(index)
         finally:
             self._list.blockSignals(False)
+        self._shown = self._list.currentIndex()
 
-    def _on_profile_chosen(self, cur: QListWidgetItem | None, prev: QListWidgetItem | None) -> None:
+    def _on_profile_chosen(self, cur: int) -> None:
         """Another profile was picked: unsaved edits of the one left are saved, dropped or kept first."""
-        if prev is None or cur is None or self._asking:
+        prev = self._shown
+        if prev < 0 or cur < 0 or self._asking:
+            self._shown = cur
             self._load_editor()
             return
         self._set_current_quietly(prev)  # the editor still belongs to prev
         if not self._ask_about_unsaved(self._goto_name(cur)):
             return  # stay on prev with the edits
-        if self._list.currentItem() is prev:  # not moved by a reload after a save
+        if self._list.currentIndex() == prev:  # not moved by a reload after a save
             self._set_current_quietly(cur)
             self._load_editor()
 
-    @staticmethod
-    def _goto_name(item: QListWidgetItem) -> str | None:
-        name = item.data(Qt.ItemDataRole.UserRole)
+    def _goto_name(self, index: int) -> str | None:
+        name = self._list.itemData(index, Qt.ItemDataRole.UserRole)
         return name if isinstance(name, str) else None
 
     def _ask_about_unsaved(self, goto: str | None = None) -> bool:

@@ -76,7 +76,7 @@ def test_typing_after_a_collapsed_section_is_expanded_and_after_selecting_a_prof
         sec.toggle.setChecked(False)
         sec.toggle.setChecked(True)
     for i in range(panel._list.count()):
-        panel._list.setCurrentRow(i)
+        panel._list.setCurrentIndex(i)
         QApplication.processEvents()
         if panel._is_stock():
             continue
@@ -84,12 +84,12 @@ def test_typing_after_a_collapsed_section_is_expanded_and_after_selecting_a_prof
 
 
 def test_stock_is_read_only_and_says_so(panel):
-    panel._list.setCurrentRow(0)
+    panel._list.setCurrentIndex(0)
     assert panel._is_stock() and not panel._spins["apu_slow"].isEnabled()
     assert "read-only" in panel._editor_box.title()
     sp = _type_disabled(panel)
     assert sp.opt() is None or sp.opt() == panel._spins["apu_slow"].opt()
-    panel._list.setCurrentRow(1)
+    panel._list.setCurrentIndex(1)
     assert "read-only" not in panel._editor_box.title()
 
 

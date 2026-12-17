@@ -78,14 +78,14 @@ def _set_cpu_result(tmp_path, name, rid):
 
 def _select(p, name):
     for i in range(p._list.count()):
-        if p._list.item(i).data(0x0100) == name:
-            p._list.setCurrentRow(i)
+        if p._list.itemData(i) == name:
+            p._list.setCurrentIndex(i)
             return
     raise AssertionError(name)
 
 
 def test_builds_with_badges(panel):
-    texts = [panel._list.item(i).text() for i in range(panel._list.count())]
+    texts = [panel._list.itemText(i) for i in range(panel._list.count())]
     assert len(texts) == 7  # Stock plus the six seeded profiles
     assert all(t.startswith("[Proven]") for t in texts)  # Stock results seeded
     assert panel._res_table.rowCount() == 3  # Stock CPU, tuned CPU, Stock GPU
@@ -96,8 +96,8 @@ def test_unproven_badge_and_tooltip(panel, tmp_path):
     _set_cpu_result(tmp_path, "Max", rid)
     panel.reload()
     _select(panel, "Max")
-    item = panel._list.currentItem()
-    assert item.text().startswith("[Unproven]") and "4000" in item.toolTip()
+    i = panel._list.currentIndex()
+    assert panel._list.itemText(i).startswith("[Unproven]") and "4000" in panel._list.itemData(i, 3)
 
 
 def test_apply_calls_through_after_yes(panel):
@@ -353,7 +353,7 @@ def test_saving_the_boot_profile_says_to_use_it_at_boot_again(panel, tmp_path):
     panel._boot_source = lambda: str(path)
     panel.reload()
     _select(panel, "Quiet")
-    assert panel._list.currentItem().text().endswith("Quiet (at boot)")
+    assert panel._list.currentText().endswith("Quiet (at boot)")
     panel._save()
     assert "Use at boot again" in panel._status.text()
     panel._name.setText("Other")
@@ -620,10 +620,10 @@ def test_no_dialog_without_edits(panel):
 def test_stock_apply_skips_save_dialog(panel):
     from corecycler.profiles import builtin
 
-    panel._list.setCurrentRow(0)
+    panel._list.setCurrentIndex(0)
     for i in range(panel._list.count()):
-        if panel._list.item(i).data(0x0100) == builtin.STOCK_KEY:
-            panel._list.setCurrentRow(i)
+        if panel._list.itemData(i) == builtin.STOCK_KEY:
+            panel._list.setCurrentIndex(i)
     assert not panel._has_unsaved()
 
 
@@ -911,3 +911,47 @@ def test_a_failed_apply_leaves_the_igpu_recheck(panel):
     with patch(FOLLOW) as follow:
         panel._after_apply(prof, rep, "apply")
     follow.assert_not_called()
+
+
+# --- profile dropdown ----------------------------------------------------------------
+
+
+def test_dropdown_has_stock_and_picking_loads_the_editor(panel):
+    from corecycler.profiles import builtin
+
+    assert panel._list.itemData(0) == builtin.STOCK_KEY
+    _select(panel, "Max")
+    assert panel._current_name() == "Max"
+    assert panel._name.text() == "Max"
+    panel._list.setCurrentIndex(0)
+    assert panel._is_stock()
+
+
+def test_cancel_in_unsaved_prompt_restores_the_dropdown(panel):
+    _select(panel, "Quiet")
+    _edited(panel)
+    other = panel._list.findData("Max")
+    with patch(DIALOG, return_value="cancel") as ask:
+        panel._list.setCurrentIndex(other)
+    assert ask.call_count == 1  # restoring the old item did not ask again
+    assert panel._current_name() == "Quiet"
+    assert panel._fmax.value() == 3111  # edits kept
+
+
+def test_dropdown_follows_new_duplicate_rename_delete(panel, tmp_path):
+    _select(panel, "Quiet")
+    panel._duplicate()
+    assert panel._current_name() == "Quiet (2)"
+    panel._new()
+    assert panel._current_name() == "New profile 1"
+    with patch("corecycler.gui.profiles_panel.QInputDialog.getText", return_value=("Calm", True)):
+        panel._rename()
+    assert panel._current_name() == "Calm"
+
+    def trash(path, boot=None):
+        path.unlink()  # stands in for the Trash in this throwaway folder
+        return True, "Moved to the Trash"
+
+    with patch(Q, return_value=YES), patch("corecycler.gui.profiles_panel.zenwatt_profile.trash", trash):
+        panel._delete()
+    assert panel._list.findData("Calm") < 0 and panel._current_name() is not None
