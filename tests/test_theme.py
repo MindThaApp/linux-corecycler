@@ -8,6 +8,7 @@ the color values themselves.
 
 from __future__ import annotations
 
+import os
 import sys as _sys
 
 import pytest
@@ -356,3 +357,72 @@ class TestSwitchingThemes:
             app.setPalette(original)
             app.setStyleSheet(sheet)
             style._state["name"] = themes.SYSTEM
+
+
+class TestFollowConnectsOnce:
+    def test_repeated_follow_applies_once_per_change(self, monkeypatch):
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        try:
+            for _ in range(3):
+                style.follow(app)
+            calls = []
+            monkeypatch.setattr(style, "apply_theme", lambda a, n: calls.append(n))
+            app.styleHints().colorSchemeChanged.emit(Qt.ColorScheme.Dark)
+            assert len(calls) == 1
+        finally:
+            app.styleHints().colorSchemeChanged.disconnect()
+            style._state["slot"] = None
+
+
+class TestPrivateIconFolder:
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        return tmp_path
+
+    def test_icons_land_in_the_private_cache(self, home):
+        up, down = style._arrow_files("#123456")
+        tick = style._tick_file("#123456")
+        for p in (up, down, tick):
+            assert p.startswith(str(home / ".cache/corecycler/style"))
+            assert os.path.isfile(p)
+        assert (home / ".cache/corecycler/style").stat().st_mode & 0o077 == 0
+
+    def test_prefers_the_runtime_dir(self, home, monkeypatch):
+        run = home / "run"
+        run.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(run))
+        assert style._tick_file("#123456").startswith(str(run / "corecycler-style"))
+
+    def test_group_writable_folder_is_refused(self, home):
+        folder = home / ".cache/corecycler/style"
+        folder.mkdir(parents=True)
+        folder.chmod(0o770)
+        assert not os.path.exists(style._tick_file("#123456"))
+
+    def test_symlinked_folder_is_refused(self, home):
+        target = home / "elsewhere"
+        target.mkdir()
+        (home / ".cache/corecycler").mkdir(parents=True)
+        (home / ".cache/corecycler/style").symlink_to(target)
+        style._tick_file("#123456")
+        assert list(target.iterdir()) == []
+
+    def test_folder_owned_by_someone_else_is_refused(self, home, monkeypatch):
+        style._tick_file("#123456")
+        monkeypatch.setattr(os, "getuid", lambda: os.stat(home).st_uid + 1)
+        assert style._icon_folder() is None
+
+    def test_symlink_at_the_file_name_is_not_followed(self, home):
+        style._tick_file("#123456")
+        folder = home / ".cache/corecycler/style"
+        victim = home / "victim.txt"
+        victim.write_text("keep")
+        link = folder / "tick-654321.svg"
+        link.symlink_to(victim)
+        style._tick_file("#654321")
+        assert victim.read_text() == "keep"

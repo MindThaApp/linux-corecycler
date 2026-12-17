@@ -8,14 +8,16 @@ value freezes it at import time and a scheme change is then never seen.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
-import tempfile
+import stat
 from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 
+from corecycler.config.paths import user_home
 from corecycler.gui import themes
 from corecycler.tuner.state import TunerPhase
 
@@ -334,32 +336,67 @@ def _resolve_entry(t: dict, palette: QPalette) -> dict[str, object]:
     return resolve(t["base"], palette, t["accent"], t.get("chart"), t.get("chart_bg"))
 
 
+def _icon_folder() -> str | None:
+    """A private per-user folder for the SVG icons, or None when it can't be trusted."""
+    uid = os.getuid()
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    base = None
+    if runtime and os.path.isdir(runtime) and os.stat(runtime).st_uid == uid:
+        base = os.path.join(runtime, "corecycler-style")
+    if base is None:
+        base = str(user_home() / ".cache" / "corecycler" / "style")
+    try:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        st = os.lstat(base)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+        return None
+    return base
+
+
+def _write_icon(folder: str | None, name: str, svg: str) -> str:
+    """Write one icon atomically without following symlinks; returns its path either way."""
+    path = os.path.join(folder or str(user_home() / ".cache" / "corecycler" / "style"), name)
+    if folder is None:
+        return path.replace(os.sep, "/")
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == svg:
+                return path.replace(os.sep, "/")
+    except OSError:
+        pass
+    tmp = os.path.join(folder, f".{name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(svg)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+    return path.replace(os.sep, "/")
+
+
 def _arrow_files(color: str) -> tuple[str, str]:
     """Up / down chevrons as SVG files: stylesheets can only take images from files."""
-    folder = os.path.join(tempfile.gettempdir(), f"corecycler-style-{os.getuid()}")
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    folder = _icon_folder()
     out = []
     for which, d in (("up", "M3 8l4-4 4 4"), ("down", "M3 5l4 4 4-4")):
-        path = os.path.join(folder, f"{which}-{color.lstrip('#')}.svg")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(
-                f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="{d}" fill="none" '
-                f'stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-            )
-        out.append(path.replace(os.sep, "/"))
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="{d}" fill="none" '
+            f'stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        )
+        out.append(_write_icon(folder, f"{which}-{color.lstrip('#')}.svg", svg))
     return out[0], out[1]
 
 
 def _tick_file(color: str) -> str:
-    folder = os.path.join(tempfile.gettempdir(), f"corecycler-style-{os.getuid()}")
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    path = os.path.join(folder, f"tick-{color.lstrip('#')}.svg")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="M3 7.5l3 3 5-6.5" fill="none" '
-            f'stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-        )
-    return path.replace(os.sep, "/")
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="M3 7.5l3 3 5-6.5" fill="none" '
+        f'stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    )
+    return _write_icon(_icon_folder(), f"tick-{color.lstrip('#')}.svg", svg)
 
 
 def scrollbar_qss(colors) -> str:
@@ -538,7 +575,14 @@ def follow(app, name: str = themes.SYSTEM) -> None:
         _state["system_palette"] = QPalette(app.palette())
         apply_theme(app, themes.SYSTEM)
 
-    hints.colorSchemeChanged.connect(lambda _scheme: _on_desktop_change())
+    # one handler per app: repeated follow() calls only re-apply
+    old = _state.get("slot")
+    if old is not None:
+        with contextlib.suppress(RuntimeError, TypeError):
+            hints.colorSchemeChanged.disconnect(old)
+    slot = lambda _scheme: _on_desktop_change()  # noqa: E731
+    _state["slot"] = slot
+    hints.colorSchemeChanged.connect(slot)
     apply_theme(app, name)
 
 
