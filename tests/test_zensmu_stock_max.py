@@ -136,3 +136,11 @@ def test_every_button_checkbox_and_spin_box_in_the_tab_has_a_tooltip():
     for label in ("Apply", "Save", "Try now", "Use at boot", "Stop at boot", "Change", "Stop re-applying",
                   "Allow extreme values", "Fill weak", "Clear limits", "Stock", "Max"):  # fmt: skip
         assert label in names
+
+
+def test_persistence_buttons_pass_their_action():
+    tab = _tab()
+    for action, btn in tab._persist_btns.items():
+        with patch.object(tab, "_persist") as persist:
+            btn.click()
+        persist.assert_called_once_with(action)

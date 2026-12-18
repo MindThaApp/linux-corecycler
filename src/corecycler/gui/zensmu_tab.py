@@ -778,7 +778,7 @@ class ZenSmuTab(QWidget):
         }
         for action in labels:
             self._persist_btns[action] = self._button(
-                labels[action], tips[action], lambda a=action: self._persist(a), row
+                labels[action], tips[action], lambda _checked=False, a=action: self._persist(a), row
             )
         row.addStretch()
         v.addLayout(row)
