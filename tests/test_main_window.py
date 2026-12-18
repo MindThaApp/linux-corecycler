@@ -36,6 +36,7 @@ def _mw(**over):
     ns._memory_tab = MagicMock()
     ns._smu_tab = MagicMock()
     ns._monitor_tab = MagicMock()
+    ns._refresh_core_list_soon = MagicMock()
     ns._core_grid = MagicMock()
     ns._core_grid._cells = {0: None, 1: None}
     ns._elapsed_timer = MagicMock()

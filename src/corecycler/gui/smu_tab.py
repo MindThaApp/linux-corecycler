@@ -76,6 +76,7 @@ class SMUTab(QWidget):
         status_layout = QHBoxLayout(status_group)
 
         self._status_label = QLabel("Checking ryzen_smu driver...")
+        self._status_label.setWordWrap(True)
         self._status_label.setFont(QFont("monospace", 10))
         status_layout.addWidget(self._status_label)
 

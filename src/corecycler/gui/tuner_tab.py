@@ -270,6 +270,7 @@ class TunerTab(QWidget):
         # Status bar
         status_layout = QHBoxLayout()
         self._status_label = QLabel("Status: Idle")
+        self._status_label.setWordWrap(True)
         self._status_label.setFont(QFont("monospace", 11, QFont.Weight.Bold))
         status_layout.addWidget(self._status_label)
 

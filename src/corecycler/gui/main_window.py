@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QActionGroup, QFont, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -99,6 +99,45 @@ class TestWorker(QThread):
             self.crashed.emit(str(exc))
 
 
+class _SideTabWidget(QTabWidget):
+    """Tab widget whose tab bar spans the full width, with an optional column under it, left of the page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("mainTabs")
+        self._side: QWidget | None = None
+        self._side_width = 0
+
+    def set_side(self, widget: QWidget, width: int) -> None:
+        widget.setParent(self)
+        self._side = widget
+        self._side_width = width
+        widget.hide()
+
+    def set_side_visible(self, on: bool) -> None:
+        if self._side is None or self._side.isVisibleTo(self) == on:
+            return
+        self._side.setVisible(on)
+        self.setStyleSheet(f"#mainTabs::pane {{ margin-left: {self._side_width + 6}px; }}" if on else "")
+        self._place()
+
+    def _place(self) -> None:
+        if self._side is None or not self._side.isVisibleTo(self):
+            return
+        top = self.tabBar().geometry().bottom() + 4
+        self._side.setGeometry(0, top, self._side_width, max(0, self.height() - top))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._place()
+
+    def event(self, event) -> bool:
+        handled = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:
+            self._place()
+        return handled
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -182,44 +221,18 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         self._build_access_banner(outer)
-        body = QWidget()
-        outer.addWidget(body, stretch=1)
-        main_layout = QHBoxLayout(body)
-
-        # left: core grid
-        left = QVBoxLayout()
-        left.setContentsMargins(0, 0, 0, 0)
-
-        cpu_label = QLabel(self._topology.model_name if self._topology else "Unknown CPU")
-        cpu_label.setFont(QFont("monospace", 11, QFont.Weight.Bold))
-        cpu_label.setStyleSheet("padding: 4px 6px;")
-        cpu_label.setMaximumWidth(200)
-        cpu_label.setWordWrap(True)
-        left.addWidget(cpu_label)
-
-        if self._topology:
-            info_parts = [f"{self._topology.physical_cores}C/{self._topology.logical_cpus_count}T"]
-            if self._topology.ccds > 1:
-                info_parts.append(f"{self._topology.ccds} CCDs")
-            if self._topology.is_x3d:
-                info_parts.append("X3D V-Cache")
-            if self._topology.smt_enabled:
-                info_parts.append("SMT")
-            info_label = QLabel(" | ".join(info_parts))
-            info_label.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM}; padding: 0 6px;")
-            left.addWidget(info_label)
+        # Tabs span the whole window; the core list sits under the tab bar, left of the page,
+        # and only shows while it is useful (see _refresh_core_list).
+        self._tabs = _SideTabWidget()
+        self._tabs.setContentsMargins(0, 0, 0, 0)
+        self._tabs.setDocumentMode(True)
+        outer.addWidget(self._tabs, stretch=1)
 
         self._core_grid = CoreGridWidget(self._topology, tested_only=self._settings.core_panel_tested_only)
         self._core_grid.tested_only_changed.connect(self._on_core_panel_mode_changed)
-        self._core_grid.setMaximumWidth(200)
-        left.addWidget(self._core_grid)
-
-        main_layout.addLayout(left, stretch=0)
-
-        # right: tabs — align with CPU header on the left
-        self._tabs = QTabWidget()
-        self._tabs.setContentsMargins(0, 0, 0, 0)
-        self._tabs.setDocumentMode(True)
+        self._core_grid.status_changed.connect(self._refresh_core_list)
+        self._tabs.set_side(self._core_grid, 200)
+        self._refresh_core_list()
 
         self._config_tab = ConfigTab(self._topology)
         self._config_tab.set_profile(self._settings.active_profile)
@@ -286,7 +299,39 @@ class MainWindow(QMainWindow):
 
         self._arrange_tabs()
         self._tabs.currentChanged.connect(self._on_tab_changed)
-        main_layout.addWidget(self._tabs, stretch=2)
+
+    def _cpu_summary(self) -> tuple[str, str]:
+        """CPU model and a short 'cores | CCDs | SMT' line for the bottom bar."""
+        model = self._topology.model_name if self._topology else "Unknown CPU"
+        if not self._topology:
+            return model, ""
+        parts = [f"{self._topology.physical_cores}C/{self._topology.logical_cpus_count}T"]
+        if self._topology.ccds > 1:
+            parts.append(f"{self._topology.ccds} CCDs")
+        if self._topology.is_x3d:
+            parts.append("X3D V-Cache")
+        if self._topology.smt_enabled:
+            parts.append("SMT")
+        return model, " | ".join(parts)
+
+    def _refresh_core_list(self) -> None:
+        """Show the core list while a run is active or any core has a result (or when always asked)."""
+        grid = getattr(self, "_core_grid", None)
+        if grid is None:
+            return
+        on = self._settings.always_show_core_list or self._fx_busy() or grid.has_results()
+        self._tabs.set_side_visible(on)
+
+    def _refresh_core_list_soon(self) -> None:
+        """Run state flips just after the signal that announces it."""
+        QTimer.singleShot(0, self._refresh_core_list)
+
+    def _on_always_show_core_list(self, on: bool) -> None:
+        self._settings.always_show_core_list = on
+        current = load_settings()
+        current.always_show_core_list = on
+        save_settings(current)
+        self._refresh_core_list()
 
     def _tuning_active(self) -> bool:
         """True while any run is open, so profiles wait: tuning here (paused
@@ -325,8 +370,6 @@ class MainWindow(QMainWindow):
         self._panic_btn.setStyleSheet(button_qss(theme.BTN_RED))
         self._panic_btn.clicked.connect(self._panic)
         row.addWidget(self._panic_btn)
-
-        self._build_settings_menu(row)
 
         self._tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._update_safety_buttons()
@@ -425,6 +468,14 @@ class MainWindow(QMainWindow):
         )
         self._tray_action.setChecked(self._settings.keep_running_in_tray)
         self._tray_action.toggled.connect(self._set_keep_in_tray)
+        self._core_list_action = menu.addAction("Always show core list")
+        self._core_list_action.setCheckable(True)
+        self._core_list_action.setToolTip(
+            "The core list shows itself while a test or the Auto-Tuner runs, and stays while a core has a result.\n"
+            "Tick this to keep it visible all the time."
+        )
+        self._core_list_action.setChecked(self._settings.always_show_core_list)
+        self._core_list_action.toggled.connect(self._on_always_show_core_list)
         button.setMenu(menu)
         row.addWidget(button)
         self._settings_btn = button
@@ -548,6 +599,17 @@ class MainWindow(QMainWindow):
     def _setup_status_bar(self) -> None:
         self._status_bar = QStatusBar()
         self.setStatusBar(self._status_bar)
+        # Bottom-left: Settings, then the CPU in one dim line.
+        holder = QWidget()
+        holder_row = QHBoxLayout(holder)
+        holder_row.setContentsMargins(4, 0, 0, 0)
+        self._build_settings_menu(holder_row)
+        self._status_bar.addWidget(holder)
+        model, info = self._cpu_summary()
+        self._cpu_label = QLabel(f"{model}  |  {info}" if info else model)
+        self._cpu_label.setToolTip(model)
+        self._cpu_label.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM}; padding: 0 8px;")
+        self._status_bar.addWidget(self._cpu_label)
         self._status_msg = QLabel("Ready")
         self._status_bar.addWidget(self._status_msg)
 
@@ -776,6 +838,7 @@ class MainWindow(QMainWindow):
         self._worker.test_completed.connect(self._on_test_completed)
         self._worker.crashed.connect(self._on_worker_crashed)
         self._worker.finished.connect(self._on_worker_finished)
+        self._refresh_core_list_soon()
 
         # History logger
         self._logger = None
@@ -980,6 +1043,7 @@ class MainWindow(QMainWindow):
             return
         was_stopping = not self._stop_btn.isEnabled()
         self._cleanup_worker()
+        self._refresh_core_list_soon()
         self._logger = None
         self._history_tab.refresh()
         if was_stopping:
@@ -1010,6 +1074,7 @@ class MainWindow(QMainWindow):
             self._tuner_telemetry_timer.stop()
         self._smu_tab.set_tuner_running(running)
         self._memory_tab.set_test_running(running)
+        self._refresh_core_list_soon()
 
     @Slot(int, str)
     def _on_tuner_core_update(self, core_id: int, state: str) -> None:
@@ -1040,6 +1105,7 @@ class MainWindow(QMainWindow):
     def _on_memory_stress_started(self) -> None:
         """Set all cores to memory stress state; lock the other test starters."""
         self._mem_stress_running = True
+        self._refresh_core_list_soon()
         self._start_btn.setEnabled(False)
         self._tuner_tab.set_test_running(True)
         for core_id in self._core_grid._cells:
@@ -1050,6 +1116,7 @@ class MainWindow(QMainWindow):
     def _on_memory_stress_done(self, passed: bool) -> None:
         """Reset cores to pending; release the other test starters."""
         self._mem_stress_running = False
+        self._refresh_core_list_soon()
         self._start_btn.setEnabled(
             (self._worker is None or not self._worker.isRunning()) and not self._tuner_tab.is_running
         )

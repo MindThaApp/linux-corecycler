@@ -95,6 +95,8 @@ class AppSettings:
     tuner_stop_temp_c: int = 95
     # Left core list: show only the core being tested (all cores when idle)
     core_panel_tested_only: bool = False
+    # Left core list: normally shown only while a run is active or results are on it; True keeps it always
+    always_show_core_list: bool = False
     # Main tab order as tab keys (dragged by the user; empty = default order)
     tab_order: list[str] = field(default_factory=list)
     # Closing the window keeps ZenWatt running in the top bar (tray) with the desktop widget

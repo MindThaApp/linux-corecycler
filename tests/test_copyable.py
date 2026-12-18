@@ -120,3 +120,39 @@ def test_no_filter_leaks_between_tests():
     t.ensurePolished()
     assert t.property("_copyable_mode") is None
     assert not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier
+
+
+_SELECTABLE = Qt.TextInteractionFlag.TextSelectableByMouse
+
+
+def test_message_box_text_is_selectable(app):
+    from PySide6.QtWidgets import QMessageBox
+
+    box = QMessageBox(QMessageBox.Icon.Warning, "Fmax", "value 4500mhz exceeds the safety threshold")
+    box.setInformativeText("more detail")
+    box.show()
+    QApplication.processEvents()
+    labels = [lb for lb in box.findChildren(QLabel) if lb.text()]
+    assert labels
+    assert all(lb.textInteractionFlags() & _SELECTABLE for lb in labels)
+    box.close()
+
+
+def test_label_empty_at_first_show_is_still_selectable_later(app):
+    lab = QLabel("")
+    lab.show()
+    QApplication.processEvents()
+    lab.setText("error: value too high")
+    assert lab.textInteractionFlags() & _SELECTABLE
+    lab.close()
+
+
+def test_zensmu_status_label_is_selectable(app):
+    from corecycler.gui.zensmu_tab import ZenSmuTab
+
+    tab = ZenSmuTab(is_tuning=lambda: False, clock_guard=None, smu=lambda: None)
+    tab.show()
+    QApplication.processEvents()
+    tab._say("fmax to 4500mhz failed: error: value 4500mhz exceeds conservative safety threshold")
+    assert tab._status.textInteractionFlags() & _SELECTABLE
+    tab.close()

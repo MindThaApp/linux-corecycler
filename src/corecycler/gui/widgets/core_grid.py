@@ -175,6 +175,7 @@ class CoreGridWidget(QWidget):
     """Vertical list of CoreCells grouped by CCD."""
 
     tested_only_changed = Signal(bool)
+    status_changed = Signal()
 
     def __init__(self, topology: CPUTopology | None = None, tested_only: bool = False) -> None:
         super().__init__()
@@ -292,6 +293,11 @@ class CoreGridWidget(QWidget):
         if cell:
             cell.update_status(status)
             self._apply_filter()
+            self.status_changed.emit()
+
+    def has_results(self) -> bool:
+        """True when any core is past 'pending' (running, passed, failed ...)."""
+        return any(cell._state != "pending" for cell in self._cells.values())
 
     def update_core_telemetry(
         self,

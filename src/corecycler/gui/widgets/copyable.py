@@ -262,7 +262,8 @@ def _selectable_label(label: QLabel) -> bool:
         Qt.TextInteractionFlag.LinksAccessibleByMouse,  # Qt's default for text
     ):
         return False
-    if not label.text() or not label.pixmap().isNull() or label.movie() is not None:
+    # An empty label counts: status labels start empty and get their message later.
+    if not label.pixmap().isNull() or label.movie() is not None:
         return False
     if label.buddy() is not None or label.openExternalLinks() or "<a " in label.text().lower():
         return False

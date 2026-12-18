@@ -797,3 +797,31 @@ class TestAccessBanner:
         assert win._access_banner.isHidden()
         win._refresh_access_status()
         assert win._access_banner.isHidden()
+
+
+class TestCoreListAndChrome:
+    def test_core_list_hidden_idle_shown_with_results(self, window):
+        window.show()
+        assert not window._core_grid.isVisibleTo(window)
+        window._on_tuner_core_update(0, "passed")
+        assert window._core_grid.isVisibleTo(window)
+        window._on_tuner_core_update(0, "pending")
+        assert not window._core_grid.isVisibleTo(window)
+
+    def test_always_show_setting_forces_core_list(self, window):
+        window.show()
+        window._core_list_action.setChecked(True)
+        assert window._core_grid.isVisibleTo(window)
+        assert window._settings.always_show_core_list
+
+    def test_settings_and_cpu_live_in_the_bottom_bar(self, window):
+        bar = window._status_bar
+        assert window._settings_btn.window() is window
+        assert bar.isAncestorOf(window._settings_btn)
+        assert bar.isAncestorOf(window._cpu_label)
+
+
+def test_old_settings_file_without_core_list_field_loads():
+    from corecycler.config.settings import AppSettings
+
+    assert AppSettings().always_show_core_list is False

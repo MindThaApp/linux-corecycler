@@ -295,6 +295,7 @@ class MemoryTab(QWidget):
         stress_layout.addWidget(self._stop_btn)
 
         self._stress_status = QLabel("")
+        self._stress_status.setWordWrap(True)
         stress_layout.addWidget(self._stress_status)
         stress_layout.addStretch()
 
